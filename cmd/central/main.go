@@ -69,12 +69,13 @@ func main() {
 	go evaluator.Run(ctx)
 
 	router := httpapi.NewRouter(httpapi.Dependencies{
-		Config:   cfg,
-		Store:    store,
-		Cache:    cache,
-		Hub:      hub,
-		Notifier: notifier,
-		AESKey:   aesKey,
+		Config:        cfg,
+		Store:         store,
+		Cache:         cache,
+		Hub:           hub,
+		Notifier:      notifier,
+		IncidentState: evaluator,
+		AESKey:        aesKey,
 	})
 
 	srv := &http.Server{

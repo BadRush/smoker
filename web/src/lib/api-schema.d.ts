@@ -230,6 +230,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/groups/{id}/targets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["setGroupTargets"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/groups/{id}/mute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["muteGroup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/groups/{id}/alerting": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["setGroupAlerting"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/targets": {
         parameters: {
             query?: never;
@@ -572,6 +620,7 @@ export interface components {
             parent_id?: string | null;
             description: string;
             sort_order: number;
+            default_channel_ids?: string[];
             /** Format: date-time */
             created_at: string;
         };
@@ -581,6 +630,7 @@ export interface components {
             parent_id?: string | null;
             description?: string;
             sort_order?: number;
+            default_channel_ids?: string[];
         };
         Target: {
             /** Format: uuid */
@@ -855,21 +905,45 @@ export interface components {
             acknowledged_by?: string;
             summary: string;
         };
+        DeleteAlertChannelResponse: {
+            deleted: boolean;
+            updated_group_count: number;
+            updated_rule_count: number;
+            disabled_rule_names: string[];
+        };
         SystemSettings: {
             raw_retention_days: number;
             agg_retention_days: number;
             default_quorum_min: number;
             brand_name?: string;
             alerting_enabled?: boolean;
+            public_base_url?: string;
+            effective_public_base_url?: string;
+            alert_timezone?: string;
+            effective_alert_timezone?: string;
+            default_confirm_critical_sec?: number;
+            default_confirm_warn_sec?: number;
+            default_recover_sec?: number;
+            noc_tv_allow_unauth?: boolean;
+            noc_tv_kiosk_token_set?: boolean;
+            noc_tv_kiosk_token_hint?: string;
             /** Format: date-time */
             updated_at: string;
         };
         SystemSettingsInput: {
-            raw_retention_days: number;
-            agg_retention_days: number;
-            default_quorum_min: number;
+            raw_retention_days?: number;
+            agg_retention_days?: number;
+            default_quorum_min?: number;
             brand_name?: string;
             alerting_enabled?: boolean;
+            public_base_url?: string;
+            alert_timezone?: string;
+            default_confirm_critical_sec?: number;
+            default_confirm_warn_sec?: number;
+            default_recover_sec?: number;
+            noc_tv_allow_unauth?: boolean;
+            noc_tv_kiosk_token?: string;
+            clear_tv_kiosk_token?: boolean;
         };
         SeedResult: {
             groups_created: number;
@@ -1310,7 +1384,10 @@ export interface operations {
     };
     deleteGroup: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional destination group UUID to migrate targets into before deletion */
+                reassign_to?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -1325,6 +1402,109 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    setGroupTargets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    target_ids: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Updated group target membership */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uuid */
+                        group_id: string;
+                        assigned_count: number;
+                    };
+                };
+            };
+        };
+    };
+    muteGroup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    duration_min?: number;
+                    duration_sec?: number;
+                    duration?: string;
+                    /** Format: date-time */
+                    muted_until?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Updated mute window for all targets in group */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uuid */
+                        group_id: string;
+                        updated_count: number;
+                        /** Format: date-time */
+                        muted_until?: string | null;
+                    };
+                };
+            };
+        };
+    };
+    setGroupAlerting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    alerts_enabled: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Updated alerting mode for all targets in group */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uuid */
+                        group_id: string;
+                        alerts_enabled: boolean;
+                        updated_count: number;
+                    };
+                };
             };
         };
     };
@@ -1782,12 +1962,14 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Deleted */
-            204: {
+            /** @description Deleted channel with safe orphan cleanup summary */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["DeleteAlertChannelResponse"];
+                };
             };
         };
     };

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -181,11 +182,61 @@ func (s *Server) isAdminAuthenticated(r *http.Request) bool {
 	return err == nil
 }
 
+func (s *Server) syncRuntimeTVSecurityFromSettings(st db.SystemSettings) {
+	allow := s.cfg.NocTVAllowUnauth
+	if st.NocTVAllowUnauth != nil {
+		allow = *st.NocTVAllowUnauth
+	}
+
+	token := strings.TrimSpace(s.cfg.NocTVKioskToken)
+	if st.NocTVKioskTokenEnc != nil {
+		if len(st.NocTVKioskTokenEnc) == 0 {
+			token = ""
+		} else if len(s.aesKey) > 0 {
+			if plain, err := auth.DecryptAESGCM(s.aesKey, st.NocTVKioskTokenEnc); err == nil {
+				token = strings.TrimSpace(string(plain))
+			}
+		}
+	}
+
+	s.tvMu.Lock()
+	s.tvAllowUnauth = allow
+	s.tvKioskToken = token
+	s.tvMu.Unlock()
+
+	if u, ok := s.hub.(TVSecurityUpdater); ok && u != nil {
+		u.SetNocTVAllowUnauth(allow)
+		u.SetNocTVKioskToken(token)
+	}
+}
+
+func (s *Server) effectiveTVSecurity() (bool, string) {
+	s.tvMu.RLock()
+	defer s.tvMu.RUnlock()
+	return s.tvAllowUnauth, s.tvKioskToken
+}
+
+func maskSecretHint(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return ""
+	}
+	if len(tok) <= 8 {
+		return "****"
+	}
+	return tok[:4] + "..." + tok[len(tok)-4:]
+}
+
 func (s *Server) authorizeTVRequest(w http.ResponseWriter, r *http.Request) bool {
 	if s.isAdminAuthenticated(r) {
 		return true
 	}
-	if s.cfg.NocTVKioskToken != "" {
+	allowUnauth, kioskToken := s.effectiveTVSecurity()
+	if !allowUnauth {
+		writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "Authentication required")
+		return false
+	}
+	if kioskToken != "" {
 		queryKey := strings.TrimSpace(r.URL.Query().Get("key"))
 		headerKey := strings.TrimSpace(r.Header.Get("X-TV-Kiosk-Key"))
 		var cookieKey string
@@ -193,13 +244,13 @@ func (s *Server) authorizeTVRequest(w http.ResponseWriter, r *http.Request) bool
 			cookieKey = strings.TrimSpace(c.Value)
 		}
 
-		matchedViaQueryOrHeader := auth.VerifyTVKioskToken(s.cfg.NocTVKioskToken, queryKey) ||
-			auth.VerifyTVKioskToken(s.cfg.NocTVKioskToken, headerKey)
+		matchedViaQueryOrHeader := auth.VerifyTVKioskToken(kioskToken, queryKey) ||
+			auth.VerifyTVKioskToken(kioskToken, headerKey)
 		if matchedViaQueryOrHeader {
-			if !auth.VerifyTVKioskToken(s.cfg.NocTVKioskToken, cookieKey) {
+			if !auth.VerifyTVKioskToken(kioskToken, cookieKey) {
 				http.SetCookie(w, &http.Cookie{
 					Name:     auth.TVKioskCookieName,
-					Value:    s.cfg.NocTVKioskToken,
+					Value:    kioskToken,
 					Path:     "/",
 					HttpOnly: true,
 					Secure:   auth.ShouldUseSecureCookie(s.cfg.CookieSecure, r),
@@ -209,17 +260,13 @@ func (s *Server) authorizeTVRequest(w http.ResponseWriter, r *http.Request) bool
 			}
 			return true
 		}
-		if auth.VerifyTVKioskToken(s.cfg.NocTVKioskToken, cookieKey) {
+		if auth.VerifyTVKioskToken(kioskToken, cookieKey) {
 			return true
 		}
 		writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "Valid NOC TV kiosk key or admin session required")
 		return false
 	}
-	if s.cfg.NocTVAllowUnauth {
-		return true
-	}
-	writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "Authentication required")
-	return false
+	return true
 }
 
 func (s *Server) handleGetTVMatrix(w http.ResponseWriter, r *http.Request) {
@@ -517,10 +564,11 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name        string     `json:"name"`
-		ParentID    *uuid.UUID `json:"parent_id"`
-		Description string     `json:"description"`
-		SortOrder   int        `json:"sort_order"`
+		Name              string      `json:"name"`
+		ParentID          *uuid.UUID  `json:"parent_id"`
+		Description       string      `json:"description"`
+		SortOrder         int         `json:"sort_order"`
+		DefaultChannelIDs []uuid.UUID `json:"default_channel_ids"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "bad_json", "Invalid group payload")
@@ -531,7 +579,7 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusBadRequest, "validation_error", "Group name must be 1..80 characters")
 		return
 	}
-	g, err := s.store.CreateGroup(r.Context(), req.Name, req.ParentID, strings.TrimSpace(req.Description), req.SortOrder)
+	g, err := s.store.CreateGroup(r.Context(), req.Name, req.ParentID, strings.TrimSpace(req.Description), req.SortOrder, req.DefaultChannelIDs)
 	if err != nil {
 		handleStoreErr(w, r, err)
 		return
@@ -545,10 +593,11 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name        string     `json:"name"`
-		ParentID    *uuid.UUID `json:"parent_id"`
-		Description string     `json:"description"`
-		SortOrder   int        `json:"sort_order"`
+		Name              string      `json:"name"`
+		ParentID          *uuid.UUID  `json:"parent_id"`
+		Description       string      `json:"description"`
+		SortOrder         int         `json:"sort_order"`
+		DefaultChannelIDs []uuid.UUID `json:"default_channel_ids"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "bad_json", "Invalid group payload")
@@ -563,7 +612,7 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusBadRequest, "validation_error", "Group cannot be its own parent")
 		return
 	}
-	g, err := s.store.UpdateGroup(r.Context(), id, req.Name, req.ParentID, strings.TrimSpace(req.Description), req.SortOrder)
+	g, err := s.store.UpdateGroup(r.Context(), id, req.Name, req.ParentID, strings.TrimSpace(req.Description), req.SortOrder, req.DefaultChannelIDs)
 	if err != nil {
 		handleStoreErr(w, r, err)
 		return
@@ -576,11 +625,106 @@ func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.store.DeleteGroup(r.Context(), id); err != nil {
+	var reassignTo *uuid.UUID
+	if raw := strings.TrimSpace(r.URL.Query().Get("reassign_to")); raw != "" {
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "reassign_to must be a valid group UUID")
+			return
+		}
+		if parsed == id {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "reassign_to cannot match the group being deleted")
+			return
+		}
+		reassignTo = &parsed
+	}
+	if err := s.store.DeleteGroupWithReassign(r.Context(), id, reassignTo); err != nil {
 		handleStoreErr(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleSetGroupTargets(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		TargetIDs []uuid.UUID `json:"target_ids"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "bad_json", "Invalid target membership payload")
+		return
+	}
+	assigned, err := s.store.SetGroupTargets(r.Context(), id, req.TargetIDs)
+	if err != nil {
+		handleStoreErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"group_id":       id,
+		"assigned_count": assigned,
+	})
+}
+
+func (s *Server) handleMuteGroup(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	mutedUntil, ok := parseMuteUntilPayload(w, r)
+	if !ok {
+		return
+	}
+	updated, err := s.store.SetGroupMute(r.Context(), id, mutedUntil)
+	if err != nil {
+		handleStoreErr(w, r, err)
+		return
+	}
+	if s.hub != nil {
+		s.hub.BroadcastUI("matrix", protocol.LiveEvent{
+			Type:    "incident_update",
+			Channel: "matrix",
+			Data:    map[string]any{"group_id": id, "muted_until": mutedUntil, "updated_count": updated},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"group_id":      id,
+		"updated_count": updated,
+		"muted_until":   mutedUntil,
+	})
+}
+
+func (s *Server) handleSetGroupAlerting(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		AlertsEnabled *bool `json:"alerts_enabled"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil || req.AlertsEnabled == nil {
+		writeProblem(w, r, http.StatusBadRequest, "bad_json", "alerts_enabled boolean is required")
+		return
+	}
+	updated, err := s.store.SetGroupAlertingEnabled(r.Context(), id, *req.AlertsEnabled)
+	if err != nil {
+		handleStoreErr(w, r, err)
+		return
+	}
+	if s.hub != nil {
+		s.hub.BroadcastUI("matrix", protocol.LiveEvent{
+			Type:    "incident_update",
+			Channel: "matrix",
+			Data:    map[string]any{"group_id": id, "alerts_enabled": *req.AlertsEnabled, "updated_count": updated},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"group_id":       id,
+		"alerts_enabled": *req.AlertsEnabled,
+		"updated_count":  updated,
+	})
 }
 
 // --- Targets ---
@@ -808,12 +952,9 @@ func (s *Server) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, t)
 }
 
-func (s *Server) handleMuteTarget(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseUUIDParam(w, r, "id")
-	if !ok {
-		return
-	}
+func parseMuteUntilPayload(w http.ResponseWriter, r *http.Request) (*time.Time, bool) {
 	var req struct {
+		DurationMin *int       `json:"duration_min"`
 		DurationSec *int       `json:"duration_sec"`
 		Duration    string     `json:"duration"`
 		MutedUntil  *time.Time `json:"muted_until"`
@@ -821,7 +962,7 @@ func (s *Server) handleMuteTarget(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength > 0 {
 		if err := decodeJSON(w, r, &req); err != nil {
 			writeProblem(w, r, http.StatusBadRequest, "bad_json", "Invalid mute payload")
-			return
+			return nil, false
 		}
 	}
 	now := time.Now().UTC()
@@ -840,24 +981,44 @@ func (s *Server) handleMuteTarget(w http.ResponseWriter, r *http.Request) {
 			d, err := time.ParseDuration(dStr)
 			if err != nil || d < 0 || d > 30*24*time.Hour {
 				writeProblem(w, r, http.StatusBadRequest, "validation_error", "duration must be a valid positive duration up to 720h or 'off'")
-				return
+				return nil, false
 			}
 			if d > 0 {
 				t := now.Add(d)
 				mutedUntil = &t
 			}
 		}
+	} else if req.DurationMin != nil {
+		if *req.DurationMin < 0 || *req.DurationMin > 30*1440 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "duration_min must be between 0 and 43200")
+			return nil, false
+		}
+		if *req.DurationMin > 0 {
+			t := now.Add(time.Duration(*req.DurationMin) * time.Minute)
+			mutedUntil = &t
+		}
 	} else if req.DurationSec != nil {
 		if *req.DurationSec < 0 || *req.DurationSec > 30*86400 {
 			writeProblem(w, r, http.StatusBadRequest, "validation_error", "duration_sec must be between 0 and 2592000")
-			return
+			return nil, false
 		}
 		if *req.DurationSec > 0 {
 			t := now.Add(time.Duration(*req.DurationSec) * time.Second)
 			mutedUntil = &t
 		}
 	}
+	return mutedUntil, true
+}
 
+func (s *Server) handleMuteTarget(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	mutedUntil, ok := parseMuteUntilPayload(w, r)
+	if !ok {
+		return
+	}
 	target, err := s.store.SetTargetMute(r.Context(), id, mutedUntil)
 	if err != nil {
 		handleStoreErr(w, r, err)
@@ -1495,11 +1656,12 @@ func (s *Server) handleDeleteAlertChannel(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if err := s.store.DeleteAlertChannel(r.Context(), id); err != nil {
+	res, err := s.store.DeleteAlertChannel(r.Context(), id)
+	if err != nil {
 		handleStoreErr(w, r, err)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request) {
@@ -1524,8 +1686,18 @@ func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request) 
 	}
 
 	alertingState := "ON"
-	if st, err := s.store.GetSettings(r.Context()); err == nil && !st.AlertingEnabled {
-		alertingState = "OFF"
+	effectiveBaseURL := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
+	effectiveTZ := ""
+	if st, err := s.store.GetSettings(r.Context()); err == nil {
+		if !st.AlertingEnabled {
+			alertingState = "OFF"
+		}
+		if b := strings.TrimRight(strings.TrimSpace(st.PublicBaseURL), "/"); b != "" {
+			effectiveBaseURL = b
+		}
+		if tz := strings.TrimSpace(st.AlertTimezone); tz != "" {
+			effectiveTZ = tz
+		}
 	}
 	probes, _ := s.store.ListProbes(r.Context())
 	onlineProbes := 0
@@ -1553,18 +1725,20 @@ func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request) 
 	}
 
 	msg := alerts.AlertMessage{
-		Status:         "TEST",
-		Severity:       "test",
-		RuleName:       "Channel Verification",
-		TargetName:     ch.Name,
-		Metric:         "latency_p95",
-		QuorumCount:    1,
-		QuorumRequired: 1,
-		AffectedProbes: []string{"Local Central Probe"},
-		Summary:        fmt.Sprintf("Connected · Alerting %s", alertingState),
-		FleetSummary:   fmt.Sprintf("%d/%d %s online · %d active targets (%d open incidents)", onlineProbes, len(probes), probeUnit, activeTargets, openIncidents),
-		ChannelSummary: fmt.Sprintf("%s (%s)", ch.Name, sevLabel),
-		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		Status:           "TEST",
+		Severity:         "test",
+		RuleName:         "Channel Verification",
+		TargetName:       ch.Name,
+		Metric:           "latency_p95",
+		QuorumCount:      1,
+		QuorumRequired:   1,
+		AffectedProbes:   []string{"Local Central Probe"},
+		Summary:          fmt.Sprintf("Connected · Alerting %s", alertingState),
+		FleetSummary:     fmt.Sprintf("%d/%d %s online · %d active targets (%d open incidents)", onlineProbes, len(probes), probeUnit, activeTargets, openIncidents),
+		ChannelSummary:   fmt.Sprintf("%s (%s)", ch.Name, sevLabel),
+		DashboardBaseURL: effectiveBaseURL,
+		Timezone:         effectiveTZ,
+		Timestamp:        time.Now().UTC().Format(time.RFC3339),
 	}
 
 	var sendErr error
@@ -1616,7 +1790,7 @@ func (s *Server) handleSetAlertingStatus(w http.ResponseWriter, r *http.Request)
 			Data:    map[string]any{"alerting_enabled": st.AlertingEnabled},
 		})
 	}
-	writeJSON(w, http.StatusOK, st)
+	writeJSON(w, http.StatusOK, s.buildSettingsResponse(st))
 }
 
 func (s *Server) handleAcknowledgeIncident(w http.ResponseWriter, r *http.Request) {
@@ -1657,6 +1831,9 @@ func (s *Server) handleCloseIncident(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, r, err)
 		return
 	}
+	if s.incidentState != nil {
+		s.incidentState.ClearIncidentState(inc.RuleID, inc.TargetID)
+	}
 	if s.hub != nil {
 		s.hub.BroadcastUI("matrix", protocol.LiveEvent{
 			Type:    "incident_update",
@@ -1693,51 +1870,221 @@ func (s *Server) handleClearIncidents(w http.ResponseWriter, r *http.Request) {
 
 // --- Settings ---
 
+type settingsResponse struct {
+	RawRetentionDays          int       `json:"raw_retention_days"`
+	AggRetentionDays          int       `json:"agg_retention_days"`
+	DefaultQuorumMin          int       `json:"default_quorum_min"`
+	BrandName                 string    `json:"brand_name"`
+	AlertingEnabled           bool      `json:"alerting_enabled"`
+	PublicBaseURL             string    `json:"public_base_url"`
+	EffectivePublicBaseURL    string    `json:"effective_public_base_url"`
+	AlertTimezone             string    `json:"alert_timezone"`
+	EffectiveAlertTimezone    string    `json:"effective_alert_timezone"`
+	DefaultConfirmCriticalSec int       `json:"default_confirm_critical_sec"`
+	DefaultConfirmWarnSec     int       `json:"default_confirm_warn_sec"`
+	DefaultRecoverSec         int       `json:"default_recover_sec"`
+	NocTVAllowUnauth          bool      `json:"noc_tv_allow_unauth"`
+	NocTVKioskTokenSet        bool      `json:"noc_tv_kiosk_token_set"`
+	NocTVKioskTokenHint       string    `json:"noc_tv_kiosk_token_hint"`
+	UpdatedAt                 time.Time `json:"updated_at"`
+}
+
+func (s *Server) buildSettingsResponse(st db.SystemSettings) settingsResponse {
+	effBase := strings.TrimRight(strings.TrimSpace(st.PublicBaseURL), "/")
+	if effBase == "" {
+		effBase = strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
+	}
+	effTZ := strings.TrimSpace(st.AlertTimezone)
+	if effTZ == "" {
+		effTZ = strings.TrimSpace(os.Getenv("ALERT_TIMEZONE"))
+	}
+	if effTZ == "" {
+		effTZ = strings.TrimSpace(os.Getenv("TZ"))
+	}
+	if effTZ == "" {
+		effTZ = "Asia/Jakarta"
+	}
+
+	s.syncRuntimeTVSecurityFromSettings(st)
+	allowUnauth, kioskToken := s.effectiveTVSecurity()
+
+	defCrit := st.DefaultConfirmCriticalSec
+	defWarn := st.DefaultConfirmWarnSec
+	defRec := st.DefaultRecoverSec
+	if defCrit == 0 && defWarn == 0 && defRec == 0 && st.UpdatedAt.IsZero() {
+		defCrit = 25
+		defWarn = 60
+		defRec = 45
+	}
+
+	return settingsResponse{
+		RawRetentionDays:          st.RawRetentionDays,
+		AggRetentionDays:          st.AggRetentionDays,
+		DefaultQuorumMin:          st.DefaultQuorumMin,
+		BrandName:                 st.BrandName,
+		AlertingEnabled:           st.AlertingEnabled,
+		PublicBaseURL:             st.PublicBaseURL,
+		EffectivePublicBaseURL:    effBase,
+		AlertTimezone:             st.AlertTimezone,
+		EffectiveAlertTimezone:    effTZ,
+		DefaultConfirmCriticalSec: defCrit,
+		DefaultConfirmWarnSec:     defWarn,
+		DefaultRecoverSec:         defRec,
+		NocTVAllowUnauth:          allowUnauth,
+		NocTVKioskTokenSet:        kioskToken != "",
+		NocTVKioskTokenHint:       maskSecretHint(kioskToken),
+		UpdatedAt:                 st.UpdatedAt,
+	}
+}
+
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	st, err := s.store.GetSettings(r.Context())
 	if err != nil {
 		handleStoreErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	writeJSON(w, http.StatusOK, s.buildSettingsResponse(st))
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		RawRetentionDays int    `json:"raw_retention_days"`
-		AggRetentionDays int    `json:"agg_retention_days"`
-		DefaultQuorumMin int    `json:"default_quorum_min"`
-		BrandName        string `json:"brand_name"`
-		AlertingEnabled  *bool  `json:"alerting_enabled"`
+		RawRetentionDays          *int    `json:"raw_retention_days"`
+		AggRetentionDays          *int    `json:"agg_retention_days"`
+		DefaultQuorumMin          *int    `json:"default_quorum_min"`
+		BrandName                 *string `json:"brand_name"`
+		AlertingEnabled           *bool   `json:"alerting_enabled"`
+		PublicBaseURL             *string `json:"public_base_url"`
+		AlertTimezone             *string `json:"alert_timezone"`
+		DefaultConfirmCriticalSec *int    `json:"default_confirm_critical_sec"`
+		DefaultConfirmWarnSec     *int    `json:"default_confirm_warn_sec"`
+		DefaultRecoverSec         *int    `json:"default_recover_sec"`
+		NocTVAllowUnauth          *bool   `json:"noc_tv_allow_unauth"`
+		NocTVKioskToken           *string `json:"noc_tv_kiosk_token"`
+		ClearTVKioskToken         bool    `json:"clear_tv_kiosk_token"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "bad_json", "Invalid settings payload")
 		return
 	}
-	if req.RawRetentionDays < 1 || req.RawRetentionDays > 90 {
-		writeProblem(w, r, http.StatusBadRequest, "validation_error", "raw_retention_days must be between 1 and 90")
-		return
-	}
-	if req.AggRetentionDays < 30 || req.AggRetentionDays > 3650 {
-		writeProblem(w, r, http.StatusBadRequest, "validation_error", "agg_retention_days must be between 30 and 3650")
-		return
-	}
-	if req.DefaultQuorumMin < 1 {
-		writeProblem(w, r, http.StatusBadRequest, "validation_error", "default_quorum_min must be >= 1")
-		return
-	}
-	brandName := strings.TrimSpace(req.BrandName)
-	if len(brandName) > 80 {
-		writeProblem(w, r, http.StatusBadRequest, "validation_error", "brand_name must be at most 80 characters")
-		return
+
+	in := db.SettingsUpdateInput{
+		AlertingEnabled:  req.AlertingEnabled,
+		NocTVAllowUnauth: req.NocTVAllowUnauth,
 	}
 
-	st, err := s.store.UpdateSettingsAndRetention(r.Context(), req.RawRetentionDays, req.AggRetentionDays, req.DefaultQuorumMin, brandName, req.AlertingEnabled)
+	if req.RawRetentionDays != nil {
+		if *req.RawRetentionDays < 1 || *req.RawRetentionDays > 90 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "raw_retention_days must be between 1 and 90")
+			return
+		}
+		in.RawRetentionDays = req.RawRetentionDays
+	}
+	if req.AggRetentionDays != nil {
+		if *req.AggRetentionDays < 30 || *req.AggRetentionDays > 3650 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "agg_retention_days must be between 30 and 3650")
+			return
+		}
+		in.AggRetentionDays = req.AggRetentionDays
+	}
+	if req.DefaultQuorumMin != nil {
+		if *req.DefaultQuorumMin < 1 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "default_quorum_min must be >= 1")
+			return
+		}
+		in.DefaultQuorumMin = req.DefaultQuorumMin
+	}
+	if req.BrandName != nil {
+		clean := strings.TrimSpace(*req.BrandName)
+		if len(clean) > 80 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "brand_name must be at most 80 characters")
+			return
+		}
+		in.BrandName = &clean
+	}
+	if req.PublicBaseURL != nil {
+		clean := strings.TrimRight(strings.TrimSpace(*req.PublicBaseURL), "/")
+		if clean != "" {
+			if len(clean) > 256 {
+				writeProblem(w, r, http.StatusBadRequest, "validation_error", "public_base_url must be at most 256 characters")
+				return
+			}
+			parsed, err := url.Parse(clean)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				writeProblem(w, r, http.StatusBadRequest, "validation_error", "public_base_url must be a valid http:// or https:// URL")
+				return
+			}
+		}
+		in.PublicBaseURL = &clean
+	}
+	if req.AlertTimezone != nil {
+		clean := strings.TrimSpace(*req.AlertTimezone)
+		if clean != "" {
+			if len(clean) > 64 {
+				writeProblem(w, r, http.StatusBadRequest, "validation_error", "alert_timezone must be at most 64 characters")
+				return
+			}
+			if _, err := time.LoadLocation(clean); err != nil {
+				writeProblem(w, r, http.StatusBadRequest, "validation_error", "alert_timezone must be a valid IANA timezone (e.g. Asia/Jakarta, UTC)")
+				return
+			}
+		}
+		in.AlertTimezone = &clean
+	}
+	if req.DefaultConfirmCriticalSec != nil {
+		if *req.DefaultConfirmCriticalSec < 0 || *req.DefaultConfirmCriticalSec > 3600 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "default_confirm_critical_sec must be between 0 and 3600")
+			return
+		}
+		in.DefaultConfirmCriticalSec = req.DefaultConfirmCriticalSec
+	}
+	if req.DefaultConfirmWarnSec != nil {
+		if *req.DefaultConfirmWarnSec < 0 || *req.DefaultConfirmWarnSec > 3600 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "default_confirm_warn_sec must be between 0 and 3600")
+			return
+		}
+		in.DefaultConfirmWarnSec = req.DefaultConfirmWarnSec
+	}
+	if req.DefaultRecoverSec != nil {
+		if *req.DefaultRecoverSec < 0 || *req.DefaultRecoverSec > 3600 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "default_recover_sec must be between 0 and 3600")
+			return
+		}
+		in.DefaultRecoverSec = req.DefaultRecoverSec
+	}
+
+	if req.ClearTVKioskToken {
+		in.UpdateTVKioskToken = true
+		in.NocTVKioskTokenEnc = []byte{}
+	} else if req.NocTVKioskToken != nil {
+		cleanTok := strings.TrimSpace(*req.NocTVKioskToken)
+		if cleanTok != "" {
+			if len(cleanTok) < 8 || len(cleanTok) > 128 {
+				writeProblem(w, r, http.StatusBadRequest, "validation_error", "noc_tv_kiosk_token must be between 8 and 128 characters")
+				return
+			}
+			enc, err := auth.EncryptAESGCM(s.aesKey, []byte(cleanTok))
+			if err != nil {
+				writeProblem(w, r, http.StatusInternalServerError, "encrypt_error", "Failed to encrypt TV kiosk token")
+				return
+			}
+			in.UpdateTVKioskToken = true
+			in.NocTVKioskTokenEnc = enc
+		}
+	}
+
+	st, err := s.store.UpdateSettings(r.Context(), in)
 	if err != nil {
 		handleStoreErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	if req.AlertingEnabled != nil && s.hub != nil {
+		s.hub.BroadcastUI("matrix", protocol.LiveEvent{
+			Type:    "incident_update",
+			Channel: "matrix",
+			Data:    map[string]any{"alerting_enabled": st.AlertingEnabled},
+		})
+	}
+	writeJSON(w, http.StatusOK, s.buildSettingsResponse(st))
 }
 
 // --- TV Display Presets ---

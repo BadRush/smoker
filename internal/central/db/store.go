@@ -104,6 +104,14 @@ func (s *Store) EnsureBootstrap(ctx context.Context, cfg config.CentralConfig) e
 	if _, err := s.pool.Exec(ctx, `
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS brand_name TEXT NOT NULL DEFAULT '';
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS alerting_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS public_base_url TEXT NOT NULL DEFAULT '';
+		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS alert_timezone TEXT NOT NULL DEFAULT '';
+		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS default_confirm_critical_sec INTEGER NOT NULL DEFAULT 25;
+		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS default_confirm_warn_sec INTEGER NOT NULL DEFAULT 60;
+		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS default_recover_sec INTEGER NOT NULL DEFAULT 45;
+		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS noc_tv_allow_unauth BOOLEAN;
+		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS noc_tv_kiosk_token_enc BYTEA;
+		ALTER TABLE target_groups ADD COLUMN IF NOT EXISTS default_channel_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
 		INSERT INTO system_settings (id, raw_retention_days, agg_retention_days, default_quorum_min, brand_name, alerting_enabled, updated_at)
 		VALUES (1, 14, 730, 2, '', TRUE, NOW())
 		ON CONFLICT (id) DO NOTHING;
@@ -379,7 +387,7 @@ func (s *Store) MarkStaleProbesOffline(ctx context.Context, cutoff time.Time) ([
 
 func (s *Store) ListGroups(ctx context.Context) ([]TargetGroup, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, parent_id, description, sort_order, created_at
+		SELECT id, name, parent_id, description, sort_order, COALESCE(default_channel_ids, '[]'::jsonb), created_at
 		FROM target_groups
 		ORDER BY sort_order ASC, name ASC
 	`)
@@ -391,45 +399,158 @@ func (s *Store) ListGroups(ctx context.Context) ([]TargetGroup, error) {
 	out := make([]TargetGroup, 0)
 	for rows.Next() {
 		var g TargetGroup
-		if err := rows.Scan(&g.ID, &g.Name, &g.ParentID, &g.Description, &g.SortOrder, &g.CreatedAt); err != nil {
+		var rawChannels []byte
+		if err := rows.Scan(&g.ID, &g.Name, &g.ParentID, &g.Description, &g.SortOrder, &rawChannels, &g.CreatedAt); err != nil {
 			return nil, err
 		}
+		g.DefaultChannelIDs = decodeChannelIDs(rawChannels)
 		out = append(out, g)
 	}
 	return out, rows.Err()
 }
 
-func (s *Store) CreateGroup(ctx context.Context, name string, parentID *uuid.UUID, desc string, sortOrder int) (TargetGroup, error) {
+func (s *Store) CreateGroup(ctx context.Context, name string, parentID *uuid.UUID, desc string, sortOrder int, defaultChannelIDs []uuid.UUID) (TargetGroup, error) {
 	id := newUUIDv7()
+	chJSON, _ := json.Marshal(normalizeUUIDSlice(defaultChannelIDs))
 	var g TargetGroup
+	var rawChannels []byte
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO target_groups (id, name, parent_id, description, sort_order)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, name, parent_id, description, sort_order, created_at
-	`, id, name, parentID, desc, sortOrder).Scan(&g.ID, &g.Name, &g.ParentID, &g.Description, &g.SortOrder, &g.CreatedAt)
+		INSERT INTO target_groups (id, name, parent_id, description, sort_order, default_channel_ids)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id, name, parent_id, description, sort_order, COALESCE(default_channel_ids, '[]'::jsonb), created_at
+	`, id, name, parentID, desc, sortOrder, chJSON).Scan(&g.ID, &g.Name, &g.ParentID, &g.Description, &g.SortOrder, &rawChannels, &g.CreatedAt)
+	g.DefaultChannelIDs = decodeChannelIDs(rawChannels)
 	return g, mapPGError(err)
 }
 
-func (s *Store) UpdateGroup(ctx context.Context, id uuid.UUID, name string, parentID *uuid.UUID, desc string, sortOrder int) (TargetGroup, error) {
+func (s *Store) UpdateGroup(ctx context.Context, id uuid.UUID, name string, parentID *uuid.UUID, desc string, sortOrder int, defaultChannelIDs []uuid.UUID) (TargetGroup, error) {
+	chJSON, _ := json.Marshal(normalizeUUIDSlice(defaultChannelIDs))
 	var g TargetGroup
+	var rawChannels []byte
 	err := s.pool.QueryRow(ctx, `
 		UPDATE target_groups
-		SET name = $2, parent_id = $3, description = $4, sort_order = $5
+		SET name = $2, parent_id = $3, description = $4, sort_order = $5, default_channel_ids = $6
 		WHERE id = $1
-		RETURNING id, name, parent_id, description, sort_order, created_at
-	`, id, name, parentID, desc, sortOrder).Scan(&g.ID, &g.Name, &g.ParentID, &g.Description, &g.SortOrder, &g.CreatedAt)
+		RETURNING id, name, parent_id, description, sort_order, COALESCE(default_channel_ids, '[]'::jsonb), created_at
+	`, id, name, parentID, desc, sortOrder, chJSON).Scan(&g.ID, &g.Name, &g.ParentID, &g.Description, &g.SortOrder, &rawChannels, &g.CreatedAt)
+	g.DefaultChannelIDs = decodeChannelIDs(rawChannels)
 	return g, mapPGError(err)
 }
 
 func (s *Store) DeleteGroup(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM target_groups WHERE id = $1`, id)
+	return s.DeleteGroupWithReassign(ctx, id, nil)
+}
+
+func (s *Store) DeleteGroupWithReassign(ctx context.Context, id uuid.UUID, reassignTo *uuid.UUID) error {
+	if reassignTo != nil && *reassignTo == id {
+		return ErrInvalidInput
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var existsID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM target_groups WHERE id = $1 FOR UPDATE`, id).Scan(&existsID); err != nil {
+		return mapPGError(err)
+	}
+	if reassignTo != nil {
+		var dstID uuid.UUID
+		if err := tx.QueryRow(ctx, `SELECT id FROM target_groups WHERE id = $1`, *reassignTo).Scan(&dstID); err != nil {
+			return mapPGError(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE targets SET group_id = $2, updated_at = NOW() WHERE group_id = $1`, id, *reassignTo); err != nil {
+			return mapPGError(err)
+		}
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM target_groups WHERE id = $1`, id)
 	if err != nil {
 		return mapPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit(ctx)
+}
+
+func (s *Store) SetGroupTargets(ctx context.Context, groupID uuid.UUID, targetIDs []uuid.UUID) (int64, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	var existsID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM target_groups WHERE id = $1`, groupID).Scan(&existsID); err != nil {
+		return 0, mapPGError(err)
+	}
+
+	clean := normalizeUUIDSlice(targetIDs)
+	if len(clean) == 0 {
+		if _, err := tx.Exec(ctx, `UPDATE targets SET group_id = NULL, updated_at = NOW() WHERE group_id = $1`, groupID); err != nil {
+			return 0, mapPGError(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE targets SET group_id = NULL, updated_at = NOW() WHERE group_id = $1 AND NOT (id = ANY($2))`, groupID, clean); err != nil {
+		return 0, mapPGError(err)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE targets SET group_id = $1, updated_at = NOW() WHERE id = ANY($2)`, groupID, clean)
+	if err != nil {
+		return 0, mapPGError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+func (s *Store) SetGroupMute(ctx context.Context, groupID uuid.UUID, mutedUntil *time.Time) (int64, error) {
+	var existsID uuid.UUID
+	if err := s.pool.QueryRow(ctx, `SELECT id FROM target_groups WHERE id = $1`, groupID).Scan(&existsID); err != nil {
+		return 0, mapPGError(err)
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE targets SET muted_until = $2, updated_at = NOW() WHERE group_id = $1`, groupID, mutedUntil)
+	if err != nil {
+		return 0, mapPGError(err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+func (s *Store) SetGroupAlertingEnabled(ctx context.Context, groupID uuid.UUID, enabled bool) (int64, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	var existsID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM target_groups WHERE id = $1`, groupID).Scan(&existsID); err != nil {
+		return 0, mapPGError(err)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE targets SET alerts_enabled = $2, updated_at = NOW() WHERE group_id = $1`, groupID, enabled)
+	if err != nil {
+		return 0, mapPGError(err)
+	}
+	if !enabled {
+		if _, err := tx.Exec(ctx, `
+			UPDATE incidents
+			SET status = 'resolved', resolved_at = COALESCE(resolved_at, NOW())
+			WHERE target_id IN (SELECT id FROM targets WHERE group_id = $1)
+			  AND status = 'open'
+		`, groupID); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 // --- Targets ---
@@ -991,15 +1112,122 @@ func (s *Store) UpdateAlertChannel(ctx context.Context, id uuid.UUID, name strin
 	return c, mapPGError(err)
 }
 
-func (s *Store) DeleteAlertChannel(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM alert_channels WHERE id = $1`, id)
+func removeUUIDFromSlice(in []uuid.UUID, target uuid.UUID) ([]uuid.UUID, bool) {
+	removed := false
+	out := make([]uuid.UUID, 0, len(in))
+	for _, id := range in {
+		if id == target {
+			removed = true
+			continue
+		}
+		out = append(out, id)
+	}
+	return out, removed
+}
+
+func (s *Store) DeleteAlertChannel(ctx context.Context, id uuid.UUID) (DeleteChannelResult, error) {
+	res := DeleteChannelResult{
+		DisabledRuleNames: make([]string, 0),
+	}
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return mapPGError(err)
+		return res, err
+	}
+	defer tx.Rollback(ctx)
+
+	var existsID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM alert_channels WHERE id = $1 FOR UPDATE`, id).Scan(&existsID); err != nil {
+		return res, mapPGError(err)
+	}
+
+	// 1. Strip deleted channel from target_groups.default_channel_ids
+	type grpRow struct {
+		id  uuid.UUID
+		raw []byte
+	}
+	gRows, err := tx.Query(ctx, `SELECT id, COALESCE(default_channel_ids, '[]'::jsonb) FROM target_groups`)
+	if err != nil {
+		return res, mapPGError(err)
+	}
+	var groupsToCheck []grpRow
+	for gRows.Next() {
+		var gr grpRow
+		if err := gRows.Scan(&gr.id, &gr.raw); err != nil {
+			gRows.Close()
+			return res, err
+		}
+		groupsToCheck = append(groupsToCheck, gr)
+	}
+	gRows.Close()
+	if err := gRows.Err(); err != nil {
+		return res, err
+	}
+	for _, gr := range groupsToCheck {
+		remaining, removed := removeUUIDFromSlice(decodeChannelIDs(gr.raw), id)
+		if !removed {
+			continue
+		}
+		chJSON, _ := json.Marshal(remaining)
+		if _, err := tx.Exec(ctx, `UPDATE target_groups SET default_channel_ids = $2 WHERE id = $1`, gr.id, chJSON); err != nil {
+			return res, mapPGError(err)
+		}
+		res.UpdatedGroupCount++
+	}
+
+	// 2. Strip deleted channel from alert_rules.channel_ids; if a rule exclusively referenced
+	// this channel, disable it (enabled = FALSE) so it cannot leak to other channels.
+	type ruleRow struct {
+		id      uuid.UUID
+		name    string
+		raw     []byte
+		enabled bool
+	}
+	rRows, err := tx.Query(ctx, `SELECT id, name, COALESCE(channel_ids, '[]'::jsonb), enabled FROM alert_rules`)
+	if err != nil {
+		return res, mapPGError(err)
+	}
+	var rulesToCheck []ruleRow
+	for rRows.Next() {
+		var rr ruleRow
+		if err := rRows.Scan(&rr.id, &rr.name, &rr.raw, &rr.enabled); err != nil {
+			rRows.Close()
+			return res, err
+		}
+		rulesToCheck = append(rulesToCheck, rr)
+	}
+	rRows.Close()
+	if err := rRows.Err(); err != nil {
+		return res, err
+	}
+	for _, rr := range rulesToCheck {
+		remaining, removed := removeUUIDFromSlice(decodeChannelIDs(rr.raw), id)
+		if !removed {
+			continue
+		}
+		newEnabled := rr.enabled
+		if len(remaining) == 0 {
+			newEnabled = false
+			res.DisabledRuleNames = append(res.DisabledRuleNames, rr.name)
+		}
+		chJSON, _ := json.Marshal(remaining)
+		if _, err := tx.Exec(ctx, `UPDATE alert_rules SET channel_ids = $2, enabled = $3 WHERE id = $1`, rr.id, chJSON, newEnabled); err != nil {
+			return res, mapPGError(err)
+		}
+		res.UpdatedRuleCount++
+	}
+
+	tag, err := tx.Exec(ctx, `DELETE FROM alert_channels WHERE id = $1`, id)
+	if err != nil {
+		return res, mapPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+		return res, ErrNotFound
 	}
-	return nil
+	if err := tx.Commit(ctx); err != nil {
+		return res, err
+	}
+	res.Deleted = true
+	return res, nil
 }
 
 func scanIncidentRows(rows interface {
@@ -1314,62 +1542,161 @@ func (s *Store) ClearIncidents(ctx context.Context, includeOpen bool) (int64, er
 
 // --- Settings & Retention ---
 
-func (s *Store) GetSettings(ctx context.Context) (SystemSettings, error) {
+const settingsSelectCols = `
+	raw_retention_days, agg_retention_days, default_quorum_min,
+	COALESCE(brand_name, ''), alerting_enabled,
+	COALESCE(public_base_url, ''), COALESCE(alert_timezone, ''),
+	default_confirm_critical_sec, default_confirm_warn_sec, default_recover_sec,
+	noc_tv_allow_unauth, noc_tv_kiosk_token_enc, updated_at
+`
+
+func scanSystemSettings(row interface{ Scan(...any) error }) (SystemSettings, error) {
 	var st SystemSettings
-	err := s.pool.QueryRow(ctx, `
-		SELECT raw_retention_days, agg_retention_days, default_quorum_min, COALESCE(brand_name, ''), alerting_enabled, updated_at
-		FROM system_settings WHERE id = 1
-	`).Scan(&st.RawRetentionDays, &st.AggRetentionDays, &st.DefaultQuorumMin, &st.BrandName, &st.AlertingEnabled, &st.UpdatedAt)
+	err := row.Scan(
+		&st.RawRetentionDays, &st.AggRetentionDays, &st.DefaultQuorumMin,
+		&st.BrandName, &st.AlertingEnabled,
+		&st.PublicBaseURL, &st.AlertTimezone,
+		&st.DefaultConfirmCriticalSec, &st.DefaultConfirmWarnSec, &st.DefaultRecoverSec,
+		&st.NocTVAllowUnauth, &st.NocTVKioskTokenEnc, &st.UpdatedAt,
+	)
+	return st, err
+}
+
+func (s *Store) GetSettings(ctx context.Context) (SystemSettings, error) {
+	st, err := scanSystemSettings(s.pool.QueryRow(ctx, `SELECT `+settingsSelectCols+` FROM system_settings WHERE id = 1`))
 	return st, mapPGError(err)
 }
 
 func (s *Store) SetAlertingEnabled(ctx context.Context, enabled bool) (SystemSettings, error) {
-	var st SystemSettings
-	err := s.pool.QueryRow(ctx, `
+	st, err := scanSystemSettings(s.pool.QueryRow(ctx, `
 		UPDATE system_settings
 		SET alerting_enabled = $1, updated_at = NOW()
 		WHERE id = 1
-		RETURNING raw_retention_days, agg_retention_days, default_quorum_min, COALESCE(brand_name, ''), alerting_enabled, updated_at
-	`, enabled).Scan(&st.RawRetentionDays, &st.AggRetentionDays, &st.DefaultQuorumMin, &st.BrandName, &st.AlertingEnabled, &st.UpdatedAt)
+		RETURNING `+settingsSelectCols, enabled))
 	return st, mapPGError(err)
 }
 
-func (s *Store) UpdateSettingsAndRetention(ctx context.Context, rawDays, aggDays, defaultQuorum int, brandName string, alertingEnabled *bool) (SystemSettings, error) {
-	var st SystemSettings
-	err := s.pool.QueryRow(ctx, `
+func (s *Store) UpdateSettings(ctx context.Context, in SettingsUpdateInput) (SystemSettings, error) {
+	prev, err := s.GetSettings(ctx)
+	if err != nil {
+		return prev, err
+	}
+
+	rawDays := prev.RawRetentionDays
+	if in.RawRetentionDays != nil {
+		rawDays = *in.RawRetentionDays
+	}
+	aggDays := prev.AggRetentionDays
+	if in.AggRetentionDays != nil {
+		aggDays = *in.AggRetentionDays
+	}
+	defaultQuorum := prev.DefaultQuorumMin
+	if in.DefaultQuorumMin != nil {
+		defaultQuorum = *in.DefaultQuorumMin
+	}
+	brandName := prev.BrandName
+	if in.BrandName != nil {
+		brandName = *in.BrandName
+	}
+	alertingEnabled := prev.AlertingEnabled
+	if in.AlertingEnabled != nil {
+		alertingEnabled = *in.AlertingEnabled
+	}
+	publicBaseURL := prev.PublicBaseURL
+	if in.PublicBaseURL != nil {
+		publicBaseURL = *in.PublicBaseURL
+	}
+	alertTimezone := prev.AlertTimezone
+	if in.AlertTimezone != nil {
+		alertTimezone = *in.AlertTimezone
+	}
+	defCritSec := prev.DefaultConfirmCriticalSec
+	if in.DefaultConfirmCriticalSec != nil {
+		defCritSec = *in.DefaultConfirmCriticalSec
+	}
+	defWarnSec := prev.DefaultConfirmWarnSec
+	if in.DefaultConfirmWarnSec != nil {
+		defWarnSec = *in.DefaultConfirmWarnSec
+	}
+	defRecoverSec := prev.DefaultRecoverSec
+	if in.DefaultRecoverSec != nil {
+		defRecoverSec = *in.DefaultRecoverSec
+	}
+	tvAllowUnauth := prev.NocTVAllowUnauth
+	if in.NocTVAllowUnauth != nil {
+		v := *in.NocTVAllowUnauth
+		tvAllowUnauth = &v
+	}
+	tvTokenEnc := prev.NocTVKioskTokenEnc
+	if in.UpdateTVKioskToken {
+		if in.NocTVKioskTokenEnc == nil {
+			tvTokenEnc = []byte{}
+		} else {
+			tvTokenEnc = in.NocTVKioskTokenEnc
+		}
+	}
+
+	st, err := scanSystemSettings(s.pool.QueryRow(ctx, `
 		UPDATE system_settings
-		SET raw_retention_days = $1, agg_retention_days = $2, default_quorum_min = $3, brand_name = $4,
-		    alerting_enabled = COALESCE($5, alerting_enabled), updated_at = NOW()
+		SET raw_retention_days = $1,
+		    agg_retention_days = $2,
+		    default_quorum_min = $3,
+		    brand_name = $4,
+		    alerting_enabled = $5,
+		    public_base_url = $6,
+		    alert_timezone = $7,
+		    default_confirm_critical_sec = $8,
+		    default_confirm_warn_sec = $9,
+		    default_recover_sec = $10,
+		    noc_tv_allow_unauth = $11,
+		    noc_tv_kiosk_token_enc = $12,
+		    updated_at = NOW()
 		WHERE id = 1
-		RETURNING raw_retention_days, agg_retention_days, default_quorum_min, COALESCE(brand_name, ''), alerting_enabled, updated_at
-	`, rawDays, aggDays, defaultQuorum, brandName, alertingEnabled).Scan(&st.RawRetentionDays, &st.AggRetentionDays, &st.DefaultQuorumMin, &st.BrandName, &st.AlertingEnabled, &st.UpdatedAt)
+		RETURNING `+settingsSelectCols,
+		rawDays, aggDays, defaultQuorum, brandName, alertingEnabled,
+		publicBaseURL, alertTimezone, defCritSec, defWarnSec, defRecoverSec,
+		tvAllowUnauth, tvTokenEnc,
+	))
 	if err != nil {
 		return st, mapPGError(err)
 	}
 
-	rawInterval := fmt.Sprintf("%d days", rawDays)
-	aggInterval := fmt.Sprintf("%d days", aggDays)
+	// Only re-apply TimescaleDB retention policies when retention days actually changed.
+	if rawDays != prev.RawRetentionDays || aggDays != prev.AggRetentionDays {
+		rawInterval := fmt.Sprintf("%d days", rawDays)
+		aggInterval := fmt.Sprintf("%d days", aggDays)
 
-	policies := []struct {
-		relation string
-		interval string
-	}{
-		{"ping_samples", rawInterval},
-		{"agg_1m", aggInterval},
-		{"agg_5m", aggInterval},
-		{"agg_1h", aggInterval},
-	}
-
-	for _, p := range policies {
-		if _, err := s.pool.Exec(ctx, `SELECT remove_retention_policy($1, if_exists => TRUE)`, p.relation); err != nil {
-			return st, fmt.Errorf("remove retention %s: %w", p.relation, err)
+		policies := []struct {
+			relation string
+			interval string
+		}{
+			{"ping_samples", rawInterval},
+			{"agg_1m", aggInterval},
+			{"agg_5m", aggInterval},
+			{"agg_1h", aggInterval},
 		}
-		if _, err := s.pool.Exec(ctx, `SELECT add_retention_policy($1, $2::interval, if_not_exists => TRUE)`, p.relation, p.interval); err != nil {
-			return st, fmt.Errorf("add retention %s: %w", p.relation, err)
+
+		for _, p := range policies {
+			if _, err := s.pool.Exec(ctx, `SELECT remove_retention_policy($1, if_exists => TRUE)`, p.relation); err != nil {
+				return st, fmt.Errorf("remove retention %s: %w", p.relation, err)
+			}
+			if _, err := s.pool.Exec(ctx, `SELECT add_retention_policy($1, $2::interval, if_not_exists => TRUE)`, p.relation, p.interval); err != nil {
+				return st, fmt.Errorf("add retention %s: %w", p.relation, err)
+			}
 		}
 	}
 
 	return st, nil
+}
+
+func (s *Store) UpdateSettingsAndRetention(ctx context.Context, rawDays, aggDays, defaultQuorum int, brandName string, alertingEnabled *bool) (SystemSettings, error) {
+	return s.UpdateSettings(ctx, SettingsUpdateInput{
+		RawRetentionDays: &rawDays,
+		AggRetentionDays: &aggDays,
+		DefaultQuorumMin: &defaultQuorum,
+		BrandName:        &brandName,
+		AlertingEnabled:  alertingEnabled,
+	})
 }
 
 // --- TV Display Presets ---

@@ -521,5 +521,17 @@ describe("TargetsPage search, filters, and pagination", () => {
     expect(
       screen.queryByTestId("keyboard-shortcuts-modal")
     ).not.toBeInTheDocument();
+
+    // Group management links safely to /settings?tab=groups (no inline 1-click delete buttons on chips)
+    const manageGroupsLink = screen.getByTestId("targets-manage-groups-link");
+    expect(manageGroupsLink).toHaveAttribute("href", "/settings?tab=groups");
+    expect(
+      screen.queryByRole("button", { name: /Delete group Public DNS/i })
+    ).not.toBeInTheDocument();
+
+    // Target edit modal links to /settings?tab=rules&target_id=...
+    await user.click(screen.getByRole("button", { name: "Edit target Monitor Node 01" }));
+    const customRulesLink = screen.getByRole("link", { name: /Customize in Settings/i });
+    expect(customRulesLink.getAttribute("href")).toMatch(/^\/settings\?tab=rules&target_id=t-01/);
   });
 });

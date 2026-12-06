@@ -2,266 +2,351 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Save, Shield } from "lucide-react";
-import { NocShell } from "@/components/layout/NocShell";
-import { ApiError, apiRequest, type SystemSettings } from "@/lib/api";
 import {
-  DEFAULT_EVIDENCE_BRAND_NAME,
-  getEvidenceBrandName,
-  saveEvidenceBrandName,
-} from "@/lib/export-chart-png";
+  Bell,
+  FolderKanban,
+  Monitor,
+  Settings,
+  ShieldAlert,
+} from "lucide-react";
+import { NocShell } from "@/components/layout/NocShell";
+import {
+  SettingsGeneralTab,
+} from "@/components/settings/SettingsGeneralTab";
+import {
+  SettingsNotificationsTab,
+} from "@/components/settings/SettingsNotificationsTab";
+import {
+  SettingsAlertRulesTab,
+  type AlertRulePrefill,
+} from "@/components/settings/SettingsAlertRulesTab";
+import {
+  SettingsTargetGroupsTab,
+} from "@/components/settings/SettingsTargetGroupsTab";
+import {
+  SettingsTvSecurityTab,
+} from "@/components/settings/SettingsTvSecurityTab";
+import {
+  ApiError,
+  apiRequest,
+  type AlertChannel,
+  type AlertRule,
+  type MatrixCell,
+  type MatrixSnapshot,
+  type Probe,
+  type SystemSettings,
+  type Target,
+  type TargetGroup,
+  type TVPreset,
+} from "@/lib/api";
+import { saveEvidenceBrandName } from "@/lib/export-chart-png";
+
+type SettingsTabKey = "general" | "notifications" | "rules" | "groups" | "tv";
+
+const VALID_TABS = new Set<SettingsTabKey>([
+  "general",
+  "notifications",
+  "rules",
+  "groups",
+  "tv",
+]);
+
+function parseInitialTabAndPrefill(): {
+  tab: SettingsTabKey;
+  prefill: AlertRulePrefill | null;
+} {
+  if (typeof window === "undefined") {
+    return { tab: "general", prefill: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawTab = (params.get("tab") ?? "").toLowerCase() as SettingsTabKey;
+  const targetId = params.get("target_id");
+  const metric = params.get("metric");
+  const threshold = params.get("threshold");
+  const prefill =
+    targetId || metric || threshold ? { targetId, metric, threshold } : null;
+
+  if (VALID_TABS.has(rawTab)) {
+    return { tab: rawTab, prefill };
+  }
+  if (prefill) {
+    return { tab: "rules", prefill };
+  }
+  return { tab: "general", prefill: null };
+}
 
 export default function SettingsPage() {
   const router = useRouter();
-  const [rawDays, setRawDays] = useState(14);
-  const [aggDays, setAggDays] = useState(730);
-  const [defaultQuorum, setDefaultQuorum] = useState(2);
-  const [brandName, setBrandName] = useState("");
+  const [activeTab, setActiveTab] = useState<SettingsTabKey>("general");
+  const [rulePrefill, setRulePrefill] = useState<AlertRulePrefill | null>(null);
 
-  const [currentPassword, setCurrentPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
+  const [settings, setSettings] = useState<SystemSettings | null>(null);
+  const [channels, setChannels] = useState<AlertChannel[]>([]);
+  const [rules, setRules] = useState<AlertRule[]>([]);
+  const [groups, setGroups] = useState<TargetGroup[]>([]);
+  const [targets, setTargets] = useState<Target[]>([]);
+  const [probes, setProbes] = useState<Probe[]>([]);
+  const [matrixCells, setMatrixCells] = useState<MatrixCell[]>([]);
+  const [tvPresets, setTvPresets] = useState<TVPreset[]>([]);
+
+  const [loading, setLoading] = useState(true);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
-  const loadSettings = useCallback(async () => {
+  useEffect(() => {
+    const parsed = parseInitialTabAndPrefill();
+    setActiveTab(parsed.tab);
+    setRulePrefill(parsed.prefill);
+  }, []);
+
+  const selectTab = useCallback((tab: SettingsTabKey) => {
+    setActiveTab(tab);
+    setStatusMsg(null);
+    setErrMsg(null);
+    if (typeof window !== "undefined") {
+      const url = tab === "general" ? "/settings" : `/settings?tab=${tab}`;
+      window.history.replaceState(null, "", url);
+    }
+  }, []);
+
+  const loadAll = useCallback(async () => {
     try {
       const s = await apiRequest<SystemSettings>("/api/settings");
-      setRawDays(s.raw_retention_days);
-      setAggDays(s.agg_retention_days);
-      setDefaultQuorum(s.default_quorum_min);
-      const serverBrand = (s.brand_name ?? "").trim();
-      setBrandName(serverBrand);
-      saveEvidenceBrandName(serverBrand);
+      setSettings(s);
+      saveEvidenceBrandName((s.brand_name ?? "").trim());
+
+      const [chRes, rRes, gRes, tRes, pRes, mRes, tvRes] = await Promise.all([
+        apiRequest<AlertChannel[]>("/api/alerts/channels").catch(() => [] as AlertChannel[]),
+        apiRequest<AlertRule[]>("/api/alerts/rules").catch(() => [] as AlertRule[]),
+        apiRequest<TargetGroup[]>("/api/groups").catch(() => [] as TargetGroup[]),
+        apiRequest<Target[]>("/api/targets").catch(() => [] as Target[]),
+        apiRequest<Probe[]>("/api/probes").catch(() => [] as Probe[]),
+        apiRequest<MatrixSnapshot>("/api/matrix").catch(() => null as MatrixSnapshot | null),
+        apiRequest<TVPreset[]>("/api/tv/presets").catch(() => [] as TVPreset[]),
+      ]);
+
+      setChannels(Array.isArray(chRes) ? chRes : []);
+      setRules(Array.isArray(rRes) ? rRes : []);
+      setGroups(Array.isArray(gRes) ? gRes : []);
+      setTargets(Array.isArray(tRes) ? tRes : []);
+      setProbes(Array.isArray(pRes) ? pRes : []);
+      setMatrixCells(Array.isArray(mRes?.cells) ? mRes.cells : []);
+      setTvPresets(Array.isArray(tvRes) ? tvRes : []);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login");
       }
+    } finally {
+      setLoading(false);
     }
   }, [router]);
 
   useEffect(() => {
-    const cached = getEvidenceBrandName();
-    if (cached && cached !== DEFAULT_EVIDENCE_BRAND_NAME) {
-      setBrandName(cached);
-    }
-    void loadSettings();
-  }, [loadSettings]);
+    void loadAll();
+  }, [loadAll]);
 
-  async function handleSaveRetention(e: React.FormEvent) {
-    e.preventDefault();
-    setStatusMsg(null);
-    setErrMsg(null);
-    try {
-      const cleanBrand = brandName.trim();
-      await apiRequest("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({
-          raw_retention_days: Number(rawDays),
-          agg_retention_days: Number(aggDays),
-          default_quorum_min: Number(defaultQuorum),
-          brand_name: cleanBrand,
-        }),
-      });
-      setBrandName(cleanBrand);
-      saveEvidenceBrandName(cleanBrand);
-      setStatusMsg("System settings & screenshot watermark saved.");
-    } catch (err) {
-      setErrMsg(err instanceof ApiError ? err.detail : "Failed to save settings");
+  const handleSettingsUpdated = useCallback((next: SystemSettings) => {
+    setSettings(next);
+    if (typeof next.brand_name === "string") {
+      saveEvidenceBrandName(next.brand_name.trim());
     }
-  }
+  }, []);
 
-  async function handlePasswordChange(e: React.FormEvent) {
-    e.preventDefault();
-    setStatusMsg(null);
-    setErrMsg(null);
-    try {
-      await apiRequest("/api/auth/password", {
-        method: "PUT",
-        body: JSON.stringify({
-          current_password: currentPassword,
-          new_password: newPassword,
-        }),
-      });
-      setCurrentPassword("");
-      setNewPassword("");
-      setStatusMsg("Administrator password updated.");
-    } catch (err) {
-      setErrMsg(err instanceof ApiError ? err.detail : "Password update failed");
-    }
-  }
+  const alertingPaused = settings?.alerting_enabled === false;
+
+  const tabs: Array<{
+    key: SettingsTabKey;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: string;
+    badgeTone?: "default" | "warn";
+  }> = [
+    { key: "general", label: "General", icon: Settings },
+    {
+      key: "notifications",
+      label: "Notifications",
+      icon: Bell,
+      badge: alertingPaused ? "OFF" : String(channels.length),
+      badgeTone: alertingPaused ? "warn" : "default",
+    },
+    {
+      key: "rules",
+      label: "Alert Rules",
+      icon: ShieldAlert,
+      badge: String(rules.length),
+    },
+    {
+      key: "groups",
+      label: "Target Groups",
+      icon: FolderKanban,
+      badge: String(groups.length),
+    },
+    {
+      key: "tv",
+      label: "TV & Security",
+      icon: Monitor,
+      badge: String(tvPresets.length),
+    },
+  ];
 
   return (
     <NocShell>
-      <div className="max-w-3xl space-y-6">
-        <div>
-          <h1 className="text-xl font-bold text-zinc-50">
-            System Settings &amp; Retention
-          </h1>
-          <p className="text-xs text-zinc-400">
-            Tune TimescaleDB hypertable drop policies and manage NOC admin credentials.
-          </p>
+      <div className="max-w-5xl space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold text-zinc-50">
+              System Settings Hub
+            </h1>
+            <p className="text-xs text-zinc-400">
+              Manage branding, live alert links &amp; timezone, notification channels, quorum alert rules, target groups, and NOC TV security in one place.
+            </p>
+          </div>
+          {settings && (
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+              <span
+                className={`rounded-full border px-2.5 py-0.5 ${
+                  alertingPaused
+                    ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                    : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                }`}
+              >
+                Alerting: {alertingPaused ? "PAUSED" : "ON"}
+              </span>
+              <span className="rounded-full border border-border bg-surface px-2.5 py-0.5 text-zinc-300">
+                TZ: {settings.effective_alert_timezone || "Asia/Jakarta"}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* 5-Tab Bar */}
+        <div
+          role="tablist"
+          aria-label="Settings sections"
+          className="flex flex-wrap gap-1.5 border-b border-border pb-3"
+        >
+          {tabs.map((t) => {
+            const Icon = t.icon;
+            const selected = activeTab === t.key;
+            return (
+              <button
+                key={t.key}
+                type="button"
+                role="tab"
+                id={`settings-tab-${t.key}`}
+                aria-selected={selected}
+                aria-controls={`settings-panel-${t.key}`}
+                data-testid={`settings-tab-${t.key}`}
+                onClick={() => selectTab(t.key)}
+                className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                  selected
+                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-200"
+                    : "border-border bg-surface text-zinc-300 hover:border-zinc-600 hover:text-zinc-100"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t.label}</span>
+                {t.badge !== undefined && (
+                  <span
+                    className={`rounded px-1.5 py-0 font-mono text-[10px] ${
+                      t.badgeTone === "warn"
+                        ? "bg-amber-500/20 text-amber-200"
+                        : selected
+                        ? "bg-emerald-500/20 text-emerald-200"
+                        : "bg-canvas text-zinc-400"
+                    }`}
+                  >
+                    {t.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {statusMsg && (
-          <div role="status" className="rounded border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-300">
+          <div
+            role="status"
+            className="rounded border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-300"
+          >
             {statusMsg}
           </div>
         )}
         {errMsg && (
-          <div role="alert" className="rounded border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
+          <div
+            role="alert"
+            className="rounded border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-300"
+          >
             {errMsg}
           </div>
         )}
 
-        <form
-          onSubmit={handleSaveRetention}
-          className="rounded-lg border border-border bg-surface p-5 space-y-4"
-        >
-          <h2 className="text-sm font-semibold text-zinc-100">
-            TimescaleDB Retention &amp; Screenshot Branding
-          </h2>
-          <div>
-            <label htmlFor="brand-name" className="mb-1 block text-xs text-zinc-300">
-              Screenshot Watermark / Organization Name (Bottom-Left PNG)
-            </label>
-            <input
-              id="brand-name"
-              type="text"
-              maxLength={80}
-              placeholder={DEFAULT_EVIDENCE_BRAND_NAME}
-              value={brandName}
-              onChange={(e) => setBrandName(e.target.value)}
-              className="w-full rounded border border-border bg-canvas px-3 py-2 text-sm font-mono text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
-            />
-            <div
-              data-testid="watermark-live-preview"
-              className="mt-2 flex items-center justify-between gap-2 rounded border border-border/70 bg-canvas/80 px-3 py-1.5 text-[11px]"
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="shrink-0 text-zinc-500 uppercase tracking-wider text-[10px]">
-                  PNG Preview
-                </span>
-                <span
-                  data-testid="watermark-live-preview-text"
-                  className="truncate font-mono font-semibold text-zinc-200"
-                >
-                  {brandName.trim() || DEFAULT_EVIDENCE_BRAND_NAME}
-                </span>
-              </div>
-              <span
-                className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                  brandName.trim()
-                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                    : "border-border bg-elevated text-zinc-400"
-                }`}
-              >
-                {brandName.trim() ? "Custom" : "Default"}
-              </span>
-            </div>
-            <p className="mt-1 text-[11px] text-zinc-400">
-              Leave blank to automatically fallback to{" "}
-              <span className="font-mono text-zinc-200">{DEFAULT_EVIDENCE_BRAND_NAME}</span>.
-            </p>
-          </div>
-          <div className="grid gap-4 sm:grid-cols-3">
-            <div>
-              <label htmlFor="raw-days" className="mb-1 block text-xs text-zinc-300">
-                Raw 1s Samples (Days)
-              </label>
-              <input
-                id="raw-days"
-                type="number"
-                min={1}
-                max={90}
-                value={rawDays}
-                onChange={(e) => setRawDays(Number(e.target.value))}
-                className="w-full rounded border border-border bg-canvas px-3 py-2 text-sm font-mono text-zinc-100"
+        {loading && !settings ? (
+          <div className="h-48 animate-pulse rounded-lg border border-border bg-surface" />
+        ) : (
+          <div
+            role="tabpanel"
+            id={`settings-panel-${activeTab}`}
+            aria-labelledby={`settings-tab-${activeTab}`}
+          >
+            {activeTab === "general" && (
+              <SettingsGeneralTab
+                settings={settings}
+                onSettingsUpdated={handleSettingsUpdated}
+                onStatus={setStatusMsg}
+                onError={setErrMsg}
               />
-            </div>
-            <div>
-              <label htmlFor="agg-days" className="mb-1 block text-xs text-zinc-300">
-                Aggregates 1m/5m/1h (Days)
-              </label>
-              <input
-                id="agg-days"
-                type="number"
-                min={30}
-                max={3650}
-                value={aggDays}
-                onChange={(e) => setAggDays(Number(e.target.value))}
-                className="w-full rounded border border-border bg-canvas px-3 py-2 text-sm font-mono text-zinc-100"
+            )}
+            {activeTab === "notifications" && (
+              <SettingsNotificationsTab
+                settings={settings}
+                channels={channels}
+                rules={rules}
+                groups={groups}
+                onSettingsUpdated={handleSettingsUpdated}
+                onReloadAll={loadAll}
+                onStatus={setStatusMsg}
+                onError={setErrMsg}
               />
-            </div>
-            <div>
-              <label htmlFor="def-quorum" className="mb-1 block text-xs text-zinc-300">
-                Default Alert Quorum
-              </label>
-              <input
-                id="def-quorum"
-                type="number"
-                min={1}
-                value={defaultQuorum}
-                onChange={(e) => setDefaultQuorum(Number(e.target.value))}
-                className="w-full rounded border border-border bg-canvas px-3 py-2 text-sm font-mono text-zinc-100"
+            )}
+            {activeTab === "rules" && (
+              <SettingsAlertRulesTab
+                settings={settings}
+                rules={rules}
+                channels={channels}
+                targets={targets}
+                groups={groups}
+                probes={probes}
+                matrixCells={matrixCells}
+                initialPrefill={rulePrefill}
+                onReloadAll={loadAll}
+                onStatus={setStatusMsg}
+                onError={setErrMsg}
               />
-            </div>
-          </div>
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
-            >
-              <Save className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Save Settings</span>
-            </button>
-          </div>
-        </form>
-
-        <form
-          onSubmit={handlePasswordChange}
-          className="rounded-lg border border-border bg-surface p-5 space-y-4"
-        >
-          <div className="flex items-center gap-2">
-            <Shield className="h-4 w-4 text-cyan-400" aria-hidden="true" />
-            <h2 className="text-sm font-semibold text-zinc-100">
-              Update Admin Password
-            </h2>
-          </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="cur-pw" className="mb-1 block text-xs text-zinc-300">
-                Current Password
-              </label>
-              <input
-                id="cur-pw"
-                type="password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                className="w-full rounded border border-border bg-canvas px-3 py-2 text-sm text-zinc-100"
+            )}
+            {activeTab === "groups" && (
+              <SettingsTargetGroupsTab
+                groups={groups}
+                targets={targets}
+                channels={channels}
+                rules={rules}
+                onReloadAll={loadAll}
+                onStatus={setStatusMsg}
+                onError={setErrMsg}
               />
-            </div>
-            <div>
-              <label htmlFor="new-pw" className="mb-1 block text-xs text-zinc-300">
-                New Password (min 8 chars)
-              </label>
-              <input
-                id="new-pw"
-                type="password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                className="w-full rounded border border-border bg-canvas px-3 py-2 text-sm text-zinc-100"
+            )}
+            {activeTab === "tv" && (
+              <SettingsTvSecurityTab
+                settings={settings}
+                presets={tvPresets}
+                onSettingsUpdated={handleSettingsUpdated}
+                onReloadAll={loadAll}
+                onStatus={setStatusMsg}
+                onError={setErrMsg}
               />
-            </div>
+            )}
           </div>
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              className="rounded-md border border-border bg-elevated px-4 py-2 text-xs font-semibold text-zinc-100 hover:border-zinc-500"
-            >
-              Update Password
-            </button>
-          </div>
-        </form>
+        )}
       </div>
     </NocShell>
   );

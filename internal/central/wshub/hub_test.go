@@ -160,4 +160,13 @@ func TestHandleLiveWSKioskTokenBoundary(t *testing.T) {
 	if recWrongScope.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when kiosk cookie used without scope=tv, got %d", recWrongScope.Code)
 	}
+
+	// Disabling public TV access must immediately reject even a valid kiosk key
+	h.SetNocTVAllowUnauth(false)
+	reqDisabled := httptest.NewRequest(http.MethodGet, "/ws/live?scope=tv&key=kiosk_secret_2026", nil)
+	recDisabled := httptest.NewRecorder()
+	h.HandleLiveWS(recDisabled, reqDisabled)
+	if recDisabled.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when nocTVAllowUnauth=false even with valid kiosk key, got %d", recDisabled.Code)
+	}
 }

@@ -109,16 +109,42 @@ func DetermineSeverity(metric string, peak float64) string {
 	}
 }
 
-// ResolveConfirmDuration returns the anti-blip confirmation wait duration.
+// ResolveConfirmDuration returns the anti-blip confirmation wait duration using standard defaults.
 // ConfirmSec == 0 uses Smart Auto defaults (25s for critical/DOWN, 60s for warn/intermittent).
 func ResolveConfirmDuration(rule db.AlertRule, severity string) time.Duration {
+	return ResolveConfirmDurationWithDefaults(rule, severity, int(DefaultConfirmCritical.Seconds()), int(DefaultConfirmWarn.Seconds()))
+}
+
+// ResolveConfirmDurationWithDefaults resolves confirmation wait duration honoring DB system settings
+// when rule.ConfirmSec == 0 (Smart Auto).
+func ResolveConfirmDurationWithDefaults(rule db.AlertRule, severity string, defaultCriticalSec, defaultWarnSec int) time.Duration {
 	if rule.ConfirmSec > 0 {
 		return time.Duration(rule.ConfirmSec) * time.Second
 	}
 	if severity == "critical" {
-		return DefaultConfirmCritical
+		if defaultCriticalSec < 0 {
+			return DefaultConfirmCritical
+		}
+		return time.Duration(defaultCriticalSec) * time.Second
 	}
-	return DefaultConfirmWarn
+	if defaultWarnSec < 0 {
+		return DefaultConfirmWarn
+	}
+	return time.Duration(defaultWarnSec) * time.Second
+}
+
+// ResolveEffectiveChannelIDs computes the 3-tier routing priority:
+// 1) Explicit channel_ids on the AlertRule
+// 2) Default channel_ids configured on the Target's Group
+// 3) Empty slice (broadcast to all enabled channels).
+func ResolveEffectiveChannelIDs(ruleChannels, groupDefaultChannels []uuid.UUID) []uuid.UUID {
+	if len(ruleChannels) > 0 {
+		return ruleChannels
+	}
+	if len(groupDefaultChannels) > 0 {
+		return groupDefaultChannels
+	}
+	return nil
 }
 
 // EvaluateTargetQuorum evaluates how many probes violate a rule's threshold over the sample window.
@@ -330,7 +356,31 @@ func (e *Evaluator) pruneStates(active map[alertStateKey]bool) {
 	}
 }
 
+// ClearIncidentState resets in-memory anti-blip / anti-flap holddown state for a manually closed incident.
+func (e *Evaluator) ClearIncidentState(ruleID uuid.UUID, targetID *uuid.UUID) {
+	tid := uuid.Nil
+	if targetID != nil {
+		tid = *targetID
+	}
+	key := alertStateKey{ruleID: ruleID, targetID: tid}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if st, ok := e.states[key]; ok {
+		st.pendingSince = nil
+		st.escalateSince = nil
+		st.recoverSince = nil
+		if !st.inFlight {
+			delete(e.states, key)
+		}
+	}
+}
+
 func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
+	effectiveBaseURL := e.publicBaseURL
+	effectiveTimezone := ""
+	defaultCritSec := int(DefaultConfirmCritical.Seconds())
+	defaultWarnSec := int(DefaultConfirmWarn.Seconds())
+
 	if ss, ok := e.store.(AlertSettingsStore); ok {
 		st, err := ss.GetSettings(ctx)
 		if err != nil {
@@ -339,6 +389,20 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 		if !st.AlertingEnabled {
 			e.pruneStates(nil)
 			return nil
+		}
+		if base := strings.TrimRight(strings.TrimSpace(st.PublicBaseURL), "/"); base != "" {
+			effectiveBaseURL = base
+		}
+		if tz := strings.TrimSpace(st.AlertTimezone); tz != "" {
+			effectiveTimezone = tz
+		}
+		if st.DefaultConfirmCriticalSec > 0 || st.DefaultConfirmWarnSec > 0 || !st.UpdatedAt.IsZero() {
+			if st.DefaultConfirmCriticalSec >= 0 {
+				defaultCritSec = st.DefaultConfirmCriticalSec
+			}
+			if st.DefaultConfirmWarnSec >= 0 {
+				defaultWarnSec = st.DefaultConfirmWarnSec
+			}
 		}
 	}
 
@@ -363,11 +427,11 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	groupNames := make(map[uuid.UUID]string)
+	groupsByID := make(map[uuid.UUID]db.TargetGroup)
 	if gs, ok := e.store.(GroupStore); ok {
 		if groups, err := gs.ListGroups(ctx); err == nil {
 			for _, g := range groups {
-				groupNames[g.ID] = g.Name
+				groupsByID[g.ID] = g
 			}
 		}
 	}
@@ -393,7 +457,7 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 			key := alertStateKey{ruleID: rule.ID, targetID: uuid.Nil}
 			activeKeys[key] = true
 			existingOpen, isOpen := openByKey[key]
-			e.evalProbeOffline(ctx, rule, probes, key, existingOpen, isOpen, now)
+			e.evalProbeOffline(ctx, rule, probes, key, existingOpen, isOpen, now, effectiveBaseURL, effectiveTimezone, defaultCritSec, defaultWarnSec)
 			continue
 		}
 
@@ -492,34 +556,44 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 			})
 
 			groupName := ""
+			var groupDefaultChannels []uuid.UUID
 			if target.GroupID != nil {
-				groupName = groupNames[*target.GroupID]
+				if grp, ok := groupsByID[*target.GroupID]; ok {
+					groupName = grp.Name
+					groupDefaultChannels = grp.DefaultChannelIDs
+				}
 			}
+			effectiveChannels := ResolveEffectiveChannelIDs(rule.ChannelIDs, groupDefaultChannels)
 			tid := target.ID
 			isMuted := target.MutedUntil != nil && now.Before(*target.MutedUntil)
 			e.reconcileIncidentState(ctx, incidentEvalInput{
-				rule:            rule,
-				targetID:        &tid,
-				targetName:      target.Name,
-				targetHost:      target.Host,
-				targetProtocol:  formatTargetProtocol(target.ProbeType, target.PortOrPath),
-				groupName:       groupName,
-				muted:           isMuted,
-				key:             key,
-				existingOpen:    existingOpen,
-				isOpen:          isOpen,
-				breached:        res.QuorumMet,
-				breachingProbes: res.BreachingProbes,
-				probeBreakdown:  res.ProbeBreakdown,
-				currentProbes:   currentProbes,
-				peakVal:         res.PeakValue,
-				effectiveThresh: res.EffectiveThreshold,
-				effectiveQuorum: effectiveRule.QuorumMinProbes,
-				totalProbes:     onlineCount,
-				onlineProbes:    onlineCount,
-				canResolve:      onlineCount > 0 && reportingCount > 0,
-				resolvedSummary: "Connection restored after ",
-				now:             now,
+				rule:                 rule,
+				channelIDs:           effectiveChannels,
+				publicBaseURL:        effectiveBaseURL,
+				timezone:             effectiveTimezone,
+				defaultConfirmCrit:   defaultCritSec,
+				defaultConfirmWarn:   defaultWarnSec,
+				targetID:             &tid,
+				targetName:           target.Name,
+				targetHost:           target.Host,
+				targetProtocol:       formatTargetProtocol(target.ProbeType, target.PortOrPath),
+				groupName:            groupName,
+				muted:                isMuted,
+				key:                  key,
+				existingOpen:         existingOpen,
+				isOpen:               isOpen,
+				breached:             res.QuorumMet,
+				breachingProbes:      res.BreachingProbes,
+				probeBreakdown:       res.ProbeBreakdown,
+				currentProbes:        currentProbes,
+				peakVal:              res.PeakValue,
+				effectiveThresh:      res.EffectiveThreshold,
+				effectiveQuorum:      effectiveRule.QuorumMinProbes,
+				totalProbes:          onlineCount,
+				onlineProbes:         onlineCount,
+				canResolve:           onlineCount > 0 && reportingCount > 0,
+				resolvedSummary:      "Connection restored after ",
+				now:                  now,
 			})
 		}
 	}
@@ -560,8 +634,13 @@ func formatTargetProtocol(probeType, portOrPath string) string {
 }
 
 type incidentEvalInput struct {
-	rule            db.AlertRule
-	targetID        *uuid.UUID
+	rule               db.AlertRule
+	channelIDs         []uuid.UUID
+	publicBaseURL      string
+	timezone           string
+	defaultConfirmCrit int
+	defaultConfirmWarn int
+	targetID           *uuid.UUID
 	targetName      string
 	targetHost      string
 	targetProtocol  string
@@ -608,7 +687,7 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 		startedAt := now
 		if !in.isOpen {
 			st.escalateSince = nil
-			confirmDur := ResolveConfirmDuration(in.rule, severity)
+			confirmDur := ResolveConfirmDurationWithDefaults(in.rule, severity, in.defaultConfirmCrit, in.defaultConfirmWarn)
 			if st.pendingSince == nil {
 				tCopy := now
 				st.pendingSince = &tCopy
@@ -618,7 +697,7 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 			}
 			startedAt = *st.pendingSince
 		} else if in.existingOpen.Severity == "warn" && severity == "critical" {
-			confirmDur := ResolveConfirmDuration(in.rule, "critical")
+			confirmDur := ResolveConfirmDurationWithDefaults(in.rule, "critical", in.defaultConfirmCrit, in.defaultConfirmWarn)
 			if confirmDur > 0 {
 				if st.escalateSince == nil {
 					tCopy := now
@@ -730,13 +809,14 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 			CurrentProbes:    in.currentProbes,
 			MTRBottleneck:    mtrBottleneck,
 			IsReminder:       needsReminder,
-			DashboardBaseURL: e.publicBaseURL,
+			DashboardBaseURL: in.publicBaseURL,
+			Timezone:         in.timezone,
 			ReplyToByChannel: replyMap,
 			Summary:          summary,
 			StartedAt:        inc.StartedAt.Format(time.RFC3339),
 			DurationSec:      elapsedSec,
 			Timestamp:        now.Format(time.RFC3339),
-			ChannelIDs:       in.rule.ChannelIDs,
+			ChannelIDs:       in.channelIDs,
 		})
 		if e.hub != nil && in.targetID != nil {
 			e.hub.BroadcastUI("matrix", protocol.LiveEvent{
@@ -831,14 +911,15 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 			AffectedProbes:     resolved.AffectedProbes,
 			CurrentProbes:      in.currentProbes,
 			MTRBottleneck:      mtrBottleneck,
-			DashboardBaseURL:   e.publicBaseURL,
+			DashboardBaseURL:   in.publicBaseURL,
+			Timezone:           in.timezone,
 			ReplyToByChannel:   replyMap,
 			Summary:            in.resolvedSummary + FormatDurationSLA(durSec),
 			StartedAt:          resolved.StartedAt.Format(time.RFC3339),
 			ResolvedAt:         resolveAt.Format(time.RFC3339),
 			DurationSec:        durSec,
 			Timestamp:          now.Format(time.RFC3339),
-			ChannelIDs:         in.rule.ChannelIDs,
+			ChannelIDs:         in.channelIDs,
 		})
 	}
 	if e.hub != nil && in.targetID != nil {
@@ -858,6 +939,10 @@ func (e *Evaluator) evalProbeOffline(
 	existingOpen db.Incident,
 	isOpen bool,
 	now time.Time,
+	publicBaseURL string,
+	timezone string,
+	defaultCritSec int,
+	defaultWarnSec int,
 ) {
 	var offlineNames []string
 	var maxOfflineSec float64
@@ -900,9 +985,14 @@ func (e *Evaluator) evalProbeOffline(
 	}
 
 	e.reconcileIncidentState(ctx, incidentEvalInput{
-		rule:            rule,
-		targetID:        nil,
-		targetName:      "Monitoring Probes",
+		rule:               rule,
+		channelIDs:         rule.ChannelIDs,
+		publicBaseURL:      publicBaseURL,
+		timezone:           timezone,
+		defaultConfirmCrit: defaultCritSec,
+		defaultConfirmWarn: defaultWarnSec,
+		targetID:           nil,
+		targetName:         "Monitoring Probes",
 		key:             key,
 		existingOpen:    existingOpen,
 		isOpen:          isOpen,

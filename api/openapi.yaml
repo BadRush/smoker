@@ -303,9 +303,118 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: reassign_to
+          in: query
+          required: false
+          description: Optional destination group UUID to migrate targets into before deletion
+          schema:
+            type: string
+            format: uuid
       responses:
         '204':
           description: Deleted
+  /api/groups/{id}/targets:
+    put:
+      operationId: setGroupTargets
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_ids]
+              properties:
+                target_ids:
+                  type: array
+                  items: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Updated group target membership
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [group_id, assigned_count]
+                properties:
+                  group_id: { type: string, format: uuid }
+                  assigned_count: { type: integer }
+  /api/groups/{id}/mute:
+    post:
+      operationId: muteGroup
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                duration_min:
+                  type: integer
+                duration_sec:
+                  type: integer
+                duration:
+                  type: string
+                muted_until:
+                  type: string
+                  format: date-time
+                  nullable: true
+      responses:
+        '200':
+          description: Updated mute window for all targets in group
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [group_id, updated_count]
+                properties:
+                  group_id: { type: string, format: uuid }
+                  updated_count: { type: integer }
+                  muted_until: { type: string, format: date-time, nullable: true }
+  /api/groups/{id}/alerting:
+    put:
+      operationId: setGroupAlerting
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [alerts_enabled]
+              properties:
+                alerts_enabled:
+                  type: boolean
+      responses:
+        '200':
+          description: Updated alerting mode for all targets in group
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [group_id, alerts_enabled, updated_count]
+                properties:
+                  group_id: { type: string, format: uuid }
+                  alerts_enabled: { type: boolean }
+                  updated_count: { type: integer }
   /api/targets:
     get:
       operationId: listTargets
@@ -673,8 +782,12 @@ paths:
             type: string
             format: uuid
       responses:
-        '204':
-          description: Deleted
+        '200':
+          description: Deleted channel with safe orphan cleanup summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteAlertChannelResponse'
   /api/alerts/channels/{id}/test:
     post:
       operationId: testAlertChannel
@@ -877,6 +990,9 @@ components:
         parent_id: { type: string, format: uuid, nullable: true }
         description: { type: string }
         sort_order: { type: integer }
+        default_channel_ids:
+          type: array
+          items: { type: string, format: uuid }
         created_at: { type: string, format: date-time }
     GroupInput:
       type: object
@@ -886,6 +1002,9 @@ components:
         parent_id: { type: string, format: uuid, nullable: true }
         description: { type: string }
         sort_order: { type: integer }
+        default_channel_ids:
+          type: array
+          items: { type: string, format: uuid }
     Target:
       type: object
       required: [id, name, host, probe_type, port_or_path, interval_sec, timeout_ms, enabled, auto_mtr_on_loss, mtr_loss_threshold, pinned_on_tv, latency_warn_ms, probe_latency_overrides, assign_all_probes, probe_ids, created_at, updated_at]
@@ -1187,6 +1306,16 @@ components:
         acknowledged_at: { type: string, format: date-time, nullable: true }
         acknowledged_by: { type: string }
         summary: { type: string }
+    DeleteAlertChannelResponse:
+      type: object
+      required: [deleted, updated_group_count, updated_rule_count, disabled_rule_names]
+      properties:
+        deleted: { type: boolean }
+        updated_group_count: { type: integer }
+        updated_rule_count: { type: integer }
+        disabled_rule_names:
+          type: array
+          items: { type: string }
     SystemSettings:
       type: object
       required: [raw_retention_days, agg_retention_days, default_quorum_min, updated_at]
@@ -1196,16 +1325,33 @@ components:
         default_quorum_min: { type: integer }
         brand_name: { type: string }
         alerting_enabled: { type: boolean }
+        public_base_url: { type: string }
+        effective_public_base_url: { type: string }
+        alert_timezone: { type: string }
+        effective_alert_timezone: { type: string }
+        default_confirm_critical_sec: { type: integer }
+        default_confirm_warn_sec: { type: integer }
+        default_recover_sec: { type: integer }
+        noc_tv_allow_unauth: { type: boolean }
+        noc_tv_kiosk_token_set: { type: boolean }
+        noc_tv_kiosk_token_hint: { type: string }
         updated_at: { type: string, format: date-time }
     SystemSettingsInput:
       type: object
-      required: [raw_retention_days, agg_retention_days, default_quorum_min]
       properties:
         raw_retention_days: { type: integer }
         agg_retention_days: { type: integer }
         default_quorum_min: { type: integer }
         brand_name: { type: string }
         alerting_enabled: { type: boolean }
+        public_base_url: { type: string }
+        alert_timezone: { type: string }
+        default_confirm_critical_sec: { type: integer }
+        default_confirm_warn_sec: { type: integer }
+        default_recover_sec: { type: integer }
+        noc_tv_allow_unauth: { type: boolean }
+        noc_tv_kiosk_token: { type: string }
+        clear_tv_kiosk_token: { type: boolean }
     SeedResult:
       type: object
       required: [groups_created, targets_created]

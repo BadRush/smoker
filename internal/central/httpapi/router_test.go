@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 type fakeHub struct {
 	updatedProbes   []db.Probe
 	broadcastEvents []protocol.LiveEvent
+	tvAllowUnauth   *bool
+	tvKioskToken    *string
 }
 
 func (h *fakeHub) HandleProbeWS(http.ResponseWriter, *http.Request) {}
@@ -36,9 +39,30 @@ func (h *fakeHub) SendRunMTR(context.Context, db.Target, *uuid.UUID) ([]string, 
 func (h *fakeHub) BroadcastUI(_ string, ev protocol.LiveEvent) {
 	h.broadcastEvents = append(h.broadcastEvents, ev)
 }
+func (h *fakeHub) SetNocTVAllowUnauth(allow bool) {
+	h.tvAllowUnauth = &allow
+}
+func (h *fakeHub) SetNocTVKioskToken(token string) {
+	h.tvKioskToken = &token
+}
+
+type fakeIncidentStateClearer struct {
+	cleared []struct {
+		ruleID   uuid.UUID
+		targetID *uuid.UUID
+	}
+}
+
+func (c *fakeIncidentStateClearer) ClearIncidentState(ruleID uuid.UUID, targetID *uuid.UUID) {
+	c.cleared = append(c.cleared, struct {
+		ruleID   uuid.UUID
+		targetID *uuid.UUID
+	}{ruleID: ruleID, targetID: targetID})
+}
 
 type fakeStore struct {
 	adminHash        string
+	groups           []db.TargetGroup
 	targets          []db.Target
 	probes           []db.Probe
 	alertRules       []db.AlertRule
@@ -46,6 +70,7 @@ type fakeStore struct {
 	incidents        []db.Incident
 	brandName        string
 	alertingDisabled bool
+	settings         *db.SystemSettings
 	tvPresets        []db.TVPreset
 }
 
@@ -97,14 +122,163 @@ func (f *fakeStore) DeleteProbe(_ context.Context, id uuid.UUID) error {
 	}
 	return nil
 }
-func (f *fakeStore) ListGroups(context.Context) ([]db.TargetGroup, error)     { return []db.TargetGroup{}, nil }
-func (f *fakeStore) CreateGroup(context.Context, string, *uuid.UUID, string, int) (db.TargetGroup, error) {
-	return db.TargetGroup{}, nil
+func (f *fakeStore) ListGroups(context.Context) ([]db.TargetGroup, error) {
+	if f.groups == nil {
+		return []db.TargetGroup{}, nil
+	}
+	return f.groups, nil
 }
-func (f *fakeStore) UpdateGroup(context.Context, uuid.UUID, string, *uuid.UUID, string, int) (db.TargetGroup, error) {
-	return db.TargetGroup{}, nil
+func (f *fakeStore) CreateGroup(_ context.Context, name string, parentID *uuid.UUID, desc string, sortOrder int, defaultChannelIDs []uuid.UUID) (db.TargetGroup, error) {
+	if defaultChannelIDs == nil {
+		defaultChannelIDs = []uuid.UUID{}
+	}
+	g := db.TargetGroup{
+		ID:                uuid.New(),
+		ParentID:          parentID,
+		Name:              name,
+		Description:       desc,
+		SortOrder:         sortOrder,
+		DefaultChannelIDs: defaultChannelIDs,
+		CreatedAt:         time.Now().UTC(),
+	}
+	f.groups = append(f.groups, g)
+	return g, nil
 }
-func (f *fakeStore) DeleteGroup(context.Context, uuid.UUID) error { return nil }
+func (f *fakeStore) UpdateGroup(_ context.Context, id uuid.UUID, name string, parentID *uuid.UUID, desc string, sortOrder int, defaultChannelIDs []uuid.UUID) (db.TargetGroup, error) {
+	if defaultChannelIDs == nil {
+		defaultChannelIDs = []uuid.UUID{}
+	}
+	for i, g := range f.groups {
+		if g.ID == id {
+			g.Name = name
+			g.ParentID = parentID
+			g.Description = desc
+			g.SortOrder = sortOrder
+			g.DefaultChannelIDs = defaultChannelIDs
+			f.groups[i] = g
+			return g, nil
+		}
+	}
+	return db.TargetGroup{}, db.ErrNotFound
+}
+func (f *fakeStore) DeleteGroup(ctx context.Context, id uuid.UUID) error {
+	return f.DeleteGroupWithReassign(ctx, id, nil)
+}
+func (f *fakeStore) DeleteGroupWithReassign(_ context.Context, id uuid.UUID, reassignTo *uuid.UUID) error {
+	idx := -1
+	for i, g := range f.groups {
+		if g.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return db.ErrNotFound
+	}
+	if reassignTo != nil {
+		foundDest := false
+		for _, g := range f.groups {
+			if g.ID == *reassignTo {
+				foundDest = true
+				break
+			}
+		}
+		if !foundDest {
+			return db.ErrNotFound
+		}
+	}
+	for i := range f.targets {
+		if f.targets[i].GroupID != nil && *f.targets[i].GroupID == id {
+			if reassignTo != nil {
+				cp := *reassignTo
+				f.targets[i].GroupID = &cp
+			} else {
+				f.targets[i].GroupID = nil
+			}
+		}
+	}
+	f.groups = append(f.groups[:idx], f.groups[idx+1:]...)
+	return nil
+}
+func (f *fakeStore) SetGroupTargets(_ context.Context, groupID uuid.UUID, targetIDs []uuid.UUID) (int64, error) {
+	found := false
+	for _, g := range f.groups {
+		if g.ID == groupID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return 0, db.ErrNotFound
+	}
+	want := make(map[uuid.UUID]bool, len(targetIDs))
+	for _, tid := range targetIDs {
+		want[tid] = true
+	}
+	var assigned int64
+	for i := range f.targets {
+		if want[f.targets[i].ID] {
+			cp := groupID
+			f.targets[i].GroupID = &cp
+			assigned++
+		} else if f.targets[i].GroupID != nil && *f.targets[i].GroupID == groupID {
+			f.targets[i].GroupID = nil
+		}
+	}
+	return assigned, nil
+}
+func (f *fakeStore) SetGroupMute(_ context.Context, groupID uuid.UUID, mutedUntil *time.Time) (int64, error) {
+	found := false
+	for _, g := range f.groups {
+		if g.ID == groupID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return 0, db.ErrNotFound
+	}
+	var updated int64
+	for i := range f.targets {
+		if f.targets[i].GroupID != nil && *f.targets[i].GroupID == groupID {
+			f.targets[i].MutedUntil = mutedUntil
+			updated++
+		}
+	}
+	return updated, nil
+}
+func (f *fakeStore) SetGroupAlertingEnabled(_ context.Context, groupID uuid.UUID, enabled bool) (int64, error) {
+	found := false
+	for _, g := range f.groups {
+		if g.ID == groupID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return 0, db.ErrNotFound
+	}
+	var updated int64
+	targetInGroup := make(map[uuid.UUID]bool)
+	for i := range f.targets {
+		if f.targets[i].GroupID != nil && *f.targets[i].GroupID == groupID {
+			f.targets[i].AlertsEnabled = enabled
+			targetInGroup[f.targets[i].ID] = true
+			updated++
+		}
+	}
+	if !enabled {
+		now := time.Now().UTC()
+		for j, inc := range f.incidents {
+			if inc.Status == "open" && inc.TargetID != nil && targetInGroup[*inc.TargetID] {
+				inc.Status = "resolved"
+				inc.ResolvedAt = &now
+				f.incidents[j] = inc
+			}
+		}
+	}
+	return updated, nil
+}
 func (f *fakeStore) ListTargets(context.Context) ([]db.Target, error) {
 	return f.targets, nil
 }
@@ -362,7 +536,60 @@ func (f *fakeStore) UpdateAlertChannel(_ context.Context, id uuid.UUID, name str
 	}
 	return db.AlertChannel{}, db.ErrNotFound
 }
-func (f *fakeStore) DeleteAlertChannel(context.Context, uuid.UUID) error { return nil }
+func (f *fakeStore) DeleteAlertChannel(_ context.Context, id uuid.UUID) (db.DeleteChannelResult, error) {
+	idx := -1
+	for i, ch := range f.alertChannels {
+		if ch.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return db.DeleteChannelResult{}, db.ErrNotFound
+	}
+	res := db.DeleteChannelResult{
+		Deleted:           true,
+		DisabledRuleNames: []string{},
+	}
+	for i, g := range f.groups {
+		filtered := make([]uuid.UUID, 0, len(g.DefaultChannelIDs))
+		removed := false
+		for _, cid := range g.DefaultChannelIDs {
+			if cid == id {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, cid)
+		}
+		if removed {
+			g.DefaultChannelIDs = filtered
+			f.groups[i] = g
+			res.UpdatedGroupCount++
+		}
+	}
+	for i, r := range f.alertRules {
+		filtered := make([]uuid.UUID, 0, len(r.ChannelIDs))
+		removed := false
+		for _, cid := range r.ChannelIDs {
+			if cid == id {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, cid)
+		}
+		if removed {
+			r.ChannelIDs = filtered
+			if len(filtered) == 0 && r.Enabled {
+				r.Enabled = false
+				res.DisabledRuleNames = append(res.DisabledRuleNames, r.Name)
+			}
+			f.alertRules[i] = r
+			res.UpdatedRuleCount++
+		}
+	}
+	f.alertChannels = append(f.alertChannels[:idx], f.alertChannels[idx+1:]...)
+	return res, nil
+}
 func (f *fakeStore) ListIncidents(context.Context, int) ([]db.Incident, error) {
 	return f.incidents, nil
 }
@@ -418,31 +645,87 @@ func (f *fakeStore) CountOpenIncidents(context.Context) (int, error) {
 	}
 	return n, nil
 }
+func (f *fakeStore) ensureSettings() *db.SystemSettings {
+	if f.settings == nil {
+		f.settings = &db.SystemSettings{
+			RawRetentionDays:          14,
+			AggRetentionDays:          730,
+			DefaultQuorumMin:          2,
+			BrandName:                 f.brandName,
+			AlertingEnabled:           !f.alertingDisabled,
+			DefaultConfirmCriticalSec: 25,
+			DefaultConfirmWarnSec:     60,
+			DefaultRecoverSec:         45,
+			UpdatedAt:                 time.Now().UTC(),
+		}
+	} else {
+		f.settings.BrandName = f.brandName
+		f.settings.AlertingEnabled = !f.alertingDisabled
+	}
+	return f.settings
+}
 func (f *fakeStore) GetSettings(context.Context) (db.SystemSettings, error) {
-	return db.SystemSettings{
-		RawRetentionDays: 14,
-		AggRetentionDays: 730,
-		DefaultQuorumMin: 2,
-		BrandName:        f.brandName,
-		AlertingEnabled:  !f.alertingDisabled,
-	}, nil
+	return *f.ensureSettings(), nil
 }
 func (f *fakeStore) SetAlertingEnabled(_ context.Context, enabled bool) (db.SystemSettings, error) {
 	f.alertingDisabled = !enabled
-	return f.GetSettings(context.Background())
+	st := f.ensureSettings()
+	st.AlertingEnabled = enabled
+	st.UpdatedAt = time.Now().UTC()
+	return *st, nil
 }
-func (f *fakeStore) UpdateSettingsAndRetention(_ context.Context, rawDays, aggDays, defaultQuorum int, brandName string, alertingEnabled *bool) (db.SystemSettings, error) {
-	f.brandName = brandName
-	if alertingEnabled != nil {
-		f.alertingDisabled = !*alertingEnabled
+func (f *fakeStore) UpdateSettings(_ context.Context, in db.SettingsUpdateInput) (db.SystemSettings, error) {
+	st := f.ensureSettings()
+	if in.RawRetentionDays != nil {
+		st.RawRetentionDays = *in.RawRetentionDays
 	}
-	return db.SystemSettings{
-		RawRetentionDays: rawDays,
-		AggRetentionDays: aggDays,
-		DefaultQuorumMin: defaultQuorum,
-		BrandName:        brandName,
-		AlertingEnabled:  !f.alertingDisabled,
-	}, nil
+	if in.AggRetentionDays != nil {
+		st.AggRetentionDays = *in.AggRetentionDays
+	}
+	if in.DefaultQuorumMin != nil {
+		st.DefaultQuorumMin = *in.DefaultQuorumMin
+	}
+	if in.BrandName != nil {
+		st.BrandName = *in.BrandName
+		f.brandName = *in.BrandName
+	}
+	if in.AlertingEnabled != nil {
+		st.AlertingEnabled = *in.AlertingEnabled
+		f.alertingDisabled = !*in.AlertingEnabled
+	}
+	if in.PublicBaseURL != nil {
+		st.PublicBaseURL = *in.PublicBaseURL
+	}
+	if in.AlertTimezone != nil {
+		st.AlertTimezone = *in.AlertTimezone
+	}
+	if in.DefaultConfirmCriticalSec != nil {
+		st.DefaultConfirmCriticalSec = *in.DefaultConfirmCriticalSec
+	}
+	if in.DefaultConfirmWarnSec != nil {
+		st.DefaultConfirmWarnSec = *in.DefaultConfirmWarnSec
+	}
+	if in.DefaultRecoverSec != nil {
+		st.DefaultRecoverSec = *in.DefaultRecoverSec
+	}
+	if in.NocTVAllowUnauth != nil {
+		v := *in.NocTVAllowUnauth
+		st.NocTVAllowUnauth = &v
+	}
+	if in.UpdateTVKioskToken {
+		st.NocTVKioskTokenEnc = in.NocTVKioskTokenEnc
+	}
+	st.UpdatedAt = time.Now().UTC()
+	return *st, nil
+}
+func (f *fakeStore) UpdateSettingsAndRetention(ctx context.Context, rawDays, aggDays, defaultQuorum int, brandName string, alertingEnabled *bool) (db.SystemSettings, error) {
+	return f.UpdateSettings(ctx, db.SettingsUpdateInput{
+		RawRetentionDays: &rawDays,
+		AggRetentionDays: &aggDays,
+		DefaultQuorumMin: &defaultQuorum,
+		BrandName:        &brandName,
+		AlertingEnabled:  alertingEnabled,
+	})
 }
 func (f *fakeStore) ListTVPresets(context.Context) ([]db.TVPreset, error) {
 	out := make([]db.TVPreset, 0, len(f.tvPresets))
@@ -1618,5 +1901,280 @@ func TestSeriesEndpointsSupport3d30dAndCustomDateRange(t *testing.T) {
 	_ = json.Unmarshal(tgtCustomRec.Body.Bytes(), &tgtOut)
 	if tgtOut.Range != "custom" || tgtOut.FromUnix == nil || tgtOut.ToUnix == nil {
 		t.Fatalf("expected custom TargetSeriesResponse with from_unix/to_unix, got %+v", tgtOut)
+	}
+}
+
+func TestUnifiedSettingsLiveTVSecurityAndGroupOperations(t *testing.T) {
+	t.Parallel()
+
+	var tgTexts []string
+	mockTG := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if txt, ok := body["text"].(string); ok {
+			tgTexts = append(tgTexts, txt)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":99}}`))
+	}))
+	defer mockTG.Close()
+
+	pwHash, _ := auth.HashPassword("supersecret123")
+	cfg := config.CentralConfig{
+		JWTSecret:        "test-jwt-secret-at-least-32-chars!!",
+		AppEncryptionKey: "test-aes-secret-at-least-32-chars!!",
+		CookieSecure:     "false",
+		NocTVAllowUnauth: true,
+		PublicBaseURL:    "https://env-fallback.local",
+	}
+	aesKey := auth.DeriveAESKey(cfg.AppEncryptionKey)
+	hub := &fakeHub{}
+	clearer := &fakeIncidentStateClearer{}
+
+	tgt1ID := uuid.New()
+	tgt2ID := uuid.New()
+	ruleID := uuid.New()
+	incID := uuid.New()
+	store := &fakeStore{
+		adminHash: pwHash,
+		probes:    []db.Probe{{ID: uuid.New(), Name: "Local", Status: "online"}},
+		targets: []db.Target{
+			{ID: tgt1ID, Name: "Core-A", Host: "10.0.0.1", Enabled: true, AlertsEnabled: true},
+			{ID: tgt2ID, Name: "Core-B", Host: "10.0.0.2", Enabled: true, AlertsEnabled: true},
+		},
+		incidents: []db.Incident{
+			{ID: incID, RuleID: ruleID, TargetID: &tgt1ID, Status: "open", Severity: "critical", StartedAt: time.Now().UTC()},
+		},
+	}
+
+	router := NewRouter(Dependencies{
+		Config:        cfg,
+		Store:         store,
+		Cache:         ingest.NewRollingCache(time.Minute),
+		Hub:           hub,
+		Notifier:      alerts.NewNotifierWithHTTP(mockTG.Client(), mockTG.URL),
+		IncidentState: clearer,
+		AESKey:        aesKey,
+	})
+
+	// Admin login
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"admin","password":"supersecret123"}`))
+	loginRec := httptest.NewRecorder()
+	router.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login failed: %d", loginRec.Code)
+	}
+	cookie := loginRec.Result().Cookies()[0]
+
+	doAuth := func(method, path, body string) *httptest.ResponseRecorder {
+		var rdr *bytes.Buffer
+		if body != "" {
+			rdr = bytes.NewBufferString(body)
+		} else {
+			rdr = &bytes.Buffer{}
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Validation rejections on PUT /api/settings
+	for _, badBody := range []string{
+		`{"public_base_url":"ftp://invalid.host"}`,
+		`{"alert_timezone":"Mars/Olympus"}`,
+		`{"noc_tv_kiosk_token":"short"}`,
+		`{"default_confirm_critical_sec":9999}`,
+	} {
+		rec := doAuth(http.MethodPut, "/api/settings", badBody)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("PUT /api/settings %s got %d, want 400", badBody, rec.Code)
+		}
+	}
+
+	// 2. Partial PUT /api/settings updates live URL, timezone, hold-down defaults & brand_name
+	updRec := doAuth(http.MethodPut, "/api/settings", `{
+		"brand_name": "NOC Core Ops",
+		"public_base_url": "https://noc.example.org/",
+		"alert_timezone": "Asia/Makassar",
+		"default_quorum_min": 3,
+		"default_confirm_critical_sec": 15,
+		"default_confirm_warn_sec": 45,
+		"default_recover_sec": 30
+	}`)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings got %d (%s)", updRec.Code, updRec.Body.String())
+	}
+	var stResp settingsResponse
+	_ = json.Unmarshal(updRec.Body.Bytes(), &stResp)
+	if stResp.EffectivePublicBaseURL != "https://noc.example.org" || stResp.EffectiveAlertTimezone != "Asia/Makassar" ||
+		stResp.DefaultQuorumMin != 3 || stResp.DefaultConfirmCriticalSec != 15 ||
+		stResp.DefaultConfirmWarnSec != 45 || stResp.DefaultRecoverSec != 30 ||
+		stResp.RawRetentionDays != 14 {
+		t.Fatalf("unexpected settingsResponse: %+v", stResp)
+	}
+
+	// 3. Live TV Security: set kiosk token -> /api/tv/matrix immediately requires ?key=
+	kioskRec := doAuth(http.MethodPut, "/api/settings", `{"noc_tv_allow_unauth": true, "noc_tv_kiosk_token": "live_kiosk_token_2026"}`)
+	if kioskRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings kiosk token got %d (%s)", kioskRec.Code, kioskRec.Body.String())
+	}
+	var kioskResp settingsResponse
+	_ = json.Unmarshal(kioskRec.Body.Bytes(), &kioskResp)
+	if !kioskResp.NocTVKioskTokenSet || kioskResp.NocTVKioskTokenHint == "" || strings.Contains(kioskResp.NocTVKioskTokenHint, "live_kiosk_token_2026") {
+		t.Fatalf("expected masked kiosk token hint without leaking secret, got %+v", kioskResp)
+	}
+	if hub.tvKioskToken == nil || *hub.tvKioskToken != "live_kiosk_token_2026" {
+		t.Fatalf("expected Hub.SetNocTVKioskToken synced live, got %v", hub.tvKioskToken)
+	}
+
+	// Without key -> 401; with valid key -> 200
+	tvNoKey := httptest.NewRecorder()
+	router.ServeHTTP(tvNoKey, httptest.NewRequest(http.MethodGet, "/api/tv/matrix", nil))
+	if tvNoKey.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/tv/matrix without key got %d, want 401", tvNoKey.Code)
+	}
+	tvWithKey := httptest.NewRecorder()
+	router.ServeHTTP(tvWithKey, httptest.NewRequest(http.MethodGet, "/api/tv/matrix?key=live_kiosk_token_2026", nil))
+	if tvWithKey.Code != http.StatusOK {
+		t.Fatalf("GET /api/tv/matrix with live key got %d, want 200", tvWithKey.Code)
+	}
+
+	// Turn off noc_tv_allow_unauth -> even valid key is rejected immediately, Hub synced
+	offRec := doAuth(http.MethodPut, "/api/settings", `{"noc_tv_allow_unauth": false}`)
+	if offRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings noc_tv_allow_unauth=false got %d", offRec.Code)
+	}
+	if hub.tvAllowUnauth == nil || *hub.tvAllowUnauth {
+		t.Fatalf("expected Hub.SetNocTVAllowUnauth(false), got %v", hub.tvAllowUnauth)
+	}
+	tvBlocked := httptest.NewRecorder()
+	router.ServeHTTP(tvBlocked, httptest.NewRequest(http.MethodGet, "/api/tv/matrix?key=live_kiosk_token_2026", nil))
+	if tvBlocked.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/tv/matrix when noc_tv_allow_unauth=false got %d, want 401", tvBlocked.Code)
+	}
+
+	// Re-enable public TV + clear kiosk token -> open access restored
+	clearTokRec := doAuth(http.MethodPut, "/api/settings", `{"noc_tv_allow_unauth": true, "clear_tv_kiosk_token": true}`)
+	if clearTokRec.Code != http.StatusOK {
+		t.Fatalf("clear_tv_kiosk_token failed: %d", clearTokRec.Code)
+	}
+	var clearTokResp settingsResponse
+	_ = json.Unmarshal(clearTokRec.Body.Bytes(), &clearTokResp)
+	if clearTokResp.NocTVKioskTokenSet || clearTokResp.NocTVKioskTokenHint != "" {
+		t.Fatalf("expected cleared kiosk token status, got %+v", clearTokResp)
+	}
+	tvOpen := httptest.NewRecorder()
+	router.ServeHTTP(tvOpen, httptest.NewRequest(http.MethodGet, "/api/tv/matrix", nil))
+	if tvOpen.Code != http.StatusOK {
+		t.Fatalf("GET /api/tv/matrix after clearing kiosk token got %d, want 200", tvOpen.Code)
+	}
+
+	// 4. Create Telegram channel -> Test delivers live DashboardBaseURL & Timezone
+	chRec := doAuth(http.MethodPost, "/api/alerts/channels", `{"type":"telegram","name":"NOC Ops TG","bot_token":"123:XYZ","chat_id":"-100777","severity_filter":"all","enabled":true}`)
+	if chRec.Code != http.StatusCreated {
+		t.Fatalf("create channel got %d (%s)", chRec.Code, chRec.Body.String())
+	}
+	var ch db.AlertChannel
+	_ = json.Unmarshal(chRec.Body.Bytes(), &ch)
+
+	testChRec := doAuth(http.MethodPost, "/api/alerts/channels/"+ch.ID.String()+"/test", "")
+	if testChRec.Code != http.StatusOK {
+		t.Fatalf("test channel got %d (%s)", testChRec.Code, testChRec.Body.String())
+	}
+	if len(tgTexts) != 1 || !strings.Contains(tgTexts[0], `https://noc.example.org`) || !strings.Contains(tgTexts[0], `WITA`) {
+		t.Fatalf("expected test telegram to include live URL & WITA timezone, got: %v", tgTexts)
+	}
+
+	// 5. Group CRUD with default_channel_ids, bulk targets, group mute, group alerting, and safe delete with reassign
+	g1Rec := doAuth(http.MethodPost, "/api/groups", fmt.Sprintf(`{"name":"Core Transit","description":"Tier-1","sort_order":1,"default_channel_ids":[%q]}`, ch.ID.String()))
+	if g1Rec.Code != http.StatusCreated {
+		t.Fatalf("create group 1 got %d (%s)", g1Rec.Code, g1Rec.Body.String())
+	}
+	var g1 db.TargetGroup
+	_ = json.Unmarshal(g1Rec.Body.Bytes(), &g1)
+	if len(g1.DefaultChannelIDs) != 1 || g1.DefaultChannelIDs[0] != ch.ID {
+		t.Fatalf("expected group default_channel_ids saved, got %+v", g1)
+	}
+
+	g2Rec := doAuth(http.MethodPost, "/api/groups", `{"name":"Backup Group","sort_order":2}`)
+	var g2 db.TargetGroup
+	_ = json.Unmarshal(g2Rec.Body.Bytes(), &g2)
+
+	// Bulk assign tgt1 & tgt2 into g1
+	assignRec := doAuth(http.MethodPut, "/api/groups/"+g1.ID.String()+"/targets", fmt.Sprintf(`{"target_ids":[%q,%q]}`, tgt1ID.String(), tgt2ID.String()))
+	if assignRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/groups/{id}/targets got %d (%s)", assignRec.Code, assignRec.Body.String())
+	}
+	if store.targets[0].GroupID == nil || *store.targets[0].GroupID != g1.ID || store.targets[1].GroupID == nil || *store.targets[1].GroupID != g1.ID {
+		t.Fatalf("expected both targets assigned to g1, got %+v", store.targets)
+	}
+
+	// Group Mute
+	muteRec := doAuth(http.MethodPost, "/api/groups/"+g1.ID.String()+"/mute", `{"duration_min":60}`)
+	if muteRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/groups/{id}/mute got %d (%s)", muteRec.Code, muteRec.Body.String())
+	}
+	if store.targets[0].MutedUntil == nil || store.targets[1].MutedUntil == nil {
+		t.Fatalf("expected both targets in g1 muted, got %+v", store.targets)
+	}
+
+	// Group Alerting OFF -> turns off target alerts AND auto-closes open incident on tgt1
+	alertOffRec := doAuth(http.MethodPut, "/api/groups/"+g1.ID.String()+"/alerting", `{"alerts_enabled":false}`)
+	if alertOffRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/groups/{id}/alerting got %d (%s)", alertOffRec.Code, alertOffRec.Body.String())
+	}
+	if store.targets[0].AlertsEnabled || store.incidents[0].Status != "resolved" {
+		t.Fatalf("expected group alerting OFF to disable targets and resolve open incidents: targets=%+v inc=%+v", store.targets, store.incidents)
+	}
+
+	// 6. Safe Channel Deletion -> removes channel from group default_channel_ids & auto-disables exclusive rule
+	store.alertRules = append(store.alertRules, db.AlertRule{
+		ID:         uuid.New(),
+		Name:       "Exclusive Rule",
+		Metric:     "loss_pct",
+		ChannelIDs: []uuid.UUID{ch.ID},
+		Enabled:    true,
+	})
+	delChRec := doAuth(http.MethodDelete, "/api/alerts/channels/"+ch.ID.String(), "")
+	if delChRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/alerts/channels/{id} got %d (%s), want 200", delChRec.Code, delChRec.Body.String())
+	}
+	var delRes db.DeleteChannelResult
+	_ = json.Unmarshal(delChRec.Body.Bytes(), &delRes)
+	if !delRes.Deleted || delRes.UpdatedGroupCount != 1 || delRes.UpdatedRuleCount != 1 || len(delRes.DisabledRuleNames) != 1 || delRes.DisabledRuleNames[0] != "Exclusive Rule" {
+		t.Fatalf("unexpected DeleteChannelResult: %+v", delRes)
+	}
+	if store.alertRules[0].Enabled {
+		t.Fatalf("expected exclusive rule auto-disabled on channel delete")
+	}
+
+	// 7. Delete Group g1 with reassign_to=g2 -> targets move to g2 instead of becoming ungrouped
+	delGrpRec := doAuth(http.MethodDelete, "/api/groups/"+g1.ID.String()+"?reassign_to="+g2.ID.String(), "")
+	if delGrpRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/groups/{id}?reassign_to= got %d (%s), want 204", delGrpRec.Code, delGrpRec.Body.String())
+	}
+	if store.targets[0].GroupID == nil || *store.targets[0].GroupID != g2.ID || store.targets[1].GroupID == nil || *store.targets[1].GroupID != g2.ID {
+		t.Fatalf("expected targets reassigned to g2, got %+v", store.targets)
+	}
+
+	// 8. Manual close incident triggers IncidentStateClearer.ClearIncidentState
+	inc2ID := uuid.New()
+	store.incidents = append(store.incidents, db.Incident{
+		ID:        inc2ID,
+		RuleID:    ruleID,
+		TargetID:  &tgt2ID,
+		Status:    "open",
+		Severity:  "warn",
+		StartedAt: time.Now().UTC(),
+	})
+	closeRec := doAuth(http.MethodPost, "/api/alerts/incidents/"+inc2ID.String()+"/close", "")
+	if closeRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/alerts/incidents/{id}/close got %d (%s)", closeRec.Code, closeRec.Body.String())
+	}
+	if len(clearer.cleared) != 1 || clearer.cleared[0].ruleID != ruleID || clearer.cleared[0].targetID == nil || *clearer.cleared[0].targetID != tgt2ID {
+		t.Fatalf("expected ClearIncidentState invoked with ruleID & tgt2ID, got %+v", clearer.cleared)
 	}
 }

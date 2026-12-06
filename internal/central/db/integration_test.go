@@ -172,7 +172,7 @@ func TestTimescaleMigrationsAndIdempotentIngest(t *testing.T) {
 	if err != nil || ch.SeverityFilter != "critical" {
 		t.Fatalf("CreateAlertChannel failed: ch=%+v err=%v", ch, err)
 	}
-	defer func() { _ = store.DeleteAlertChannel(context.Background(), ch.ID) }()
+	defer func() { _, _ = store.DeleteAlertChannel(context.Background(), ch.ID) }()
 
 	chUpd, err := store.UpdateAlertChannel(ctx, ch.ID, "Int Test TG 2", []byte("enc2"), "chat:-1002", "all", true)
 	if err != nil || chUpd.SeverityFilter != "all" {
@@ -314,5 +314,119 @@ func TestTimescaleMigrationsAndIdempotentIngest(t *testing.T) {
 	}
 	if err := store.DeleteTVPreset(ctx, pB.ID); err != nil {
 		t.Fatalf("DeleteTVPreset B failed: %v", err)
+	}
+
+	// Verify migration 011: unified live settings, group default_channel_ids, bulk group ops, safe delete channel & group reassign
+	pubURL := "https://smoker-int.local"
+	tz := "Asia/Makassar"
+	defCrit := 18
+	defWarn := 50
+	defRec := 35
+	allowTV := false
+	st11, err := store.UpdateSettings(ctx, db.SettingsUpdateInput{
+		PublicBaseURL:             &pubURL,
+		AlertTimezone:             &tz,
+		DefaultConfirmCriticalSec: &defCrit,
+		DefaultConfirmWarnSec:     &defWarn,
+		DefaultRecoverSec:         &defRec,
+		NocTVAllowUnauth:          &allowTV,
+		UpdateTVKioskToken:        true,
+		NocTVKioskTokenEnc:        []byte("enc_kiosk_bytes"),
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings(011) failed: %v", err)
+	}
+	if st11.PublicBaseURL != pubURL || st11.AlertTimezone != tz ||
+		st11.DefaultConfirmCriticalSec != 18 || st11.DefaultConfirmWarnSec != 50 || st11.DefaultRecoverSec != 35 ||
+		st11.NocTVAllowUnauth == nil || *st11.NocTVAllowUnauth != false || string(st11.NocTVKioskTokenEnc) != "enc_kiosk_bytes" {
+		t.Fatalf("unexpected migration 011 settings persisted: %+v", st11)
+	}
+
+	chDel, err := store.CreateAlertChannel(ctx, "telegram", "Del Check TG", []byte("enc"), "chat:-1009", "all", true)
+	if err != nil {
+		t.Fatalf("CreateAlertChannel(chDel) failed: %v", err)
+	}
+	grpA, err := store.CreateGroup(ctx, "Int Group A", nil, "Primary group", 1, []uuid.UUID{chDel.ID})
+	if err != nil || len(grpA.DefaultChannelIDs) != 1 || grpA.DefaultChannelIDs[0] != chDel.ID {
+		t.Fatalf("CreateGroup(grpA) failed: grp=%+v err=%v", grpA, err)
+	}
+	grpB, err := store.CreateGroup(ctx, "Int Group B", nil, "Destination group", 2, nil)
+	if err != nil {
+		t.Fatalf("CreateGroup(grpB) failed: %v", err)
+	}
+	defer func() { _ = store.DeleteGroup(context.Background(), grpB.ID) }()
+
+	// Bulk assign target to grpA
+	assigned, err := store.SetGroupTargets(ctx, grpA.ID, []uuid.UUID{target.ID})
+	if err != nil || assigned != 1 {
+		t.Fatalf("SetGroupTargets failed: assigned=%d err=%v", assigned, err)
+	}
+
+	// Bulk mute grpA & unmute
+	grpMuteUntil := time.Now().UTC().Add(20 * time.Minute).Truncate(time.Microsecond)
+	mutedCount, err := store.SetGroupMute(ctx, grpA.ID, &grpMuteUntil)
+	if err != nil || mutedCount != 1 {
+		t.Fatalf("SetGroupMute failed: count=%d err=%v", mutedCount, err)
+	}
+	tgtAfterMute, err := store.GetTarget(ctx, target.ID)
+	if err != nil || tgtAfterMute.MutedUntil == nil {
+		t.Fatalf("expected target muted by group mute, got %+v err=%v", tgtAfterMute, err)
+	}
+	if _, err := store.SetGroupMute(ctx, grpA.ID, nil); err != nil {
+		t.Fatalf("SetGroupMute(nil) failed: %v", err)
+	}
+
+	// Bulk group alerting OFF auto-closes open incident on target
+	if _, err := store.SetGroupAlertingEnabled(ctx, grpA.ID, true); err != nil {
+		t.Fatalf("SetGroupAlertingEnabled(true) failed: %v", err)
+	}
+	if _, _, _, err := store.UpsertOpenIncident(ctx, rule.ID, &target.ID, []string{"Integration Probe"}, 80, "critical", tNow.Add(6*time.Minute), "Group alert test"); err != nil {
+		t.Fatalf("UpsertOpenIncident for group alerting test failed: %v", err)
+	}
+	alertOffCount, err := store.SetGroupAlertingEnabled(ctx, grpA.ID, false)
+	if err != nil || alertOffCount != 1 {
+		t.Fatalf("SetGroupAlertingEnabled(false) failed: count=%d err=%v", alertOffCount, err)
+	}
+	if openCnt, err := store.CountOpenIncidents(ctx); err != nil || openCnt != 0 {
+		t.Fatalf("expected 0 open incidents after SetGroupAlertingEnabled(false), got %d err=%v", openCnt, err)
+	}
+
+	// Exclusive rule referencing chDel -> DeleteAlertChannel strips channel from grpA & auto-disables exclusive rule
+	exclRule, err := store.CreateAlertRule(ctx, db.AlertRuleInput{
+		Name:            "Exclusive Channel Rule",
+		TargetID:        &target.ID,
+		Metric:          "loss_pct",
+		ThresholdValue:  25,
+		DurationSec:     30,
+		QuorumMinProbes: 1,
+		ChannelIDs:      []uuid.UUID{chDel.ID},
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAlertRule(exclRule) failed: %v", err)
+	}
+	defer func() { _ = store.DeleteAlertRule(context.Background(), exclRule.ID) }()
+
+	delRes, err := store.DeleteAlertChannel(ctx, chDel.ID)
+	if err != nil {
+		t.Fatalf("DeleteAlertChannel(chDel) failed: %v", err)
+	}
+	if !delRes.Deleted || delRes.UpdatedGroupCount != 1 || delRes.UpdatedRuleCount != 1 || len(delRes.DisabledRuleNames) != 1 || delRes.DisabledRuleNames[0] != "Exclusive Channel Rule" {
+		t.Fatalf("unexpected DeleteChannelResult: %+v", delRes)
+	}
+	rulesAfterDel, _ := store.ListAlertRules(ctx)
+	for _, r := range rulesAfterDel {
+		if r.ID == exclRule.ID && (r.Enabled || len(r.ChannelIDs) != 0) {
+			t.Fatalf("expected exclRule disabled with empty channel_ids, got %+v", r)
+		}
+	}
+
+	// DeleteGroupWithReassign moves target from grpA to grpB before deleting grpA
+	if err := store.DeleteGroupWithReassign(ctx, grpA.ID, &grpB.ID); err != nil {
+		t.Fatalf("DeleteGroupWithReassign failed: %v", err)
+	}
+	tgtAfterReassign, err := store.GetTarget(ctx, target.ID)
+	if err != nil || tgtAfterReassign.GroupID == nil || *tgtAfterReassign.GroupID != grpB.ID {
+		t.Fatalf("expected target reassigned to grpB (%s), got %+v err=%v", grpB.ID, tgtAfterReassign, err)
 	}
 }

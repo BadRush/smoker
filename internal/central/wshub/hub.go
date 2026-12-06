@@ -72,11 +72,21 @@ func NewHub(store *db.Store, ingestor *ingest.Ingestor, jwtSecret string) *Hub {
 }
 
 func (h *Hub) SetNocTVAllowUnauth(allow bool) {
+	h.mu.Lock()
 	h.nocTVAllowUnauth = allow
+	h.mu.Unlock()
 }
 
 func (h *Hub) SetNocTVKioskToken(token string) {
+	h.mu.Lock()
 	h.nocTVKioskToken = strings.TrimSpace(token)
+	h.mu.Unlock()
+}
+
+func (h *Hub) tvSecuritySnapshot() (bool, string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.nocTVAllowUnauth, h.nocTVKioskToken
 }
 
 func (h *Hub) RunStalenessMonitor(ctx context.Context) {
@@ -512,19 +522,22 @@ func (h *Hub) HandleLiveWS(w http.ResponseWriter, r *http.Request) {
 	if !authenticated {
 		tvAuthorized := false
 		if isTVScope {
-			if h.nocTVKioskToken != "" {
-				kioskCandidate := strings.TrimSpace(r.URL.Query().Get("key"))
-				if kioskCandidate == "" {
-					kioskCandidate = strings.TrimSpace(r.Header.Get("X-TV-Kiosk-Key"))
-				}
-				if kioskCandidate == "" {
-					if cookie, err := r.Cookie(auth.TVKioskCookieName); err == nil {
-						kioskCandidate = strings.TrimSpace(cookie.Value)
+			allowUnauth, kioskToken := h.tvSecuritySnapshot()
+			if allowUnauth {
+				if kioskToken != "" {
+					kioskCandidate := strings.TrimSpace(r.URL.Query().Get("key"))
+					if kioskCandidate == "" {
+						kioskCandidate = strings.TrimSpace(r.Header.Get("X-TV-Kiosk-Key"))
 					}
+					if kioskCandidate == "" {
+						if cookie, err := r.Cookie(auth.TVKioskCookieName); err == nil {
+							kioskCandidate = strings.TrimSpace(cookie.Value)
+						}
+					}
+					tvAuthorized = auth.VerifyTVKioskToken(kioskToken, kioskCandidate)
+				} else {
+					tvAuthorized = true
 				}
-				tvAuthorized = auth.VerifyTVKioskToken(h.nocTVKioskToken, kioskCandidate)
-			} else if h.nocTVAllowUnauth {
-				tvAuthorized = true
 			}
 		}
 		if !tvAuthorized {

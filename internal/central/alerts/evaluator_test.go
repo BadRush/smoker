@@ -290,6 +290,7 @@ type fakeAlertStore struct {
 	incidents        []db.Incident
 	mtrSnapshots     map[uuid.UUID][]db.MTRSnapshot
 	alertingDisabled bool
+	settings         *db.SystemSettings
 }
 
 func (f *fakeAlertStore) ListGroups(context.Context) ([]db.TargetGroup, error) {
@@ -301,6 +302,10 @@ func (f *fakeAlertStore) ListGroups(context.Context) ([]db.TargetGroup, error) {
 func (f *fakeAlertStore) GetSettings(context.Context) (db.SystemSettings, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.settings != nil {
+		cp := *f.settings
+		return cp, nil
+	}
 	return db.SystemSettings{AlertingEnabled: !f.alertingDisabled}, nil
 }
 
@@ -1666,6 +1671,154 @@ func TestTelegramLiveStatusPeakRTTAndDirectZoomLink(t *testing.T) {
 	if !strings.Contains(multiOkTxt, "<b>Status:</b> 2–18 ms (0% loss · 2/2 probes normal)") ||
 		!strings.Contains(multiOkTxt, "<b>Current Probes:</b>\n• Probe-JKT: 2 ms (0% loss · Base 2 ms)\n• Probe-SGP: 18 ms (0% loss · Base 17 ms)") {
 		t.Fatalf("unexpected Multi-Probe OK message:\n%s", multiOkTxt)
+	}
+}
+
+func TestGroupDefaultChannelRoutingAndLiveSettings(t *testing.T) {
+	t.Parallel()
+
+	// 1. Unit test 3-tier priority helper directly
+	chA := uuid.New()
+	chB := uuid.New()
+	if got := ResolveEffectiveChannelIDs([]uuid.UUID{chA}, []uuid.UUID{chB}); len(got) != 1 || got[0] != chA {
+		t.Fatalf("Rule explicit channels must win over group default, got %v", got)
+	}
+	if got := ResolveEffectiveChannelIDs(nil, []uuid.UUID{chB}); len(got) != 1 || got[0] != chB {
+		t.Fatalf("Group default channels must win when rule has no explicit channels, got %v", got)
+	}
+	if got := ResolveEffectiveChannelIDs(nil, nil); got != nil {
+		t.Fatalf("Expected nil (all enabled) when both rule & group are empty, got %v", got)
+	}
+
+	// 2. End-to-end Evaluator test: Group DefaultChannelIDs routing + Live DB URL/Timezone/DefaultConfirm + ClearIncidentState
+	var deliveredMu sync.Mutex
+	deliveredByChat := make(map[string][]string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		chatID, _ := body["chat_id"].(string)
+		txt, _ := body["text"].(string)
+		deliveredMu.Lock()
+		deliveredByChat[chatID] = append(deliveredByChat[chatID], txt)
+		deliveredMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":301}}`))
+	}))
+	defer srv.Close()
+
+	aesKey := auth.DeriveAESKey("test-aes-key-32-chars-minimum!!!!")
+	encChA, _ := auth.EncryptAESGCM(aesKey, []byte(`{"bot_token":"1:A","chat_id":"-1001"}`))
+	encChB, _ := auth.EncryptAESGCM(aesKey, []byte(`{"bot_token":"2:B","chat_id":"-1002"}`))
+
+	p1 := uuid.New()
+	g1 := uuid.New()
+	t1 := uuid.New()
+	r1 := uuid.New()
+	t0 := time.Date(2026, 11, 20, 4, 0, 0, 0, time.UTC)
+	now := t0
+
+	store := &fakeAlertStore{
+		settings: &db.SystemSettings{
+			AlertingEnabled:           true,
+			PublicBaseURL:             "https://db-live.noc.local",
+			AlertTimezone:             "Asia/Makassar",
+			DefaultConfirmCriticalSec: 10,
+			DefaultConfirmWarnSec:     30,
+			DefaultRecoverSec:         20,
+		},
+		probes: []db.Probe{{ID: p1, Name: "Probe-JKT", Status: "online"}},
+		groups: []db.TargetGroup{{ID: g1, Name: "Core BGP", DefaultChannelIDs: []uuid.UUID{chB}}},
+		targets: []db.Target{
+			{
+				ID:              t1,
+				GroupID:         &g1,
+				Name:            "IX-Gateway",
+				Host:            "103.1.1.1",
+				ProbeType:       "icmp",
+				IntervalSec:     5,
+				TimeoutMs:       1000,
+				Enabled:         true,
+				AlertsEnabled:   true,
+				AssignAllProbes: true,
+			},
+		},
+		channels: []db.AlertChannel{
+			{ID: chA, Type: "telegram", Name: "General NOC", ConfigEncrypted: encChA, SeverityFilter: "all", Enabled: true},
+			{ID: chB, Type: "telegram", Name: "Core Routing TG", ConfigEncrypted: encChB, SeverityFilter: "all", Enabled: true},
+		},
+		rules: []db.AlertRule{
+			{
+				ID:              r1,
+				Name:            "Global Loss",
+				Metric:          "loss_pct",
+				ThresholdValue:  20,
+				DurationSec:     30,
+				QuorumMinProbes: 1,
+				ConfirmSec:      0, // Uses live DB DefaultConfirmCriticalSec = 10s
+				RecoverSec:      0,
+				ChannelIDs:      []uuid.UUID{}, // Inherits Group DefaultChannelIDs -> chB only
+				Enabled:         true,
+			},
+		},
+	}
+
+	cache := ingest.NewRollingCache(10 * time.Minute)
+	addLoss := func(at time.Time) {
+		for i := 0; i < 5; i++ {
+			cache.Add(p1, t1, at.Add(-time.Duration(i*5)*time.Second), nil, 0, true, at)
+		}
+	}
+
+	ev := NewEvaluator(store, cache, nil, NewNotifierWithHTTP(srv.Client(), srv.URL), aesKey, func() time.Time { return now })
+	ev.SetSyncDispatch(true)
+	ev.SetPublicBaseURL("https://env-old.local")
+
+	// t=0s: starts hold-down (needs 10s from DB DefaultConfirmCriticalSec)
+	addLoss(now)
+	_ = ev.EvaluateOnce(context.Background())
+
+	// t=5s: still below 10s hold-down -> must not fire yet
+	now = t0.Add(5 * time.Second)
+	addLoss(now)
+	_ = ev.EvaluateOnce(context.Background())
+	deliveredMu.Lock()
+	if len(deliveredByChat["-1001"]) != 0 || len(deliveredByChat["-1002"]) != 0 {
+		t.Fatalf("should not fire before 10s live default confirm, got %+v", deliveredByChat)
+	}
+	deliveredMu.Unlock()
+
+	// t=11s: hold-down elapsed -> fires ONLY to chB (-1002), using DB PublicBaseURL & Asia/Makassar (WITA)
+	now = t0.Add(11 * time.Second)
+	addLoss(now)
+	_ = ev.EvaluateOnce(context.Background())
+
+	deliveredMu.Lock()
+	defer deliveredMu.Unlock()
+	if len(deliveredByChat["-1001"]) != 0 {
+		t.Fatalf("channel A (-1001) should NOT receive group-routed alert, got %v", deliveredByChat["-1001"])
+	}
+	if len(deliveredByChat["-1002"]) != 1 {
+		t.Fatalf("channel B (-1002) expected 1 alert, got %d", len(deliveredByChat["-1002"]))
+	}
+	msg := deliveredByChat["-1002"][0]
+	if !strings.Contains(msg, "https://db-live.noc.local/?zoom="+t1.String()) || !strings.Contains(msg, "WITA") {
+		t.Fatalf("expected live DB URL & WITA timezone in alert message:\n%s", msg)
+	}
+
+	// 3. Verify ClearIncidentState removes in-memory holddownState entry
+	key := alertStateKey{ruleID: r1, targetID: t1}
+	ev.mu.Lock()
+	_, existsBefore := ev.states[key]
+	ev.mu.Unlock()
+	if !existsBefore {
+		t.Fatalf("expected holddown state to exist for active incident key")
+	}
+	ev.ClearIncidentState(r1, &t1)
+	ev.mu.Lock()
+	_, existsAfter := ev.states[key]
+	ev.mu.Unlock()
+	if existsAfter {
+		t.Fatalf("expected ClearIncidentState to remove holddown state entry")
 	}
 }
 

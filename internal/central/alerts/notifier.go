@@ -139,6 +139,7 @@ type AlertMessage struct {
 	MTRBottleneck      string           `json:"mtr_bottleneck,omitempty"`
 	IsReminder         bool             `json:"is_reminder,omitempty"`
 	DashboardBaseURL   string           `json:"-"`
+	Timezone           string           `json:"-"`
 	FleetSummary       string           `json:"fleet_summary,omitempty"`
 	ChannelSummary     string           `json:"channel_summary,omitempty"`
 	ReplyToMsgID       int64            `json:"reply_to_message_id,omitempty"`
@@ -348,7 +349,10 @@ func FormatTelegramHTML(msg AlertMessage) string {
 		if chInfo := strings.TrimSpace(msg.ChannelSummary); chInfo != "" {
 			lines = append(lines, fmt.Sprintf("<b>Channel:</b> %s", esc(chInfo)))
 		}
-		lines = append(lines, fmt.Sprintf("<b>Time:</b> %s", esc(formatAlertTimestamp(msg.Timestamp))))
+		lines = append(lines, fmt.Sprintf("<b>Time:</b> %s", esc(formatAlertTimestamp(msg.Timestamp, msg.Timezone))))
+		if base := strings.TrimRight(strings.TrimSpace(msg.DashboardBaseURL), "/"); base != "" {
+			lines = append(lines, fmt.Sprintf(`<b>Dashboard:</b> <a href="%s">Open Smoker</a>`, esc(base)))
+		}
 		return strings.Join(lines, "\n")
 	}
 
@@ -422,8 +426,8 @@ func FormatTelegramHTML(msg AlertMessage) string {
 			block2 = append(block2, fmt.Sprintf("<b>MTR Hop:</b> %s", formatMTRHopHTML(mtr)))
 		}
 
-		startStr := formatAlertTimestamp(firstNonEmpty(msg.StartedAt, msg.Timestamp))
-		endStr := formatAlertTimestamp(firstNonEmpty(msg.ResolvedAt, msg.Timestamp))
+		startStr := formatAlertTimestamp(firstNonEmpty(msg.StartedAt, msg.Timestamp), msg.Timezone)
+		endStr := formatAlertTimestamp(firstNonEmpty(msg.ResolvedAt, msg.Timestamp), msg.Timezone)
 		peakVal := msg.PeakValue
 		if peakVal <= 0 {
 			peakVal = msg.Value
@@ -514,7 +518,7 @@ func FormatTelegramHTML(msg AlertMessage) string {
 	}
 
 	startTime := firstNonEmpty(msg.StartedAt, msg.Timestamp)
-	block2 = append(block2, fmt.Sprintf("<b>Start:</b> %s", esc(formatAlertTimestamp(startTime))))
+	block2 = append(block2, fmt.Sprintf("<b>Start:</b> %s", esc(formatAlertTimestamp(startTime, msg.Timezone))))
 
 	if msg.Status == "ESCALATED" || msg.IsReminder || msg.DurationSec > 0 {
 		elapsedLine := FormatDurationSLA(msg.DurationSec)
@@ -523,7 +527,7 @@ func FormatTelegramHTML(msg AlertMessage) string {
 				elapsedLine = fmt.Sprintf("%s | Peak: %s", elapsedLine, peakText)
 			}
 		}
-		updatedShort := formatAlertTimeShort(msg.Timestamp)
+		updatedShort := formatAlertTimeShort(msg.Timestamp, msg.Timezone)
 		if updatedShort != "" {
 			elapsedLine = fmt.Sprintf("%s | Updated: %s", elapsedLine, updatedShort)
 		}
@@ -1051,8 +1055,11 @@ func FormatDurationSLA(sec int64) string {
 	return fmt.Sprintf("%s (%ds)", compact, sec)
 }
 
-func resolveAlertLocation() (*time.Location, string) {
-	tzName := strings.TrimSpace(os.Getenv("ALERT_TIMEZONE"))
+func resolveAlertLocation(overrideTZ string) (*time.Location, string) {
+	tzName := strings.TrimSpace(overrideTZ)
+	if tzName == "" {
+		tzName = strings.TrimSpace(os.Getenv("ALERT_TIMEZONE"))
+	}
 	if tzName == "" {
 		tzName = strings.TrimSpace(os.Getenv("TZ"))
 	}
@@ -1069,7 +1076,7 @@ func resolveAlertLocation() (*time.Location, string) {
 	return loc, tzName
 }
 
-func formatAlertTimestamp(raw string) string {
+func formatAlertTimestamp(raw string, overrideTZ ...string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "-"
@@ -1081,7 +1088,11 @@ func formatAlertTimestamp(raw string) string {
 			return raw
 		}
 	}
-	loc, tzName := resolveAlertLocation()
+	tzOverride := ""
+	if len(overrideTZ) > 0 {
+		tzOverride = overrideTZ[0]
+	}
+	loc, tzName := resolveAlertLocation(tzOverride)
 	localT := t.In(loc)
 	zoneAbbr, _ := localT.Zone()
 	if tzName == "Asia/Jakarta" && (zoneAbbr == "+07" || zoneAbbr == "") {
@@ -1090,7 +1101,7 @@ func formatAlertTimestamp(raw string) string {
 	return localT.Format("02 Jan 2006 15:04:05") + " " + zoneAbbr
 }
 
-func formatAlertTimeShort(raw string) string {
+func formatAlertTimeShort(raw string, overrideTZ ...string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
@@ -1102,7 +1113,11 @@ func formatAlertTimeShort(raw string) string {
 			return raw
 		}
 	}
-	loc, tzName := resolveAlertLocation()
+	tzOverride := ""
+	if len(overrideTZ) > 0 {
+		tzOverride = overrideTZ[0]
+	}
+	loc, tzName := resolveAlertLocation(tzOverride)
 	localT := t.In(loc)
 	zoneAbbr, _ := localT.Zone()
 	if tzName == "Asia/Jakarta" && (zoneAbbr == "+07" || zoneAbbr == "") {
@@ -1163,11 +1178,11 @@ func (n *Notifier) SendWebhook(ctx context.Context, webhookURL string, msg Alert
 		fields = append(fields, map[string]any{"name": "MTR Hop", "value": msg.MTRBottleneck, "inline": false})
 	}
 	if msg.StartedAt != "" {
-		fields = append(fields, map[string]any{"name": "Start", "value": formatAlertTimestamp(msg.StartedAt), "inline": true})
+		fields = append(fields, map[string]any{"name": "Start", "value": formatAlertTimestamp(msg.StartedAt, msg.Timezone), "inline": true})
 	}
 	if msg.Status == "RESOLVED" {
 		if msg.ResolvedAt != "" {
-			fields = append(fields, map[string]any{"name": "End", "value": formatAlertTimestamp(msg.ResolvedAt), "inline": true})
+			fields = append(fields, map[string]any{"name": "End", "value": formatAlertTimestamp(msg.ResolvedAt, msg.Timezone), "inline": true})
 		}
 		fields = append(fields, map[string]any{"name": "Duration", "value": FormatDurationSLA(msg.DurationSec), "inline": true})
 	}

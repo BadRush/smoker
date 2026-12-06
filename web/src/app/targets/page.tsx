@@ -10,7 +10,7 @@ import {
   ChevronRight,
   Copy,
   Flame,
-  FolderPlus,
+  FolderKanban,
   Pause,
   Pencil,
   Pin,
@@ -101,12 +101,6 @@ export default function TargetsPage() {
 
   // List Filters, Sorting, Grouping & Pagination (URL-synced)
   const [filters, setFilters] = useState<TargetTableFilters>(DEFAULT_TARGET_FILTERS);
-
-  // Group Form Modal
-  const [showGroupModal, setShowGroupModal] = useState(false);
-  const [editingGroup, setEditingGroup] = useState<TargetGroup | null>(null);
-  const [gName, setGName] = useState("");
-  const [gDesc, setGDesc] = useState("");
   const handledQueryEditRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -398,11 +392,6 @@ export default function TargetsPage() {
           setShowTargetModal(false);
           return;
         }
-        if (showGroupModal) {
-          e.preventDefault();
-          setShowGroupModal(false);
-          return;
-        }
         if (document.activeElement === searchInputRef.current) {
           if (filters.q) {
             e.preventDefault();
@@ -414,8 +403,8 @@ export default function TargetsPage() {
         return;
       }
 
-      // Yield Ctrl+F & single-key shortcuts while any modal is open
-      if (showTargetModal || showGroupModal) return;
+      // Yield Ctrl+F & single-key shortcuts while modal is open
+      if (showTargetModal) return;
 
       const inInput = isEditableTarget(e.target);
       const isCtrlF = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f";
@@ -441,21 +430,7 @@ export default function TargetsPage() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showTargetModal, showGroupModal, filters.q, updateFilters, openCreateTarget]);
-
-  function openCreateGroup() {
-    setEditingGroup(null);
-    setGName("");
-    setGDesc("");
-    setShowGroupModal(true);
-  }
-
-  function openEditGroup(g: TargetGroup) {
-    setEditingGroup(g);
-    setGName(g.name);
-    setGDesc(g.description ?? "");
-    setShowGroupModal(true);
-  }
+  }, [showTargetModal, filters.q, updateFilters, openCreateTarget]);
 
   function buildTargetPayload(t: {
     name: string;
@@ -726,33 +701,6 @@ export default function TargetsPage() {
     }
   }
 
-  async function handleSaveGroup(e: React.FormEvent) {
-    e.preventDefault();
-    if (!gName.trim()) return;
-    try {
-      await apiRequest(
-        editingGroup ? `/api/groups/${editingGroup.id}` : "/api/groups",
-        {
-          method: editingGroup ? "PUT" : "POST",
-          body: JSON.stringify({ name: gName.trim(), description: gDesc.trim() }),
-        }
-      );
-      setShowGroupModal(false);
-      setEditingGroup(null);
-      setGName("");
-      setGDesc("");
-      await loadAll();
-    } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.detail
-          : editingGroup
-          ? "Update group failed"
-          : "Create group failed"
-      );
-    }
-  }
-
   async function handleQuickPresets() {
     setSaving(true);
     try {
@@ -767,14 +715,6 @@ export default function TargetsPage() {
 
   async function handleDeleteTarget(id: string) {
     await apiRequest(`/api/targets/${id}`, { method: "DELETE" });
-    await loadAll();
-  }
-
-  async function handleDeleteGroup(id: string) {
-    await apiRequest(`/api/groups/${id}`, { method: "DELETE" });
-    if (filters.group === id) {
-      updateFilters((prev) => ({ ...prev, group: "all" }));
-    }
     await loadAll();
   }
 
@@ -800,14 +740,14 @@ export default function TargetsPage() {
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Add Public Presets</span>
             </button>
-            <button
-              type="button"
-              onClick={openCreateGroup}
+            <Link
+              href="/settings?tab=groups"
+              data-testid="targets-manage-groups-link"
               className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-600"
             >
-              <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Add Group</span>
-            </button>
+              <FolderKanban className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Manage Groups</span>
+            </Link>
             <button
               type="button"
               onClick={openCreateTarget}
@@ -825,48 +765,28 @@ export default function TargetsPage() {
               const active = filters.group === g.id;
               const cnt = groupCounts.get(g.id) ?? 0;
               return (
-                <span
+                <button
                   key={g.id}
-                  className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs transition-colors ${
+                  type="button"
+                  data-testid={`targets-group-pill-${g.id}`}
+                  aria-pressed={active}
+                  onClick={() =>
+                    updateFilters((prev) => ({
+                      ...prev,
+                      group: prev.group === g.id ? "all" : g.id,
+                    }))
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors ${
                     active
-                      ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-200"
-                      : "border-border bg-surface text-zinc-300"
+                      ? "border-emerald-500/70 bg-emerald-500/15 font-medium text-emerald-200"
+                      : "border-border bg-surface text-zinc-300 hover:text-emerald-300"
                   }`}
                 >
-                  <button
-                    type="button"
-                    data-testid={`targets-group-pill-${g.id}`}
-                    aria-pressed={active}
-                    onClick={() =>
-                      updateFilters((prev) => ({
-                        ...prev,
-                        group: prev.group === g.id ? "all" : g.id,
-                      }))
-                    }
-                    className="inline-flex items-center gap-1.5 font-medium hover:text-emerald-300"
-                  >
-                    <span>{g.name}</span>
-                    <span className="font-mono text-[10px] text-zinc-400">
-                      {cnt}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Edit group ${g.name}`}
-                    onClick={() => openEditGroup(g)}
-                    className="text-zinc-400 hover:text-emerald-400"
-                  >
-                    <Pencil className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Delete group ${g.name}`}
-                    onClick={() => void handleDeleteGroup(g.id)}
-                    className="text-zinc-400 hover:text-rose-400"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </span>
+                  <span>{g.name}</span>
+                  <span className="font-mono text-[10px] text-zinc-400">
+                    {cnt}
+                  </span>
+                </button>
               );
             })}
             {(groupCounts.get("ungrouped") ?? 0) > 0 && (
@@ -1940,7 +1860,7 @@ export default function TargetsPage() {
                               : "Adjust Confirm/Recover/Channels in Alerts:"}
                           </span>
                           <Link
-                            href={`/alerts?target_id=${encodeURIComponent(
+                            href={`/settings?tab=rules&target_id=${encodeURIComponent(
                               editingTarget.id
                             )}&metric=latency_p95${
                               Number(tLatencyWarnMs) > 0
@@ -1949,7 +1869,7 @@ export default function TargetsPage() {
                             }`}
                             className="font-mono font-semibold text-emerald-400 hover:underline"
                           >
-                            Customize in /alerts &rarr;
+                            Customize in Settings &rarr;
                           </Link>
                         </div>
                       )}
@@ -1984,67 +1904,6 @@ export default function TargetsPage() {
                       : editingTarget
                       ? "Update & Sync to Probes"
                       : "Save & Sync to Probes"}
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
-
-        {/* Group Modal */}
-        {showGroupModal && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="group-modal-title"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
-          >
-            <div className="w-full max-w-sm rounded-xl border border-border bg-surface p-6 shadow-2xl">
-              <h2 id="group-modal-title" className="mb-4 text-base font-bold text-zinc-100">
-                {editingGroup ? "Edit Target Group" : "Create Target Group"}
-              </h2>
-              <form onSubmit={handleSaveGroup} className="space-y-4">
-                <div>
-                  <label htmlFor="g-name" className="mb-1 block text-xs text-zinc-300">
-                    Group Name *
-                  </label>
-                  <input
-                    id="g-name"
-                    type="text"
-                    value={gName}
-                    onChange={(e) => setGName(e.target.value)}
-                    placeholder="e.g. Metro Backhaul"
-                    className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm text-zinc-100"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="g-desc" className="mb-1 block text-xs text-zinc-300">
-                    Description
-                  </label>
-                  <input
-                    id="g-desc"
-                    type="text"
-                    value={gDesc}
-                    onChange={(e) => setGDesc(e.target.value)}
-                    className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm text-zinc-100"
-                  />
-                </div>
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowGroupModal(false);
-                      setEditingGroup(null);
-                    }}
-                    className="rounded-md border border-border bg-elevated px-3 py-2 text-xs text-zinc-300"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="rounded-md bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950"
-                  >
-                    {editingGroup ? "Update Group" : "Create Group"}
                   </button>
                 </div>
               </form>

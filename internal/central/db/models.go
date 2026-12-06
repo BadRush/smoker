@@ -50,12 +50,13 @@ type Probe struct {
 }
 
 type TargetGroup struct {
-	ID          uuid.UUID  `json:"id"`
-	Name        string     `json:"name"`
-	ParentID    *uuid.UUID `json:"parent_id"`
-	Description string     `json:"description"`
-	SortOrder   int        `json:"sort_order"`
-	CreatedAt   time.Time  `json:"created_at"`
+	ID                uuid.UUID   `json:"id"`
+	Name              string      `json:"name"`
+	ParentID          *uuid.UUID  `json:"parent_id"`
+	Description       string      `json:"description"`
+	SortOrder         int         `json:"sort_order"`
+	DefaultChannelIDs []uuid.UUID `json:"default_channel_ids"`
+	CreatedAt         time.Time   `json:"created_at"`
 }
 
 type Target struct {
@@ -140,12 +141,45 @@ type MTRSnapshot struct {
 }
 
 type SystemSettings struct {
-	RawRetentionDays int       `json:"raw_retention_days"`
-	AggRetentionDays int       `json:"agg_retention_days"`
-	DefaultQuorumMin int       `json:"default_quorum_min"`
-	BrandName        string    `json:"brand_name"`
-	AlertingEnabled  bool      `json:"alerting_enabled"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	RawRetentionDays         int       `json:"raw_retention_days"`
+	AggRetentionDays         int       `json:"agg_retention_days"`
+	DefaultQuorumMin         int       `json:"default_quorum_min"`
+	BrandName                string    `json:"brand_name"`
+	AlertingEnabled          bool      `json:"alerting_enabled"`
+	PublicBaseURL            string    `json:"public_base_url"`
+	AlertTimezone            string    `json:"alert_timezone"`
+	DefaultConfirmCriticalSec int      `json:"default_confirm_critical_sec"`
+	DefaultConfirmWarnSec    int       `json:"default_confirm_warn_sec"`
+	DefaultRecoverSec        int       `json:"default_recover_sec"`
+	NocTVAllowUnauth         *bool     `json:"-"`
+	NocTVKioskTokenEnc       []byte    `json:"-"`
+	UpdatedAt                time.Time `json:"updated_at"`
+}
+
+type SettingsUpdateInput struct {
+	RawRetentionDays          *int
+	AggRetentionDays          *int
+	DefaultQuorumMin          *int
+	BrandName                 *string
+	AlertingEnabled           *bool
+	PublicBaseURL             *string
+	AlertTimezone             *string
+	DefaultConfirmCriticalSec *int
+	DefaultConfirmWarnSec     *int
+	DefaultRecoverSec         *int
+	NocTVAllowUnauth          *bool
+	// UpdateTVKioskToken indicates whether NocTVKioskTokenEnc should be persisted:
+	// when true and NocTVKioskTokenEnc is empty slice []byte{}, explicitly clears token (disables kiosk lock);
+	// when true and non-empty, stores encrypted override.
+	UpdateTVKioskToken bool
+	NocTVKioskTokenEnc []byte
+}
+
+type DeleteChannelResult struct {
+	Deleted           bool     `json:"deleted"`
+	UpdatedGroupCount int      `json:"updated_group_count"`
+	UpdatedRuleCount  int      `json:"updated_rule_count"`
+	DisabledRuleNames []string `json:"disabled_rule_names"`
 }
 
 type TVPreset struct {

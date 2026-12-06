@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,9 +33,13 @@ type Store interface {
 	DeleteProbe(ctx context.Context, id uuid.UUID) error
 
 	ListGroups(ctx context.Context) ([]db.TargetGroup, error)
-	CreateGroup(ctx context.Context, name string, parentID *uuid.UUID, desc string, sortOrder int) (db.TargetGroup, error)
-	UpdateGroup(ctx context.Context, id uuid.UUID, name string, parentID *uuid.UUID, desc string, sortOrder int) (db.TargetGroup, error)
+	CreateGroup(ctx context.Context, name string, parentID *uuid.UUID, desc string, sortOrder int, defaultChannelIDs []uuid.UUID) (db.TargetGroup, error)
+	UpdateGroup(ctx context.Context, id uuid.UUID, name string, parentID *uuid.UUID, desc string, sortOrder int, defaultChannelIDs []uuid.UUID) (db.TargetGroup, error)
 	DeleteGroup(ctx context.Context, id uuid.UUID) error
+	DeleteGroupWithReassign(ctx context.Context, id uuid.UUID, reassignTo *uuid.UUID) error
+	SetGroupTargets(ctx context.Context, groupID uuid.UUID, targetIDs []uuid.UUID) (int64, error)
+	SetGroupMute(ctx context.Context, groupID uuid.UUID, mutedUntil *time.Time) (int64, error)
+	SetGroupAlertingEnabled(ctx context.Context, groupID uuid.UUID, enabled bool) (int64, error)
 
 	ListTargets(ctx context.Context) ([]db.Target, error)
 	GetTarget(ctx context.Context, id uuid.UUID) (db.Target, error)
@@ -59,7 +64,7 @@ type Store interface {
 	GetAlertChannel(ctx context.Context, id uuid.UUID) (db.AlertChannel, error)
 	CreateAlertChannel(ctx context.Context, typ, name string, enc []byte, hint, severityFilter string, enabled bool) (db.AlertChannel, error)
 	UpdateAlertChannel(ctx context.Context, id uuid.UUID, name string, enc []byte, hint, severityFilter string, enabled bool) (db.AlertChannel, error)
-	DeleteAlertChannel(ctx context.Context, id uuid.UUID) error
+	DeleteAlertChannel(ctx context.Context, id uuid.UUID) (db.DeleteChannelResult, error)
 
 	ListIncidents(ctx context.Context, limit int) ([]db.Incident, error)
 	AcknowledgeIncident(ctx context.Context, id uuid.UUID, ackBy string, now time.Time) (db.Incident, error)
@@ -69,6 +74,7 @@ type Store interface {
 
 	GetSettings(ctx context.Context) (db.SystemSettings, error)
 	SetAlertingEnabled(ctx context.Context, enabled bool) (db.SystemSettings, error)
+	UpdateSettings(ctx context.Context, in db.SettingsUpdateInput) (db.SystemSettings, error)
 	UpdateSettingsAndRetention(ctx context.Context, rawDays, aggDays, defaultQuorum int, brandName string, alertingEnabled *bool) (db.SystemSettings, error)
 
 	ListTVPresets(ctx context.Context) ([]db.TVPreset, error)
@@ -86,13 +92,23 @@ type HubController interface {
 	BroadcastUI(channel string, event protocol.LiveEvent)
 }
 
+type TVSecurityUpdater interface {
+	SetNocTVAllowUnauth(allow bool)
+	SetNocTVKioskToken(token string)
+}
+
+type IncidentStateClearer interface {
+	ClearIncidentState(ruleID uuid.UUID, targetID *uuid.UUID)
+}
+
 type Dependencies struct {
-	Config   config.CentralConfig
-	Store    Store
-	Cache    *ingest.RollingCache
-	Hub      HubController
-	Notifier *alerts.Notifier
-	AESKey   []byte
+	Config        config.CentralConfig
+	Store         Store
+	Cache         *ingest.RollingCache
+	Hub           HubController
+	Notifier      *alerts.Notifier
+	IncidentState IncidentStateClearer
+	AESKey        []byte
 }
 
 type Server struct {
@@ -101,8 +117,12 @@ type Server struct {
 	cache         *ingest.RollingCache
 	hub           HubController
 	notifier      *alerts.Notifier
+	incidentState IncidentStateClearer
 	aesKey        []byte
 	limiter       *auth.LoginRateLimiter
+	tvMu          sync.RWMutex
+	tvAllowUnauth bool
+	tvKioskToken  string
 	tvMTRMu       sync.Mutex
 	tvMTRLastRun  map[uuid.UUID]time.Time
 	tvMTRCooldown time.Duration
@@ -115,10 +135,18 @@ func NewRouter(deps Dependencies) http.Handler {
 		cache:         deps.Cache,
 		hub:           deps.Hub,
 		notifier:      deps.Notifier,
+		incidentState: deps.IncidentState,
 		aesKey:        deps.AESKey,
 		limiter:       auth.NewLoginRateLimiter(12, time.Minute),
+		tvAllowUnauth: deps.Config.NocTVAllowUnauth,
+		tvKioskToken:  strings.TrimSpace(deps.Config.NocTVKioskToken),
 		tvMTRLastRun:  make(map[uuid.UUID]time.Time),
 		tvMTRCooldown: 30 * time.Second,
+	}
+	if s.store != nil {
+		if st, err := s.store.GetSettings(context.Background()); err == nil {
+			s.syncRuntimeTVSecurityFromSettings(st)
+		}
 	}
 
 	r := chi.NewRouter()
@@ -178,6 +206,9 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Post("/api/groups", s.handleCreateGroup)
 		pr.Put("/api/groups/{id}", s.handleUpdateGroup)
 		pr.Delete("/api/groups/{id}", s.handleDeleteGroup)
+		pr.Put("/api/groups/{id}/targets", s.handleSetGroupTargets)
+		pr.Post("/api/groups/{id}/mute", s.handleMuteGroup)
+		pr.Put("/api/groups/{id}/alerting", s.handleSetGroupAlerting)
 
 		pr.Get("/api/targets", s.handleListTargets)
 		pr.Post("/api/targets", s.handleCreateTarget)
