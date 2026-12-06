@@ -37,10 +37,12 @@ const capturedOpts: Array<{
   }>;
   hooks?: {
     setScale?: Array<(u: unknown, key: string) => void>;
+    setCursor?: Array<(u: unknown) => void>;
   };
 }> = [];
 const mockPlotInstances: Array<{
   scales: { x: { min: number; max: number }; y: { min: number; max: number } };
+  cursor: { idx: number | null };
   series: Array<{ idxs?: [number, number] }>;
   data: [number[], Array<number | null>];
   opts: (typeof capturedOpts)[number];
@@ -50,6 +52,7 @@ const mockPlotInstances: Array<{
 vi.mock("uplot", () => {
   class FakeUPlot {
     scales = { x: { min: 0, max: 0 }, y: { min: 0, max: 100 } };
+    cursor: { idx: number | null } = { idx: null };
     series: Array<{ idxs?: [number, number] }> = [{ idxs: [0, 0] }, {}];
     data: [number[], Array<number | null>] = [[], []];
     opts: (typeof capturedOpts)[number];
@@ -194,11 +197,13 @@ describe("SmokeChartPanel", () => {
       />
     );
 
-    expect(screen.getByText("BEST")).toBeInTheDocument();
+    expect(screen.getByTestId("chart-readout-mode")).toHaveTextContent("RANGE");
+    expect(screen.getByText("MIN")).toBeInTheDocument();
     expect(screen.getByText("NORMAL")).toBeInTheDocument();
-    expect(screen.getByText("HIGH")).toBeInTheDocument();
+    expect(screen.getByText("PEAK")).toBeInTheDocument();
     expect(screen.getByText("JITTER")).toBeInTheDocument();
-    expect(screen.getByText("LOSS")).toBeInTheDocument();
+    expect(screen.getByText("AVG LOSS")).toBeInTheDocument();
+    expect(screen.getByText("PEAK LOSS")).toBeInTheDocument();
     expect(screen.queryByText("P95")).not.toBeInTheDocument();
 
     const copyBtn = screen.getByTestId("copy-chart-png-btn");
@@ -208,7 +213,7 @@ describe("SmokeChartPanel", () => {
     expect(await screen.findByText(/copied png/i)).toBeInTheDocument();
   });
 
-  it("highlights NORMAL readout in amber when latest latency touches warnMs and forwards warnMs to PNG export", async () => {
+  it("highlights NORMAL readout in amber when range peak touches warnMs and forwards warnMs to PNG export", async () => {
     exportMock.mockClear();
     const user = userEvent.setup();
     render(
@@ -237,13 +242,15 @@ describe("SmokeChartPanel", () => {
     );
 
     expect(screen.getByText("WARN")).toBeInTheDocument();
-    const normalVal = screen.getByText("24.0 ms");
+    // Range average of p50 [10, 24] = 17.0 ms, highlighted amber because range peak 30ms >= 20*1.25
+    const normalVal = screen.getByText("17.0 ms");
     expect(normalVal.className).toContain("text-amber-400");
 
     await user.click(screen.getByTestId("copy-chart-png-btn"));
     expect(exportMock).toHaveBeenCalledWith(
       expect.objectContaining({
         warnMs: 20,
+        isZoomed: false,
       })
     );
   });
@@ -533,6 +540,7 @@ describe("SmokeChartPanel", () => {
     ]);
 
     // Simulate horizontal drag-zoom across [1700000060, 1700000120] -> avg 60.0%, peak 100.0%
+    exportMock.mockClear();
     const inst = mockPlotInstances.at(-1)!;
     inst.scales.x = { min: 1700000060, max: 1700000120 };
     inst.opts.hooks?.setScale?.[0]?.(inst, "x");
@@ -542,8 +550,29 @@ describe("SmokeChartPanel", () => {
     expect(zoomLossBadge).toHaveTextContent("avg 60.0%");
     expect(zoomLossBadge).toHaveTextContent("peak 100.0%");
 
+    // Adaptive footer switches to ZOOM mode and forwards visibleBounds + isZoomed to PNG export
+    expect(screen.getByTestId("chart-readout-mode")).toHaveTextContent("ZOOM");
+    expect(screen.getByTestId("chart-summary-readouts")).toHaveTextContent("60.0%");
+    expect(screen.getByTestId("chart-summary-readouts")).toHaveTextContent("100.0%");
+    await user.click(screen.getByTestId("copy-chart-png-btn"));
+    expect(exportMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        visibleBounds: [1700000060, 1700000120],
+        isZoomed: true,
+      })
+    );
+
+    // Cursor hover switches footer mode to POINT inspection and restores ZOOM when mouse leaves
+    inst.cursor = { idx: 1 };
+    inst.opts.hooks?.setCursor?.[0]?.(inst);
+    expect(await screen.findByTestId("chart-readout-mode")).toHaveTextContent("POINT");
+    inst.cursor = { idx: null };
+    inst.opts.hooks?.setCursor?.[0]?.(inst);
+    expect(await screen.findByTestId("chart-readout-mode")).toHaveTextContent("ZOOM");
+
     await user.click(screen.getByTestId("reset-zoom-btn"));
     expect(screen.queryByTestId("zoom-window-loss")).not.toBeInTheDocument();
+    expect(screen.getByTestId("chart-readout-mode")).toHaveTextContent("RANGE");
 
     // Compact mode uses concise [0, 50, 100] splits on right axis
     capturedOpts.length = 0;

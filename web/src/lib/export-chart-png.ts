@@ -6,73 +6,22 @@ import {
 import { drawSmokeScene } from "./smoke-canvas";
 import {
   computeChartYUpper,
+  computeSeriesSummary,
   formatLoss,
   formatMs,
+  formatZoomRangeBadge,
   getLossAxisSplits,
+  sliceSeriesToBounds,
   type ProbeSeriesInput,
+  type SeriesEvidenceStats,
 } from "./smoke-math";
 
-export interface SeriesEvidenceStats {
-  bestMs: number | null;
-  normalMs: number | null;
-  highMs: number | null;
-  jitterMs: number | null;
-  lossPct: number;
-  startTs: number | null;
-  endTs: number | null;
-}
-
-export function computeSeriesSummary(series: ProbeSeriesInput): SeriesEvidenceStats {
-  let bestMs: number | null = null;
-  let highMs: number | null = null;
-  let p50Sum = 0;
-  let p50Cnt = 0;
-  let jitSum = 0;
-  let jitCnt = 0;
-  let lossSum = 0;
-  let lossCnt = 0;
-
-  const len = series.timestamps.length;
-  for (let i = 0; i < len; i++) {
-    const minVal = series.min_ms[i] ?? series.p50_ms[i] ?? null;
-    if (minVal !== null && (bestMs === null || minVal < bestMs)) {
-      bestMs = minVal;
-    }
-
-    const p50Val = series.p50_ms[i] ?? null;
-    if (p50Val !== null) {
-      p50Sum += p50Val;
-      p50Cnt++;
-    }
-
-    const hiVal = series.p95_ms[i] ?? series.max_ms[i] ?? p50Val;
-    if (hiVal !== null && (highMs === null || hiVal > highMs)) {
-      highMs = hiVal;
-    }
-
-    const jVal = series.jitter_ms[i] ?? null;
-    if (jVal !== null) {
-      jitSum += jVal;
-      jitCnt++;
-    }
-
-    const lVal = series.loss_pct[i];
-    if (typeof lVal === "number" && Number.isFinite(lVal)) {
-      lossSum += lVal;
-      lossCnt++;
-    }
-  }
-
-  return {
-    bestMs,
-    normalMs: p50Cnt > 0 ? p50Sum / p50Cnt : null,
-    highMs,
-    jitterMs: jitCnt > 0 ? jitSum / jitCnt : null,
-    lossPct: lossCnt > 0 ? lossSum / lossCnt : 0,
-    startTs: len > 0 ? series.timestamps[0] : null,
-    endTs: len > 0 ? series.timestamps[len - 1] : null,
-  };
-}
+export {
+  computeSeriesSummary,
+  formatZoomRangeBadge,
+  sliceSeriesToBounds,
+  type SeriesEvidenceStats,
+};
 
 function slugPart(raw: string): string {
   return (
@@ -293,6 +242,10 @@ export interface ExportChartOptions {
   rangeLabel?: string;
   warnMs?: number | null;
   brandName?: string | null;
+  /** Active visible time bounds [minTs, maxTs] (drag-zoom or custom window) to slice plot & summary. */
+  visibleBounds?: readonly [number, number] | null;
+  /** True when user has actively drag-zoomed into a sub-window of the chart. */
+  isZoomed?: boolean;
 }
 
 export type ExportPngResult = "copied" | "downloaded";
@@ -305,7 +258,12 @@ export async function exportSmokeChartPng({
   rangeLabel,
   warnMs,
   brandName,
+  visibleBounds,
+  isZoomed = false,
 }: ExportChartOptions): Promise<ExportPngResult> {
+  const effectiveSeries = visibleBounds
+    ? sliceSeriesToBounds(series, visibleBounds)
+    : series;
   const srcCanvas = chartContainer?.querySelector("canvas") ?? null;
   if (series.timestamps.length === 0 && !srcCanvas) {
     throw new Error("Chart canvas is not ready yet");
@@ -343,7 +301,7 @@ export async function exportSmokeChartPng({
   ctx.font = "700 15px Inter, system-ui, -apple-system, sans-serif";
   ctx.fillText(titleText, padX, 26);
 
-  const effectiveWarn = warnMs ?? series.warn_ms ?? null;
+  const effectiveWarn = warnMs ?? effectiveSeries.warn_ms ?? null;
   const warnSuffix =
     effectiveWarn !== null && effectiveWarn > 0
       ? ` · Warn ${formatMs(effectiveWarn)}`
@@ -355,19 +313,26 @@ export async function exportSmokeChartPng({
   ctx.font = "12px 'JetBrains Mono', ui-monospace, monospace";
   ctx.fillText(hostSubtitle, padX, 46);
 
-  // Top-right Range pill & 24h timestamp span with date
-  const rangeText = (rangeLabel || "Live").toUpperCase();
-  const stats = computeSeriesSummary(series);
+  // Top-right Range pill & 24h timestamp span with date (follows active zoom slice when zoomed)
+  const stats = computeSeriesSummary(series, visibleBounds);
+  const rangeText =
+    isZoomed && stats.startTs !== null && stats.endTs !== null
+      ? formatZoomRangeBadge(stats.startTs, stats.endTs)
+      : (rangeLabel || "Live").toUpperCase();
   const spanText = formatEvidenceSpan(stats.startTs, stats.endTs);
 
   ctx.font = "700 11px 'JetBrains Mono', ui-monospace, monospace";
   const pillW = Math.max(44, ctx.measureText(rangeText).width + 18);
   const pillX = contentW - padX - pillW;
-  ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
+  ctx.fillStyle = isZoomed
+    ? "rgba(245, 158, 11, 0.16)"
+    : "rgba(16, 185, 129, 0.16)";
   ctx.fillRect(pillX, 12, pillW, 20);
-  ctx.strokeStyle = "rgba(16, 185, 129, 0.45)";
+  ctx.strokeStyle = isZoomed
+    ? "rgba(245, 158, 11, 0.5)"
+    : "rgba(16, 185, 129, 0.45)";
   ctx.strokeRect(pillX + 0.5, 12.5, pillW - 1, 19);
-  ctx.fillStyle = "#34d399";
+  ctx.fillStyle = isZoomed ? "#fbbf24" : "#34d399";
   ctx.fillText(rangeText, pillX + 9, 26);
 
   ctx.fillStyle = "#d4d4d8";
@@ -378,30 +343,46 @@ export async function exportSmokeChartPng({
   // Plot Canvas Frame
   ctx.fillStyle = "#090d14";
   ctx.fillRect(padX, headerH, plotW, plotH);
-  if (series.timestamps.length > 0) {
-    drawVectorSmokePlot(ctx, series, padX, headerH, plotW, plotH, effectiveWarn);
+  if (effectiveSeries.timestamps.length > 0) {
+    drawVectorSmokePlot(
+      ctx,
+      effectiveSeries,
+      padX,
+      headerH,
+      plotW,
+      plotH,
+      effectiveWarn
+    );
   } else if (srcCanvas) {
     ctx.drawImage(srcCanvas, padX, headerH, plotW, plotH);
   }
   ctx.strokeStyle = "#1f2937";
   ctx.strokeRect(padX + 0.5, headerH + 0.5, plotW - 1, plotH - 1);
 
-  // Metrics Summary Bar
+  // Metrics Summary Bar (6 clean range-based columns: MIN, NORMAL, PEAK, JITTER, AVG LOSS, PEAK LOSS)
   const statsY = headerH + plotH;
   ctx.fillStyle = "#111827";
   ctx.fillRect(padX, statsY + 6, plotW, 38);
   ctx.strokeStyle = "#27272a";
   ctx.strokeRect(padX + 0.5, statsY + 6.5, plotW - 1, 37);
 
+  const lossColor = (pct: number) =>
+    pct >= 50 ? "#fb7185" : pct > 0 ? "#fbbf24" : "#34d399";
+
   const items = [
-    { label: "BEST (Min)", value: formatMs(stats.bestMs), color: "#e4e4e7" },
-    { label: "NORMAL (Typ)", value: formatMs(stats.normalMs), color: "#34d399" },
-    { label: "HIGH (Peak 95%)", value: formatMs(stats.highMs), color: "#22d3ee" },
-    { label: "JITTER", value: formatMs(stats.jitterMs), color: "#d4d4d8" },
+    { label: "MIN (Best)", value: formatMs(stats.bestMs), color: "#e4e4e7" },
+    { label: "NORMAL (Avg)", value: formatMs(stats.normalMs), color: "#34d399" },
+    { label: "PEAK (Max)", value: formatMs(stats.highMs), color: "#22d3ee" },
+    { label: "JITTER (Avg)", value: formatMs(stats.jitterMs), color: "#d4d4d8" },
     {
       label: "AVG LOSS",
-      value: formatLoss(stats.lossPct),
-      color: stats.lossPct > 0 ? "#fb7185" : "#34d399",
+      value: stats.sampleCount > 0 ? formatLoss(stats.lossPct) : "—",
+      color: stats.sampleCount > 0 ? lossColor(stats.lossPct) : "#9ca3af",
+    },
+    {
+      label: "PEAK LOSS",
+      value: stats.sampleCount > 0 ? formatLoss(stats.peakLossPct) : "—",
+      color: stats.sampleCount > 0 ? lossColor(stats.peakLossPct) : "#9ca3af",
     },
   ];
   const colW = plotW / items.length;
@@ -471,7 +452,7 @@ export async function exportSmokeChartPng({
     link.href = url;
     link.download = buildEvidenceFilename(
       targetName || targetHost || "target",
-      rangeLabel || "live"
+      isZoomed ? rangeText : rangeLabel || "live"
     );
     document.body.appendChild(link);
     link.click();

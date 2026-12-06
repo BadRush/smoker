@@ -6,8 +6,10 @@ import {
   drawVectorSmokePlot,
   exportSmokeChartPng,
   formatEvidenceSpan,
+  formatZoomRangeBadge,
   getEvidenceBrandName,
   saveEvidenceBrandName,
+  sliceSeriesToBounds,
 } from "./export-chart-png";
 
 describe("export-chart-png helpers", () => {
@@ -23,29 +25,64 @@ describe("export-chart-png helpers", () => {
     expect(getEvidenceBrandName()).toBe("Smoker by anamBadrus");
   });
 
-  it("computes BEST, NORMAL, HIGH, JITTER, and AVG LOSS summary across buckets", () => {
-    const summary = computeSeriesSummary({
+  it("computes MIN, NORMAL, PEAK, JITTER, AVG LOSS, and PEAK LOSS across full range and zoomed slices", () => {
+    const series = {
       probe_id: "p1",
       probe_name: "probe-local",
       location_label: "Local",
-      timestamps: [1700000000, 1700000060, 1700000120],
-      min_ms: [10, 8, null],
-      p25_ms: [12, 10, null],
-      p50_ms: [15, 11, null],
-      p75_ms: [18, 14, null],
-      p95_ms: [24, 30, null],
-      max_ms: [28, 35, null],
-      jitter_ms: [1.5, 2.5, null],
-      loss_pct: [0, 10, 20],
-    });
+      timestamps: [1700000000, 1700000060, 1700000120, 1700000180],
+      min_ms: [10, 8, null, 6],
+      p25_ms: [12, 10, null, 7],
+      p50_ms: [15, 11, null, 8],
+      p75_ms: [18, 14, null, 9],
+      p95_ms: [24, 30, null, 12],
+      max_ms: [28, 35, null, 14],
+      jitter_ms: [1.5, 2.5, null, 0.5],
+      loss_pct: [0, 10, 50, 0],
+    };
 
-    expect(summary.bestMs).toBe(8);
-    expect(summary.normalMs).toBeCloseTo(13, 3);
+    const summary = computeSeriesSummary(series);
+    expect(summary.bestMs).toBe(6);
+    expect(summary.normalMs).toBeCloseTo((15 + 11 + 8) / 3, 3);
     expect(summary.highMs).toBe(30);
-    expect(summary.jitterMs).toBeCloseTo(2, 3);
-    expect(summary.lossPct).toBeCloseTo(10, 3);
+    expect(summary.jitterMs).toBeCloseTo(1.5, 3);
+    expect(summary.lossPct).toBeCloseTo(15, 3);
+    expect(summary.peakLossPct).toBe(50);
+    expect(summary.sampleCount).toBe(4);
     expect(summary.startTs).toBe(1700000000);
-    expect(summary.endTs).toBe(1700000120);
+    expect(summary.endTs).toBe(1700000180);
+
+    // Zoomed slice [1700000060, 1700000120] isolates only the impaired buckets
+    const zoomed = computeSeriesSummary(series, [1700000060, 1700000120]);
+    expect(zoomed.sampleCount).toBe(2);
+    expect(zoomed.bestMs).toBe(8);
+    expect(zoomed.normalMs).toBeCloseTo(11, 3);
+    expect(zoomed.highMs).toBe(30);
+    expect(zoomed.lossPct).toBeCloseTo(30, 3);
+    expect(zoomed.peakLossPct).toBe(50);
+    expect(zoomed.startTs).toBe(1700000060);
+    expect(zoomed.endTs).toBe(1700000120);
+
+    // Zooming into a gap with zero samples must NOT leak out-of-window metrics
+    const emptyGap = computeSeriesSummary(series, [1699990000, 1699993600]);
+    expect(emptyGap.sampleCount).toBe(0);
+    expect(emptyGap.bestMs).toBeNull();
+    expect(emptyGap.normalMs).toBeNull();
+    expect(emptyGap.highMs).toBeNull();
+    expect(emptyGap.jitterMs).toBeNull();
+    expect(emptyGap.startTs).toBe(1699990000);
+    expect(emptyGap.endTs).toBe(1699993600);
+    expect(sliceSeriesToBounds(series, [1699990000, 1699993600]).timestamps).toEqual([]);
+
+    expect(sliceSeriesToBounds(series, [1700000060, 1700000120]).timestamps).toEqual([
+      1700000060,
+      1700000120,
+    ]);
+    expect(formatZoomRangeBadge(1000, 1045)).toBe("45S ZOOM");
+    expect(formatZoomRangeBadge(1000, 1000 + 42 * 60)).toBe("42M ZOOM");
+    expect(formatZoomRangeBadge(1000, 1000 + 75 * 60)).toBe("1H 15M ZOOM");
+    expect(formatZoomRangeBadge(1000, 1000 + 2 * 3600)).toBe("2H ZOOM");
+    expect(formatZoomRangeBadge(1000, 1000 + 2 * 86400)).toBe("2D ZOOM");
   });
 
   it("builds probe-free PNG evidence filenames and 24h dated time spans", () => {
@@ -292,5 +329,101 @@ describe("exportSmokeChartPng cross-browser clipboard copy", () => {
     expect(outcome).toBe("downloaded");
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(clickSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders 6-column range summary (incl. PEAK LOSS) and slices plot/badge/stats to zoomed visibleBounds", async () => {
+    const blobHolder: { cb: ((b: Blob | null) => void) | null } = { cb: null };
+    const drawnTexts: string[] = [];
+    const fakeCtx = {
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      fillText: vi.fn((text: string) => drawnTexts.push(text)),
+      measureText: vi.fn(() => ({ width: 48 })),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      rect: vi.fn(),
+      clip: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      setLineDash: vi.fn(),
+      drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation(((tag: string) => {
+      if (tag === "canvas") {
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => fakeCtx,
+          toBlob: (cb: (b: Blob | null) => void) => {
+            blobHolder.cb = cb;
+          },
+        } as unknown as HTMLCanvasElement;
+      }
+      return origCreateElement(tag);
+    }) as typeof document.createElement);
+
+    class FakeClipboardItem {
+      data: Record<string, Blob | Promise<Blob>>;
+      constructor(data: Record<string, Blob | Promise<Blob>>) {
+        this.data = data;
+      }
+    }
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        write: vi.fn(async (items: FakeClipboardItem[]) => {
+          await Promise.resolve(items[0].data["image/png"]);
+        }),
+      },
+      configurable: true,
+    });
+
+    const t0 = 1700000000;
+    const exportPromise = exportSmokeChartPng({
+      series: {
+        probe_id: "p1",
+        probe_name: "Local",
+        location_label: "DC1",
+        timestamps: [t0, t0 + 600, t0 + 1200, t0 + 1800],
+        min_ms: [5, 8, 9, 5],
+        p25_ms: [5, 8, 9, 5],
+        p50_ms: [5.5, 10, 12, 5.5],
+        p75_ms: [6, 11, 13, 6],
+        p95_ms: [6.5, 14, 18, 6.5],
+        max_ms: [7, 15, 20, 7],
+        jitter_ms: [0.1, 1.0, 2.0, 0.1],
+        loss_pct: [0, 20, 50, 0],
+      },
+      targetName: "CYBER-LAMPUNG CGS",
+      targetHost: "172.24.18.26",
+      rangeLabel: "3h",
+      visibleBounds: [t0 + 600, t0 + 1200],
+      isZoomed: true,
+    });
+
+    blobHolder.cb?.(new Blob(["png-bytes"], { type: "image/png" }));
+    expect(await exportPromise).toBe("copied");
+
+    // 6-column summary headers + zoomed badge + zoomed-only metrics (avg loss 35.0%, peak loss 50.0%, peak 18.0 ms)
+    expect(drawnTexts).toContain("10M ZOOM");
+    expect(drawnTexts).toContain("MIN (Best)");
+    expect(drawnTexts).toContain("NORMAL (Avg)");
+    expect(drawnTexts).toContain("PEAK (Max)");
+    expect(drawnTexts).toContain("JITTER (Avg)");
+    expect(drawnTexts).toContain("AVG LOSS");
+    expect(drawnTexts).toContain("PEAK LOSS");
+    expect(drawnTexts).toContain("8.0 ms");
+    expect(drawnTexts).toContain("11.0 ms");
+    expect(drawnTexts).toContain("18.0 ms");
+    expect(drawnTexts).toContain("35.0%");
+    expect(drawnTexts).toContain("50.0%");
   });
 });

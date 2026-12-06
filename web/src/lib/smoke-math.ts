@@ -659,3 +659,156 @@ export function resolveTargetBestPathSummary(
     recommendedRuleThresholdMs,
   };
 }
+
+export interface SeriesEvidenceStats {
+  bestMs: number | null;
+  normalMs: number | null;
+  highMs: number | null;
+  jitterMs: number | null;
+  lossPct: number;
+  peakLossPct: number;
+  sampleCount: number;
+  startTs: number | null;
+  endTs: number | null;
+}
+
+/**
+ * Slices a ProbeSeriesInput strictly to points within [minTs, maxTs] (inclusive).
+ * Returns the original series unchanged only if bounds are absent or non-finite.
+ * If bounds contain zero samples, returns an empty sliced series rather than leaking out-of-window data.
+ */
+export function sliceSeriesToBounds(
+  series: ProbeSeriesInput,
+  bounds?: readonly [number, number] | null
+): ProbeSeriesInput {
+  if (!bounds || !Number.isFinite(bounds[0]) || !Number.isFinite(bounds[1])) {
+    return series;
+  }
+  const minTs = Math.min(bounds[0], bounds[1]);
+  const maxTs = Math.max(bounds[0], bounds[1]);
+  const timestamps: number[] = [];
+  const min_ms: Array<number | null> = [];
+  const p25_ms: Array<number | null> = [];
+  const p50_ms: Array<number | null> = [];
+  const p75_ms: Array<number | null> = [];
+  const p95_ms: Array<number | null> = [];
+  const max_ms: Array<number | null> = [];
+  const jitter_ms: Array<number | null> = [];
+  const loss_pct: number[] = [];
+
+  for (let i = 0; i < series.timestamps.length; i++) {
+    const ts = series.timestamps[i];
+    if (ts < minTs || ts > maxTs) continue;
+    timestamps.push(ts);
+    min_ms.push(series.min_ms[i] ?? null);
+    p25_ms.push(series.p25_ms[i] ?? null);
+    p50_ms.push(series.p50_ms[i] ?? null);
+    p75_ms.push(series.p75_ms[i] ?? null);
+    p95_ms.push(series.p95_ms[i] ?? null);
+    max_ms.push(series.max_ms[i] ?? null);
+    jitter_ms.push(series.jitter_ms[i] ?? null);
+    loss_pct.push(series.loss_pct[i] ?? 0);
+  }
+
+  return {
+    ...series,
+    timestamps,
+    min_ms,
+    p25_ms,
+    p50_ms,
+    p75_ms,
+    p95_ms,
+    max_ms,
+    jitter_ms,
+    loss_pct,
+  };
+}
+
+/** Formats a zoomed [minTs, maxTs] window into a compact duration badge (e.g. "42M ZOOM", "1H 15M ZOOM"). */
+export function formatZoomRangeBadge(minTs: number, maxTs: number): string {
+  const sec = Math.max(1, Math.round(Math.abs(maxTs - minTs)));
+  if (sec < 60) return `${sec}S ZOOM`;
+  if (sec < 3600) return `${Math.max(1, Math.round(sec / 60))}M ZOOM`;
+  if (sec < 86400) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.round((sec % 3600) / 60);
+    if (m === 60) return `${h + 1}H ZOOM`;
+    return m > 0 ? `${h}H ${m}M ZOOM` : `${h}H ZOOM`;
+  }
+  const d = Math.floor(sec / 86400);
+  const h = Math.round((sec % 86400) / 3600);
+  if (h === 24) return `${d + 1}D ZOOM`;
+  return h > 0 ? `${d}D ${h}H ZOOM` : `${d}D ZOOM`;
+}
+
+/**
+ * Computes range-based summary statistics across a series (or optional [minTs, maxTs] zoom slice):
+ * MIN (best), NORMAL (avg P50), PEAK (max P95 matching top of drawn smoke cloud),
+ * JITTER (avg), AVG LOSS, and PEAK LOSS.
+ */
+export function computeSeriesSummary(
+  series: ProbeSeriesInput,
+  bounds?: readonly [number, number] | null
+): SeriesEvidenceStats {
+  const targetSeries = bounds ? sliceSeriesToBounds(series, bounds) : series;
+  let bestMs: number | null = null;
+  let highMs: number | null = null;
+  let p50Sum = 0;
+  let p50Cnt = 0;
+  let jitSum = 0;
+  let jitCnt = 0;
+  let lossSum = 0;
+  let lossCnt = 0;
+  let peakLossPct = 0;
+
+  const len = targetSeries.timestamps.length;
+  for (let i = 0; i < len; i++) {
+    const minVal = targetSeries.min_ms[i] ?? targetSeries.p50_ms[i] ?? null;
+    if (minVal !== null && (bestMs === null || minVal < bestMs)) {
+      bestMs = minVal;
+    }
+
+    const p50Val = targetSeries.p50_ms[i] ?? null;
+    if (p50Val !== null) {
+      p50Sum += p50Val;
+      p50Cnt++;
+    }
+
+    const hiVal = targetSeries.p95_ms[i] ?? targetSeries.max_ms[i] ?? p50Val;
+    if (hiVal !== null && (highMs === null || hiVal > highMs)) {
+      highMs = hiVal;
+    }
+
+    const jVal = targetSeries.jitter_ms[i] ?? null;
+    if (jVal !== null) {
+      jitSum += jVal;
+      jitCnt++;
+    }
+
+    const lVal = targetSeries.loss_pct[i];
+    if (typeof lVal === "number" && Number.isFinite(lVal)) {
+      lossSum += lVal;
+      lossCnt++;
+      if (lVal > peakLossPct) {
+        peakLossPct = lVal;
+      }
+    }
+  }
+
+  const hasFiniteBounds =
+    Boolean(bounds) && Number.isFinite(bounds![0]) && Number.isFinite(bounds![1]);
+  const fallbackStart = hasFiniteBounds ? Math.round(Math.min(bounds![0], bounds![1])) : null;
+  const fallbackEnd = hasFiniteBounds ? Math.round(Math.max(bounds![0], bounds![1])) : null;
+
+  return {
+    bestMs,
+    normalMs: p50Cnt > 0 ? p50Sum / p50Cnt : null,
+    highMs,
+    jitterMs: jitCnt > 0 ? jitSum / jitCnt : null,
+    lossPct: lossCnt > 0 ? lossSum / lossCnt : 0,
+    peakLossPct,
+    sampleCount: len,
+    startTs: len > 0 ? targetSeries.timestamps[0] : fallbackStart,
+    endTs: len > 0 ? targetSeries.timestamps[len - 1] : fallbackEnd,
+  };
+}

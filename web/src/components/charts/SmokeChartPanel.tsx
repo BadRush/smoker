@@ -11,12 +11,13 @@ import React, {
 } from "react";
 import { Camera, Check, Download, Maximize2, RotateCcw } from "lucide-react";
 import type uPlot from "uplot";
-import { formatAxisTicks24, formatDateTime24 } from "@/lib/date-format";
+import { formatAxisTicks24, formatDateSpan24, formatDateTime24 } from "@/lib/date-format";
 import { exportSmokeChartPng } from "@/lib/export-chart-png";
 import {
   classifySampleSeverity,
   computeChartXBounds,
   computeChartYUpper,
+  computeSeriesSummary,
   computeWindowLossSummary,
   formatLoss,
   formatMs,
@@ -274,6 +275,7 @@ export const SmokeChartPanel = forwardRef<
   async function handleExportPng() {
     if (!containerRef.current && series.timestamps.length === 0) return;
     try {
+      const activeBounds = zoomedXRangeRef.current ?? fixedBoundsRef.current ?? null;
       const outcome = await exportSmokeChartPng({
         chartContainer: containerRef.current,
         series,
@@ -281,6 +283,8 @@ export const SmokeChartPanel = forwardRef<
         targetHost,
         rangeLabel,
         warnMs: effectiveWarnMs,
+        visibleBounds: activeBounds,
+        isZoomed: isZoomedRef.current,
       });
       updateExportState(outcome);
       setTimeout(() => updateExportState("idle"), 2000);
@@ -647,16 +651,44 @@ export const SmokeChartPanel = forwardRef<
     return stats.sampleCount > 0 ? stats : null;
   }, [compact, zoomedXRange, series.timestamps, series.loss_pct]);
 
+  const activeWindowBounds = useMemo<[number, number] | null>(() => {
+    if (zoomedXRange) return zoomedXRange;
+    if (fixedFromSec !== null && fixedToSec !== null) {
+      return [fixedFromSec, fixedToSec];
+    }
+    return null;
+  }, [zoomedXRange, fixedFromSec, fixedToSec]);
+
+  const windowSummary = useMemo(
+    () => computeSeriesSummary(series, activeWindowBounds),
+    [series, activeWindowBounds]
+  );
+
+  const isHovering =
+    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < series.timestamps.length;
+
   const readoutSeverity = classifySampleSeverity({
-    p50: displayReadout.p50,
-    p95: displayReadout.p95,
-    lossPct: displayReadout.loss,
+    p50: !compact && !isHovering ? windowSummary.normalMs : displayReadout.p50,
+    p95: !compact && !isHovering ? windowSummary.highMs : displayReadout.p95,
+    lossPct: !compact && !isHovering ? windowSummary.peakLossPct : displayReadout.loss,
     warnMs: effectiveWarnMs,
   });
 
+  const lossToneClass = (pct: number) =>
+    pct >= 50
+      ? "text-rose-400 font-semibold"
+      : pct > 0
+      ? "text-amber-300 font-semibold"
+      : "text-emerald-400";
+
   const showTopActionBar =
     !hideActions &&
-    Boolean(isZoomed || onZoomClick || (enableExport && hasData) || (!compact && displayReadout.ts));
+    Boolean(
+      isZoomed ||
+        onZoomClick ||
+        (enableExport && hasData) ||
+        (!compact && (displayReadout.ts || windowSummary.startTs !== null))
+    );
 
   return (
     <section
@@ -677,7 +709,13 @@ export const SmokeChartPanel = forwardRef<
         <div className="flex shrink-0 items-center justify-between gap-2 min-w-0">
           <div className="flex min-w-0 flex-1 items-center gap-2.5 font-mono text-xs text-zinc-400">
             <span className="truncate">
-              {!compact && displayReadout.ts ? formatDateTime24(displayReadout.ts) : null}
+              {!compact
+                ? isHovering && displayReadout.ts
+                  ? formatDateTime24(displayReadout.ts)
+                  : windowSummary.startTs !== null
+                  ? formatDateSpan24(windowSummary.startTs, windowSummary.endTs)
+                  : null
+                : null}
             </span>
             {zoomWindowLoss && (
               <span
@@ -886,66 +924,189 @@ export const SmokeChartPanel = forwardRef<
         </div>
 
         <div
+          data-testid={!compact ? "chart-summary-readouts" : undefined}
           className={
             compact
               ? "flex min-w-0 shrink-0 items-center gap-2 overflow-hidden whitespace-nowrap"
-              : "flex flex-wrap items-center gap-4"
+              : "flex flex-wrap items-center gap-x-3.5 gap-y-1"
           }
         >
-          {!compact && (
-            <div title="Minimum RTT — best observed path latency">
-              <span className="text-zinc-400 mr-1 cursor-help">BEST</span>
-              <span className="text-zinc-200">{formatMs(displayReadout.min)}</span>
-            </div>
+          {compact ? (
+            <>
+              <div title="Typical median latency (50th percentile)">
+                <span className="text-zinc-400 mr-1 cursor-help">NORMAL</span>
+                <span
+                  className={
+                    readoutSeverity === "critical"
+                      ? "text-rose-400 font-semibold"
+                      : readoutSeverity === "warn"
+                      ? "text-amber-400 font-semibold"
+                      : "text-emerald-400 font-semibold"
+                  }
+                >
+                  {formatMs(displayReadout.p50)}
+                </span>
+              </div>
+              {shouldShowMeta && effectiveBaselineMs !== null && (
+                <div title="Learned best-path baseline RTT from this probe">
+                  <span className="text-zinc-400 mr-1 cursor-help">BASE</span>
+                  <span className="text-zinc-200">{formatMs(effectiveBaselineMs)}</span>
+                </div>
+              )}
+              {shouldShowMeta && effectiveWarnMs !== null && (
+                <div title="Auto-computed latency warning threshold for this probe">
+                  <span className="text-zinc-400 mr-1 cursor-help">WARN</span>
+                  <span className="text-amber-300">{formatMs(effectiveWarnMs)}</span>
+                </div>
+              )}
+              <div title="High-water latency (95th percentile, excl. top 5% spikes)">
+                <span className="text-zinc-400 mr-1 cursor-help">HIGH</span>
+                <span className="text-cyan-400">{formatMs(displayReadout.p95)}</span>
+              </div>
+              <div title="Packet loss percentage">
+                <span className="text-zinc-400 mr-1 cursor-help">LOSS</span>
+                <span
+                  className={
+                    displayReadout.loss > 0
+                      ? "text-rose-400 font-semibold"
+                      : "text-zinc-300"
+                  }
+                >
+                  {formatLoss(displayReadout.loss)}
+                </span>
+              </div>
+            </>
+          ) : isHovering ? (
+            <>
+              <span
+                data-testid="chart-readout-mode"
+                className="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0 text-[10px] font-mono font-semibold text-cyan-300"
+              >
+                POINT
+              </span>
+              <div title="Minimum RTT in hovered bucket">
+                <span className="text-zinc-400 mr-1 cursor-help">MIN</span>
+                <span className="text-zinc-200">{formatMs(displayReadout.min)}</span>
+              </div>
+              <div title="Median latency (P50) in hovered bucket">
+                <span className="text-zinc-400 mr-1 cursor-help">NORMAL</span>
+                <span
+                  className={
+                    readoutSeverity === "critical"
+                      ? "text-rose-400 font-semibold"
+                      : readoutSeverity === "warn"
+                      ? "text-amber-400 font-semibold"
+                      : "text-emerald-400 font-semibold"
+                  }
+                >
+                  {formatMs(displayReadout.p50)}
+                </span>
+              </div>
+              {shouldShowMeta && effectiveBaselineMs !== null && (
+                <div title="Learned best-path baseline RTT from this probe">
+                  <span className="text-zinc-400 mr-1 cursor-help">BASE</span>
+                  <span className="text-zinc-200">{formatMs(effectiveBaselineMs)}</span>
+                </div>
+              )}
+              {shouldShowMeta && effectiveWarnMs !== null && (
+                <div title="Auto-computed latency warning threshold for this probe">
+                  <span className="text-zinc-400 mr-1 cursor-help">WARN</span>
+                  <span className="text-amber-300">{formatMs(effectiveWarnMs)}</span>
+                </div>
+              )}
+              <div title="95th percentile RTT in hovered bucket">
+                <span className="text-zinc-400 mr-1 cursor-help">HIGH</span>
+                <span className="text-cyan-400">{formatMs(displayReadout.p95)}</span>
+              </div>
+              <div title="Jitter in hovered bucket">
+                <span className="text-zinc-400 mr-1 cursor-help">JITTER</span>
+                <span className="text-zinc-300">{formatMs(displayReadout.jitter)}</span>
+              </div>
+              <div title="Packet loss in hovered bucket">
+                <span className="text-zinc-400 mr-1 cursor-help">LOSS</span>
+                <span className={lossToneClass(displayReadout.loss)}>
+                  {formatLoss(displayReadout.loss)}
+                </span>
+              </div>
+            </>
+          ) : (
+            <>
+              <span
+                data-testid="chart-readout-mode"
+                className={`rounded border px-1.5 py-0 text-[10px] font-mono font-semibold ${
+                  isZoomed
+                    ? "border-amber-500/45 bg-amber-500/15 text-amber-300"
+                    : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                }`}
+              >
+                {isZoomed ? "ZOOM" : "RANGE"}
+              </span>
+              <div title="Best (minimum) observed RTT across active window">
+                <span className="text-zinc-400 mr-1 cursor-help">MIN</span>
+                <span className="text-zinc-200">{formatMs(windowSummary.bestMs)}</span>
+              </div>
+              <div title="Average typical latency (P50) across active window">
+                <span className="text-zinc-400 mr-1 cursor-help">NORMAL</span>
+                <span
+                  className={
+                    readoutSeverity === "critical"
+                      ? "text-rose-400 font-semibold"
+                      : readoutSeverity === "warn"
+                      ? "text-amber-400 font-semibold"
+                      : "text-emerald-400 font-semibold"
+                  }
+                >
+                  {formatMs(windowSummary.normalMs)}
+                </span>
+              </div>
+              {shouldShowMeta && effectiveBaselineMs !== null && (
+                <div title="Learned best-path baseline RTT from this probe">
+                  <span className="text-zinc-400 mr-1 cursor-help">BASE</span>
+                  <span className="text-zinc-200">{formatMs(effectiveBaselineMs)}</span>
+                </div>
+              )}
+              {shouldShowMeta && effectiveWarnMs !== null && (
+                <div title="Auto-computed latency warning threshold for this probe">
+                  <span className="text-zinc-400 mr-1 cursor-help">WARN</span>
+                  <span className="text-amber-300">{formatMs(effectiveWarnMs)}</span>
+                </div>
+              )}
+              <div title="Peak P95 latency across active window (matches top of smoke band)">
+                <span className="text-zinc-400 mr-1 cursor-help">PEAK</span>
+                <span className="text-cyan-400">{formatMs(windowSummary.highMs)}</span>
+              </div>
+              <div title="Average jitter across active window">
+                <span className="text-zinc-400 mr-1 cursor-help">JITTER</span>
+                <span className="text-zinc-300">{formatMs(windowSummary.jitterMs)}</span>
+              </div>
+              <div title="Average packet loss across active window">
+                <span className="text-zinc-400 mr-1 cursor-help">AVG LOSS</span>
+                <span
+                  className={
+                    windowSummary.sampleCount > 0
+                      ? lossToneClass(windowSummary.lossPct)
+                      : "text-zinc-400"
+                  }
+                >
+                  {windowSummary.sampleCount > 0 ? formatLoss(windowSummary.lossPct) : "—"}
+                </span>
+              </div>
+              <div title="Maximum peak packet loss burst across active window">
+                <span className="text-zinc-400 mr-1 cursor-help">PEAK LOSS</span>
+                <span
+                  className={
+                    windowSummary.sampleCount > 0
+                      ? lossToneClass(windowSummary.peakLossPct)
+                      : "text-zinc-400"
+                  }
+                >
+                  {windowSummary.sampleCount > 0
+                    ? formatLoss(windowSummary.peakLossPct)
+                    : "—"}
+                </span>
+              </div>
+            </>
           )}
-          <div title="Typical median latency (50th percentile)">
-            <span className="text-zinc-400 mr-1 cursor-help">NORMAL</span>
-            <span
-              className={
-                readoutSeverity === "critical"
-                  ? "text-rose-400 font-semibold"
-                  : readoutSeverity === "warn"
-                  ? "text-amber-400 font-semibold"
-                  : "text-emerald-400 font-semibold"
-              }
-            >
-              {formatMs(displayReadout.p50)}
-            </span>
-          </div>
-          {shouldShowMeta && effectiveBaselineMs !== null && (
-            <div title="Learned best-path baseline RTT from this probe">
-              <span className="text-zinc-400 mr-1 cursor-help">BASE</span>
-              <span className="text-zinc-200">{formatMs(effectiveBaselineMs)}</span>
-            </div>
-          )}
-          {shouldShowMeta && effectiveWarnMs !== null && (
-            <div title="Auto-computed latency warning threshold for this probe">
-              <span className="text-zinc-400 mr-1 cursor-help">WARN</span>
-              <span className="text-amber-300">{formatMs(effectiveWarnMs)}</span>
-            </div>
-          )}
-          <div title="High-water latency (95th percentile, excl. top 5% spikes)">
-            <span className="text-zinc-400 mr-1 cursor-help">HIGH</span>
-            <span className="text-cyan-400">{formatMs(displayReadout.p95)}</span>
-          </div>
-          {!compact && (
-            <div title="Round-trip delay variation (stability)">
-              <span className="text-zinc-400 mr-1 cursor-help">JITTER</span>
-              <span className="text-zinc-300">{formatMs(displayReadout.jitter)}</span>
-            </div>
-          )}
-          <div title="Packet loss percentage">
-            <span className="text-zinc-400 mr-1 cursor-help">LOSS</span>
-            <span
-              className={
-                displayReadout.loss > 0
-                  ? "text-rose-400 font-semibold"
-                  : "text-zinc-300"
-              }
-            >
-              {formatLoss(displayReadout.loss)}
-            </span>
-          </div>
         </div>
       </div>
     </section>
