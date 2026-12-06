@@ -71,6 +71,7 @@ import {
 } from "@/lib/smoke-math";
 import { selectFocalProbeCell } from "@/lib/tv-config";
 import { useLiveSocket, type LiveEventMessage } from "@/lib/useLiveSocket";
+import { useViewport } from "@/lib/useViewport";
 
 export type DashboardGroupBy = GroupByMode | "probe";
 
@@ -106,11 +107,11 @@ function DashboardGridTargetCard({
     <article
       data-testid="grid-target-card"
       style={rowCardStyle}
-      className="rounded-lg border border-border bg-surface p-3.5 space-y-2.5 flex flex-col justify-between"
+      className="rounded-lg border border-border bg-surface p-2.5 sm:p-3.5 space-y-2 sm:space-y-2.5 flex flex-col justify-between"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
+      <div className="flex items-start justify-between gap-2 min-w-0">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <Link
               href={`/targets/${t.id}`}
               className="truncate text-sm font-semibold text-zinc-100 hover:text-emerald-400 transition-colors"
@@ -118,7 +119,7 @@ function DashboardGridTargetCard({
               {formatCleanTargetTitle(t.name, t.probe_type)}
             </Link>
             <span
-              className={`rounded border px-1.5 py-0.5 text-[10px] font-mono uppercase ${
+              className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-mono uppercase ${
                 getProtocolFamilyMeta(t.probe_type).badgeClass
               }`}
             >
@@ -131,7 +132,7 @@ function DashboardGridTargetCard({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
           {isChartZoomed && (
             <button
               type="button"
@@ -139,7 +140,7 @@ function DashboardGridTargetCard({
               data-testid="reset-zoom-btn"
               title="Reset time zoom to full window"
               aria-label="Reset zoom"
-              className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-1 text-[10px] font-mono font-semibold text-amber-300 transition-colors hover:bg-amber-500/25"
+              className="inline-flex h-7 w-7 sm:h-auto sm:w-auto items-center justify-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-1 text-[10px] font-mono font-semibold text-amber-300 transition-colors hover:bg-amber-500/25"
             >
               <RotateCcw className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -151,7 +152,7 @@ function DashboardGridTargetCard({
             data-testid="zoom-chart-btn"
             title="Zoom & inspect target graph"
             aria-label="Zoom graph"
-            className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-[11px] font-mono text-zinc-200 hover:border-emerald-500/60 hover:text-emerald-300"
+            className="inline-flex h-7 w-7 sm:h-auto sm:w-auto items-center justify-center gap-1 rounded border border-border bg-elevated px-1.5 sm:px-2 py-1 text-[11px] font-mono text-zinc-200 hover:border-emerald-500/60 hover:text-emerald-300"
           >
             <Maximize2 className="h-3 w-3" aria-hidden="true" />
           </button>
@@ -163,7 +164,7 @@ function DashboardGridTargetCard({
               data-testid="copy-chart-png-btn"
               title="Copy evidence graph as PNG to clipboard"
               aria-label="Copy graph as PNG"
-              className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-[11px] font-mono text-zinc-200 hover:border-cyan-500/60 hover:text-cyan-300"
+              className="inline-flex h-7 min-w-7 sm:h-auto sm:min-w-0 items-center justify-center gap-1 rounded border border-border bg-elevated px-1.5 sm:px-2 py-1 text-[11px] font-mono text-zinc-200 hover:border-cyan-500/60 hover:text-cyan-300"
             >
               {exportState === "copied" ? (
                 <>
@@ -185,13 +186,13 @@ function DashboardGridTargetCard({
 
           <Link
             href={`/targets?edit=${t.id}`}
-            className="rounded border border-border bg-elevated px-2 py-1 text-[11px] font-medium text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
+            className="hidden sm:inline-flex rounded border border-border bg-elevated px-2 py-1 text-[11px] font-medium text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
           >
             Edit
           </Link>
           <Link
             href={`/targets/${t.id}`}
-            className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-[11px] font-medium text-emerald-400 hover:border-emerald-500/60"
+            className="hidden sm:inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-[11px] font-medium text-emerald-400 hover:border-emerald-500/60"
           >
             <span>Inspect</span>
             <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
@@ -199,7 +200,7 @@ function DashboardGridTargetCard({
 
           <span
             data-testid="grid-card-status-badge"
-            className={`inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 text-[10px] font-mono font-semibold leading-tight ${vis.badgeClass}`}
+            className={`inline-flex h-7 sm:h-auto shrink-0 items-center rounded border px-1.5 py-0.5 text-[10px] font-mono font-semibold leading-tight ${vis.badgeClass}`}
           >
             {vis.label}
           </span>
@@ -262,6 +263,8 @@ function DashboardGridTargetCard({
 
 export default function MatrixWallPage() {
   const router = useRouter();
+  const viewport = useViewport();
+  const isMobile = viewport.isMobile;
   const [data, setData] = useState<MatrixSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -273,6 +276,7 @@ export default function MatrixWallPage() {
   const [ipVersion, setIpVersion] = useState<IpFamilyFilter>("all");
   const [groupBy, setGroupBy] = useState<DashboardGroupBy>("protocol");
   const [viewMode, setViewMode] = useState<"matrix" | "grid">("matrix");
+  const [showMobileFilters, setShowMobileFilters] = useState(false);
   const [zoomTargetId, setZoomTargetId] = useState<string | null>(null);
   const [dashboardLayout, setDashboardLayout] = useState<DashboardLayoutConfig>(
     DEFAULT_DASHBOARD_LAYOUT
@@ -280,10 +284,19 @@ export default function MatrixWallPage() {
   const [showLayoutCustomizer, setShowLayoutCustomizer] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const handledZoomQueryRef = useRef(false);
+  const mobileDefaultViewAppliedRef = useRef(false);
 
   useEffect(() => {
     setDashboardLayout(loadDashboardLayout());
   }, []);
+
+  useEffect(() => {
+    if (mobileDefaultViewAppliedRef.current || !viewport.ready) return;
+    mobileDefaultViewAppliedRef.current = true;
+    if (viewport.isMobile) {
+      setViewMode("grid");
+    }
+  }, [viewport.ready, viewport.isMobile]);
 
   useEffect(() => {
     if (handledZoomQueryRef.current || !data || typeof window === "undefined") return;
@@ -351,9 +364,24 @@ export default function MatrixWallPage() {
   );
 
   const resolvedGrid = useMemo(
-    () => resolveDashboardGrid(dashboardLayout),
-    [dashboardLayout]
+    () =>
+      resolveDashboardGrid(
+        dashboardLayout,
+        2,
+        viewport.ready ? viewport.width : undefined
+      ),
+    [dashboardLayout, viewport.ready, viewport.width]
   );
+
+  const activeFilterCount = useMemo(() => {
+    let count = 0;
+    if (groupFilter !== "all") count++;
+    if (probeFilter !== "all") count++;
+    if (statusFilter !== "all") count++;
+    if (selectedProtocols.length > 0) count++;
+    if (ipVersion !== "all") count++;
+    return count;
+  }, [groupFilter, probeFilter, statusFilter, selectedProtocols.length, ipVersion]);
 
   const loadMatrix = useCallback(async () => {
     try {
@@ -653,17 +681,17 @@ export default function MatrixWallPage() {
       activeIncidents={kpis.incidents}
       mainMaxWidth={viewMode === "grid" ? resolvedGrid.containerMaxWidth : null}
     >
-      <div className="space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="text-xl font-bold tracking-tight text-zinc-50">
+      <div className="space-y-3 sm:space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
+          <div className="min-w-0">
+            <h1 className="text-lg sm:text-xl font-bold tracking-tight text-zinc-50">
               NOC Dashboard
             </h1>
-            <p className="text-xs text-zinc-400">
+            <p className="hidden sm:block text-xs text-zinc-400">
               Real-time multi-vantage latency &amp; loss grid — column red indicates probe/Metro uplink issue; row red indicates target outage.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             <div
               role="group"
               aria-label="Dashboard view mode"
@@ -673,7 +701,7 @@ export default function MatrixWallPage() {
                 type="button"
                 aria-pressed={viewMode === "matrix"}
                 onClick={() => setViewMode("matrix")}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs ${
+                className={`inline-flex items-center gap-1.5 rounded px-2 sm:px-2.5 py-1 text-xs ${
                   viewMode === "matrix"
                     ? "bg-emerald-500 font-semibold text-zinc-950"
                     : "font-medium text-zinc-300 hover:text-zinc-100"
@@ -686,7 +714,7 @@ export default function MatrixWallPage() {
                 type="button"
                 aria-pressed={viewMode === "grid"}
                 onClick={() => setViewMode("grid")}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs ${
+                className={`inline-flex items-center gap-1.5 rounded px-2 sm:px-2.5 py-1 text-xs ${
                   viewMode === "grid"
                     ? "bg-emerald-500 font-semibold text-zinc-950"
                     : "font-medium text-zinc-300 hover:text-zinc-100"
@@ -698,62 +726,75 @@ export default function MatrixWallPage() {
             </div>
             <Link
               href="/targets"
-              className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors"
+              className="hidden sm:inline-flex rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 transition-colors"
             >
               + Manage Targets
             </Link>
             <button
               type="button"
               onClick={() => void loadMatrix()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600"
+              aria-label="Refresh"
+              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-2.5 sm:px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Refresh</span>
+              <span className="hidden sm:inline">Refresh</span>
             </button>
           </div>
         </div>
 
-        {/* KPI Strip */}
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div className="rounded-lg border border-border bg-surface p-4">
-            <p className="text-xs text-zinc-400">Probes Online</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-400">
+        {/* KPI Strip (compact 4-col strip on mobile so graphs appear above the fold) */}
+        <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-2 sm:gap-3 lg:grid-cols-4">
+          <div className="rounded-lg border border-border bg-surface p-2 sm:p-4 text-center sm:text-left">
+            <p className="text-[10px] sm:text-xs text-zinc-400 truncate">
+              <span className="sm:hidden">Probes</span>
+              <span className="hidden sm:inline">Probes Online</span>
+            </p>
+            <p className="mt-0.5 sm:mt-1 text-base sm:text-2xl font-bold font-mono tabular-nums text-emerald-400">
               {kpis.online}
-              <span className="text-sm text-zinc-400">/{kpis.totalProbes}</span>
+              <span className="text-xs sm:text-sm text-zinc-400">/{kpis.totalProbes}</span>
             </p>
           </div>
-          <div className="rounded-lg border border-border bg-surface p-4">
-            <p className="text-xs text-zinc-400">Backfill Queue (WAL)</p>
+          <div className="rounded-lg border border-border bg-surface p-2 sm:p-4 text-center sm:text-left">
+            <p className="text-[10px] sm:text-xs text-zinc-400 truncate">
+              <span className="sm:hidden">WAL</span>
+              <span className="hidden sm:inline">Backfill Queue (WAL)</span>
+            </p>
             <p
-              className={`mt-1 text-2xl font-bold font-mono tabular-nums ${
+              className={`mt-0.5 sm:mt-1 text-base sm:text-2xl font-bold font-mono tabular-nums ${
                 kpis.backlog > 0 ? "text-cyan-400" : "text-zinc-100"
               }`}
             >
               {kpis.backlog.toLocaleString()}
             </p>
           </div>
-          <div className="rounded-lg border border-border bg-surface p-4">
-            <p className="text-xs text-zinc-400">Active Quorum Incidents</p>
+          <div className="rounded-lg border border-border bg-surface p-2 sm:p-4 text-center sm:text-left">
+            <p className="text-[10px] sm:text-xs text-zinc-400 truncate">
+              <span className="sm:hidden">Alerts</span>
+              <span className="hidden sm:inline">Active Quorum Incidents</span>
+            </p>
             <p
-              className={`mt-1 text-2xl font-bold font-mono tabular-nums ${
+              className={`mt-0.5 sm:mt-1 text-base sm:text-2xl font-bold font-mono tabular-nums ${
                 kpis.incidents > 0 ? "text-rose-400" : "text-zinc-100"
               }`}
             >
               {kpis.incidents}
             </p>
           </div>
-          <div className="rounded-lg border border-border bg-surface p-4">
-            <p className="text-xs text-zinc-400">Targets Monitored</p>
-            <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-zinc-100">
+          <div className="rounded-lg border border-border bg-surface p-2 sm:p-4 text-center sm:text-left">
+            <p className="text-[10px] sm:text-xs text-zinc-400 truncate">
+              <span className="sm:hidden">Targets</span>
+              <span className="hidden sm:inline">Targets Monitored</span>
+            </p>
+            <p className="mt-0.5 sm:mt-1 text-base sm:text-2xl font-bold font-mono tabular-nums text-zinc-100">
               {kpis.targets}
             </p>
           </div>
         </div>
 
-        {/* Filters */}
-        <div className="space-y-2.5 rounded-lg border border-border bg-surface p-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="relative flex-1 min-w-[200px]">
+        {/* Filters (secondary controls collapse on mobile < 640px so graphs appear above the fold) */}
+        <div className="space-y-2.5 rounded-lg border border-border bg-surface p-2.5 sm:p-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            <div className="relative flex-1 min-w-0 sm:min-w-[200px]">
               <Search
                 className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-500"
                 aria-hidden="true"
@@ -765,7 +806,7 @@ export default function MatrixWallPage() {
                 aria-label="Search targets"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                className="w-full rounded-md border border-border bg-canvas pl-9 pr-16 py-1.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+                className="w-full rounded-md border border-border bg-canvas pl-9 pr-3 sm:pr-16 py-1.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
               />
               {!search && (
                 <kbd
@@ -777,94 +818,122 @@ export default function MatrixWallPage() {
               )}
             </div>
 
-            <select
-              aria-label="Filter by group"
-              value={groupFilter}
-              onChange={(e) => setGroupFilter(e.target.value)}
-              className="rounded-md border border-border bg-canvas px-3 py-1.5 text-sm text-zinc-200 focus:border-emerald-500 focus:outline-none"
-            >
-              <option value="all">All Groups</option>
-              <option value="ungrouped">Ungrouped</option>
-              {data?.groups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
+            {isMobile && (
+              <button
+                type="button"
+                data-testid="dash-mobile-filters-btn"
+                aria-expanded={showMobileFilters}
+                onClick={() => setShowMobileFilters((prev) => !prev)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  showMobileFilters || activeFilterCount > 0
+                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                    : "border-border bg-elevated text-zinc-200"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Filters</span>
+                {activeFilterCount > 0 && (
+                  <span className="rounded-full bg-emerald-500/25 px-1.5 font-mono text-[10px] text-emerald-200">
+                    {activeFilterCount}
+                  </span>
+                )}
+              </button>
+            )}
 
-            <select
-              aria-label="Filter by probe"
-              data-testid="dash-probe-filter"
-              value={probeFilter}
-              onChange={(e) => setProbeFilter(e.target.value)}
-              className="rounded-md border border-border bg-canvas px-3 py-1.5 text-sm text-zinc-200 focus:border-emerald-500 focus:outline-none"
-            >
-              <option value="all">All Probes</option>
-              {data?.probes.map((p) => (
-                <option key={p.id} value={p.id}>
-                  Probe: {p.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Filter by status"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="rounded-md border border-border bg-canvas px-3 py-1.5 text-sm text-zinc-200 focus:border-emerald-500 focus:outline-none"
-            >
-              <option value="all">All Statuses</option>
-              <option value="healthy">Healthy</option>
-              <option value="degraded">Degraded</option>
-              <option value="loss">Packet Loss</option>
-              <option value="down">Down</option>
-            </select>
-
-            <div
-              role="group"
-              aria-label="Group rows by"
-              className="inline-flex rounded-md border border-border bg-canvas p-0.5 text-xs"
-            >
-              {(
-                [
-                  { id: "protocol", label: "By Protocol" },
-                  { id: "group", label: "By Group" },
-                  { id: "probe", label: "By Probe" },
-                  { id: "none", label: "Flat" },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  data-testid={`dash-groupby-${opt.id}`}
-                  aria-pressed={groupBy === opt.id}
-                  onClick={() => setGroupBy(opt.id)}
-                  className={`rounded px-2.5 py-1 font-mono transition-colors ${
-                    groupBy === opt.id
-                      ? "bg-emerald-500 font-semibold text-zinc-950"
-                      : "text-zinc-300 hover:text-zinc-100"
-                  }`}
+            {(!isMobile || showMobileFilters) && (
+              <>
+                <select
+                  aria-label="Filter by group"
+                  value={groupFilter}
+                  onChange={(e) => setGroupFilter(e.target.value)}
+                  className="rounded-md border border-border bg-canvas px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm text-zinc-200 focus:border-emerald-500 focus:outline-none"
                 >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+                  <option value="all">All Groups</option>
+                  <option value="ungrouped">Ungrouped</option>
+                  {data?.groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by probe"
+                  data-testid="dash-probe-filter"
+                  value={probeFilter}
+                  onChange={(e) => setProbeFilter(e.target.value)}
+                  className="rounded-md border border-border bg-canvas px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm text-zinc-200 focus:border-emerald-500 focus:outline-none"
+                >
+                  <option value="all">All Probes</option>
+                  {data?.probes.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      Probe: {p.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by status"
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="rounded-md border border-border bg-canvas px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm text-zinc-200 focus:border-emerald-500 focus:outline-none"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="healthy">Healthy</option>
+                  <option value="degraded">Degraded</option>
+                  <option value="loss">Packet Loss</option>
+                  <option value="down">Down</option>
+                </select>
+
+                <div
+                  role="group"
+                  aria-label="Group rows by"
+                  className="inline-flex flex-wrap rounded-md border border-border bg-canvas p-0.5 text-xs"
+                >
+                  {(
+                    [
+                      { id: "protocol", label: "By Protocol" },
+                      { id: "group", label: "By Group" },
+                      { id: "probe", label: "By Probe" },
+                      { id: "none", label: "Flat" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`dash-groupby-${opt.id}`}
+                      aria-pressed={groupBy === opt.id}
+                      onClick={() => setGroupBy(opt.id)}
+                      className={`rounded px-2 sm:px-2.5 py-1 font-mono transition-colors ${
+                        groupBy === opt.id
+                          ? "bg-emerald-500 font-semibold text-zinc-950"
+                          : "text-zinc-300 hover:text-zinc-100"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
-            <ProtocolFilterChips
-              testIdPrefix="dash-proto"
-              selectedProtocols={selectedProtocols}
-              onToggleProtocol={toggleProtocol}
-              onClearProtocols={() => setSelectedProtocols([])}
-              ipVersion={ipVersion}
-              onChangeIpVersion={setIpVersion}
-              protocolCounts={protocolCounts}
-            />
-            <span className="text-xs font-mono text-zinc-400">
-              Showing {filteredTargets.length} of {data?.targets.length ?? 0} targets
-            </span>
-          </div>
+          {(!isMobile || showMobileFilters) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+              <ProtocolFilterChips
+                testIdPrefix="dash-proto"
+                selectedProtocols={selectedProtocols}
+                onToggleProtocol={toggleProtocol}
+                onClearProtocols={() => setSelectedProtocols([])}
+                ipVersion={ipVersion}
+                onChangeIpVersion={setIpVersion}
+                protocolCounts={protocolCounts}
+              />
+              <span className="text-xs font-mono text-zinc-400">
+                Showing {filteredTargets.length} of {data?.targets.length ?? 0} targets
+              </span>
+            </div>
+          )}
         </div>
 
         {/* 5 UI States */}
@@ -913,11 +982,11 @@ export default function MatrixWallPage() {
             No targets match the current search or filter criteria.
           </div>
         ) : viewMode === "grid" ? (
-          <div className="space-y-4">
-            {/* Compact Grid Layout & Small-Monitor Readability Toolbar */}
+          <div className="space-y-3 sm:space-y-4">
+            {/* Compact Grid Layout & Small-Monitor Readability Toolbar (desktop/tablet >= sm) */}
             <div
               data-testid="dash-layout-bar"
-              className="rounded-lg border border-border bg-surface/90 p-3 space-y-2.5"
+              className="hidden sm:block rounded-lg border border-border bg-surface/90 p-3 space-y-2.5"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1071,7 +1140,9 @@ export default function MatrixWallPage() {
                           }
                           probeGridClass={probeGridClass}
                           fixedChartHeight={
-                            dashboardLayout.chartHeight > 0
+                            isMobile
+                              ? undefined
+                              : dashboardLayout.chartHeight > 0
                               ? dashboardLayout.chartHeight
                               : dashboardLayout.preset === "single-row"
                               ? 280
@@ -1096,13 +1167,13 @@ export default function MatrixWallPage() {
             <table className="w-full border-collapse text-left">
               <thead>
                 <tr className="border-b border-border bg-elevated/60 text-xs">
-                  <th className="sticky left-0 z-10 min-w-[230px] bg-elevated px-4 py-3 font-semibold text-zinc-300">
+                  <th className="sticky left-0 z-10 min-w-[145px] max-w-[165px] sm:min-w-[230px] sm:max-w-none bg-elevated px-2.5 sm:px-4 py-2.5 sm:py-3 font-semibold text-zinc-300">
                     Target / Host
                   </th>
                   {visibleProbes.map((p) => (
                     <th
                       key={p.id}
-                      className="min-w-[160px] border-l border-border px-3 py-2.5"
+                      className="min-w-[125px] sm:min-w-[160px] border-l border-border px-2 sm:px-3 py-2 sm:py-2.5"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate font-semibold text-zinc-100">
@@ -1166,25 +1237,25 @@ export default function MatrixWallPage() {
                     )}
                     {section.targets.map((t) => (
                       <tr key={`${section.key}:${t.id}`} className="hover:bg-elevated/30">
-                        <td className="sticky left-0 z-10 bg-surface px-4 py-3 border-r border-border">
-                          <div className="flex items-start justify-between gap-2">
+                        <td className="sticky left-0 z-10 max-w-[165px] sm:max-w-none bg-surface px-2.5 sm:px-4 py-2.5 sm:py-3 border-r border-border">
+                          <div className="flex items-start justify-between gap-1.5 sm:gap-2">
                             <Link
                               href={`/targets/${t.id}`}
                               className="group min-w-0 flex-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded"
                             >
-                              <div className="flex items-center gap-2">
-                                <span className="truncate text-sm font-semibold text-zinc-100 group-hover:text-emerald-400 transition-colors">
+                              <div className="flex items-center gap-1.5 sm:gap-2">
+                                <span className="truncate text-xs sm:text-sm font-semibold text-zinc-100 group-hover:text-emerald-400 transition-colors">
                                   {formatCleanTargetTitle(t.name, t.probe_type)}
                                 </span>
                                 <span
-                                  className={`rounded border px-1.5 py-0.5 text-[10px] font-mono uppercase ${
+                                  className={`hidden sm:inline-flex rounded border px-1.5 py-0.5 text-[10px] font-mono uppercase ${
                                     getProtocolFamilyMeta(t.probe_type).badgeClass
                                   }`}
                                 >
                                   {t.probe_type}
                                 </span>
                               </div>
-                              <p className="truncate text-xs font-mono text-zinc-400 mt-0.5">
+                              <p className="truncate text-[11px] sm:text-xs font-mono text-zinc-400 mt-0.5">
                                 {t.host}
                                 {groupBy !== "group" && t.group_id && groupMap.get(t.group_id)
                                   ? ` · ${groupMap.get(t.group_id)}`
@@ -1205,7 +1276,7 @@ export default function MatrixWallPage() {
                                 href={`/targets/${t.id}`}
                                 title="Open full detail page"
                                 aria-label={`Inspect ${t.name}`}
-                                className="rounded p-1 text-zinc-500 hover:text-emerald-400"
+                                className="hidden sm:inline-flex rounded p-1 text-zinc-500 hover:text-emerald-400"
                               >
                                 <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
                               </Link>

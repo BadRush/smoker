@@ -699,6 +699,12 @@ func (f *fakeStore) UpdateSettings(_ context.Context, in db.SettingsUpdateInput)
 	if in.AlertTimezone != nil {
 		st.AlertTimezone = *in.AlertTimezone
 	}
+	if in.AlertLinkMode != nil {
+		st.AlertLinkMode = *in.AlertLinkMode
+	}
+	if in.ShareLinkTTLHours != nil {
+		st.ShareLinkTTLHours = *in.ShareLinkTTLHours
+	}
 	if in.DefaultConfirmCriticalSec != nil {
 		st.DefaultConfirmCriticalSec = *in.DefaultConfirmCriticalSec
 	}
@@ -1680,7 +1686,7 @@ func TestTVSecurityHardeningKioskTokenAndPresets(t *testing.T) {
 		},
 	}
 
-	// 1. Mode LAN Unauth (no kiosk token): TV MTR rate-limited to 1x per 30s; simulate requires Admin
+	// 1. Mode LAN Unauth (no kiosk token): unauthenticated TV manual MTR & simulate both require Admin (401)
 	openCfg := config.CentralConfig{
 		JWTSecret:        "test-jwt-secret-at-least-32-chars!!",
 		AppEncryptionKey: "test-aes-secret-at-least-32-chars!!",
@@ -1698,14 +1704,16 @@ func TestTVSecurityHardeningKioskTokenAndPresets(t *testing.T) {
 	mtr1Req := httptest.NewRequest(http.MethodPost, "/api/tv/targets/"+targetID.String()+"/mtr/run", nil)
 	mtr1Rec := httptest.NewRecorder()
 	openRouter.ServeHTTP(mtr1Rec, mtr1Req)
-	if mtr1Rec.Code != http.StatusAccepted {
-		t.Fatalf("first unauth TV MTR trigger got %d, want 202", mtr1Rec.Code)
+	if mtr1Rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /api/tv/targets/{id}/mtr/run got %d, want 401", mtr1Rec.Code)
 	}
-	mtr2Req := httptest.NewRequest(http.MethodPost, "/api/tv/targets/"+targetID.String()+"/mtr/run", nil)
-	mtr2Rec := httptest.NewRecorder()
-	openRouter.ServeHTTP(mtr2Rec, mtr2Req)
-	if mtr2Rec.Code != http.StatusTooManyRequests || mtr2Rec.Header().Get("Retry-After") == "" {
-		t.Fatalf("second immediate unauth TV MTR trigger got %d (Retry-After=%q), want 429", mtr2Rec.Code, mtr2Rec.Header().Get("Retry-After"))
+
+	// Historical GET /api/tv/targets/{id}/mtr remains read-only accessible in open TV mode
+	mtrGetReq := httptest.NewRequest(http.MethodGet, "/api/tv/targets/"+targetID.String()+"/mtr", nil)
+	mtrGetRec := httptest.NewRecorder()
+	openRouter.ServeHTTP(mtrGetRec, mtrGetReq)
+	if mtrGetRec.Code != http.StatusOK {
+		t.Fatalf("unauthenticated GET /api/tv/targets/{id}/mtr got %d, want 200", mtrGetRec.Code)
 	}
 
 	// Unauthenticated preset write must fail (401), read succeeds (200)
@@ -1716,11 +1724,19 @@ func TestTVSecurityHardeningKioskTokenAndPresets(t *testing.T) {
 		t.Fatalf("unauth POST /api/tv/presets got %d, want 401", unauthCreateRec.Code)
 	}
 
-	// Login as Admin -> simulate succeeds (200), MTR not throttled, CRUD presets works, /api/tv/matrix sets is_admin=true
+	// Login as Admin -> simulate succeeds (200), TV MTR succeeds (202), CRUD presets works, /api/tv/matrix sets is_admin=true
 	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"admin","password":"supersecret123"}`))
 	loginRec := httptest.NewRecorder()
 	openRouter.ServeHTTP(loginRec, loginReq)
 	adminCookie := loginRec.Result().Cookies()[0]
+
+	mtrAdminReq := httptest.NewRequest(http.MethodPost, "/api/tv/targets/"+targetID.String()+"/mtr/run", nil)
+	mtrAdminReq.AddCookie(adminCookie)
+	mtrAdminRec := httptest.NewRecorder()
+	openRouter.ServeHTTP(mtrAdminRec, mtrAdminReq)
+	if mtrAdminRec.Code != http.StatusAccepted {
+		t.Fatalf("admin POST /api/tv/targets/{id}/mtr/run got %d, want 202", mtrAdminRec.Code)
+	}
 
 	simAdminReq := httptest.NewRequest(http.MethodPost, "/api/targets/"+targetID.String()+"/simulate", bytes.NewBufferString(`{"mode":"high_latency","duration_sec":30}`))
 	simAdminReq.AddCookie(adminCookie)
@@ -2176,5 +2192,189 @@ func TestUnifiedSettingsLiveTVSecurityAndGroupOperations(t *testing.T) {
 	}
 	if len(clearer.cleared) != 1 || clearer.cleared[0].ruleID != ruleID || clearer.cleared[0].targetID == nil || *clearer.cleared[0].targetID != tgt2ID {
 		t.Fatalf("expected ClearIncidentState invoked with ruleID & tgt2ID, got %+v", clearer.cleared)
+	}
+}
+
+func TestShareGraphEndpointsIsolationAndSettings(t *testing.T) {
+	hash, err := auth.HashPassword("supersecret123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetA := uuid.New()
+	targetB := uuid.New()
+	probeID := uuid.New()
+
+	store := &fakeStore{
+		adminHash: hash,
+		brandName: "NOC-Corp",
+		probes: []db.Probe{
+			{ID: probeID, Name: "POP-JKT-01", LocationLabel: "Jakarta", Status: "online"},
+		},
+		targets: []db.Target{
+			{ID: targetA, Name: "Core-A", Host: "1.1.1.1", ProbeType: "icmp", IntervalSec: 5, Enabled: true, AlertsEnabled: true},
+			{ID: targetB, Name: "Secret-B", Host: "10.99.0.1", ProbeType: "icmp", IntervalSec: 5, Enabled: true, AlertsEnabled: true},
+		},
+		settings: &db.SystemSettings{
+			RawRetentionDays:  14,
+			AggRetentionDays:  730,
+			DefaultQuorumMin:  2,
+			BrandName:         "NOC-Corp",
+			AlertingEnabled:   true,
+			PublicBaseURL:     "https://smoker.noc.test",
+			AlertLinkMode:     "share",
+			ShareLinkTTLHours: 168,
+			UpdatedAt:         time.Now().UTC(),
+		},
+	}
+
+	cfg := config.CentralConfig{
+		JWTSecret:        "test-jwt-secret-at-least-32-chars!!",
+		AppEncryptionKey: "test-aes-secret-at-least-32-chars!!",
+		CookieSecure:     "false",
+	}
+	router := NewRouter(Dependencies{
+		Config: cfg,
+		Store:  store,
+		Cache:  ingest.NewRollingCache(time.Minute),
+		Hub:    &fakeHub{},
+		AESKey: auth.DeriveAESKey(cfg.AppEncryptionKey),
+	})
+
+	// 1. Unauthenticated cannot create share links
+	unauthCreate := httptest.NewRequest(http.MethodPost, "/api/targets/"+targetA.String()+"/share-link", nil)
+	unauthCreateRec := httptest.NewRecorder()
+	router.ServeHTTP(unauthCreateRec, unauthCreate)
+	if unauthCreateRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth POST /api/targets/{id}/share-link got %d, want 401", unauthCreateRec.Code)
+	}
+
+	// 2. Login as Admin & mint share link for targetA with custom incident window
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"admin","password":"supersecret123"}`))
+	loginRec := httptest.NewRecorder()
+	router.ServeHTTP(loginRec, loginReq)
+	adminCookie := loginRec.Result().Cookies()[0]
+
+	fromWin := time.Now().UTC().Add(-2 * time.Hour).Unix()
+	toWin := time.Now().UTC().Add(-1 * time.Hour).Unix()
+	mintBody := fmt.Sprintf(`{"ttl_hours":24,"from_sec":%d,"to_sec":%d}`, fromWin, toWin)
+	mintReq := httptest.NewRequest(http.MethodPost, "/api/targets/"+targetA.String()+"/share-link", bytes.NewBufferString(mintBody))
+	mintReq.AddCookie(adminCookie)
+	mintRec := httptest.NewRecorder()
+	router.ServeHTTP(mintRec, mintReq)
+	if mintRec.Code != http.StatusOK {
+		t.Fatalf("admin POST /api/targets/{id}/share-link got %d (%s), want 200", mintRec.Code, mintRec.Body.String())
+	}
+	var minted struct {
+		Token     string     `json:"token"`
+		Path      string     `json:"path"`
+		URL       string     `json:"url"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}
+	if err := json.Unmarshal(mintRec.Body.Bytes(), &minted); err != nil {
+		t.Fatalf("decode minted share link: %v", err)
+	}
+	if minted.Token == "" || minted.URL != "https://smoker.noc.test/share/"+minted.Token || minted.ExpiresAt == nil {
+		t.Fatalf("unexpected minted payload: %+v", minted)
+	}
+
+	// 3. Guest fetches /api/share/series with valid token -> receives ONLY targetA + default_window + is_admin=false + no-store
+	seriesReq := httptest.NewRequest(http.MethodGet, "/api/share/series", nil)
+	seriesReq.Header.Set("X-Share-Token", minted.Token)
+	seriesRec := httptest.NewRecorder()
+	router.ServeHTTP(seriesRec, seriesReq)
+	if seriesRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/share/series got %d (%s), want 200", seriesRec.Code, seriesRec.Body.String())
+	}
+	if seriesRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", seriesRec.Header().Get("Cache-Control"))
+	}
+	var rawMap map[string]any
+	_ = json.Unmarshal(seriesRec.Body.Bytes(), &rawMap)
+	tgtObj := rawMap["target"].(map[string]any)
+	if tgtObj["id"] != targetA.String() || tgtObj["name"] != "Core-A" {
+		t.Fatalf("expected targetA in share response, got %+v", tgtObj)
+	}
+	if _, leaked := tgtObj["alerts_enabled"]; leaked {
+		t.Fatalf("share target DTO should not expose admin alerts_enabled field")
+	}
+	if rawMap["range"] != "custom" || rawMap["is_admin"] != false || rawMap["brand_name"] != "NOC-Corp" {
+		t.Fatalf("unexpected share metadata: range=%v is_admin=%v brand=%v", rawMap["range"], rawMap["is_admin"], rawMap["brand_name"])
+	}
+
+	// 4. Explicit ?range=24h overrides default_window; even if query includes target_id=targetB, it MUST still serve targetA
+	overrideReq := httptest.NewRequest(http.MethodGet, "/api/share/series?range=24h&target_id="+targetB.String(), nil)
+	overrideReq.Header.Set("X-Share-Token", minted.Token)
+	overrideRec := httptest.NewRecorder()
+	router.ServeHTTP(overrideRec, overrideReq)
+	if overrideRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/share/series?range=24h got %d, want 200", overrideRec.Code)
+	}
+	var overrideMap map[string]any
+	_ = json.Unmarshal(overrideRec.Body.Bytes(), &overrideMap)
+	if overrideMap["range"] != "24h" || overrideMap["target"].(map[string]any)["id"] != targetA.String() {
+		t.Fatalf("share endpoint must ignore target_id override and honor range=24h, got %+v", overrideMap)
+	}
+
+	// 5. Logged-in Admin visiting /api/share/series sees is_admin=true
+	adminShareReq := httptest.NewRequest(http.MethodGet, "/api/share/series", nil)
+	adminShareReq.Header.Set("X-Share-Token", minted.Token)
+	adminShareReq.AddCookie(adminCookie)
+	adminShareRec := httptest.NewRecorder()
+	router.ServeHTTP(adminShareRec, adminShareReq)
+	var adminShareMap map[string]any
+	_ = json.Unmarshal(adminShareRec.Body.Bytes(), &adminShareMap)
+	if adminShareMap["is_admin"] != true {
+		t.Fatalf("expected is_admin=true when admin cookie present, got %v", adminShareMap["is_admin"])
+	}
+
+	// 6. Read-only MTR history succeeds with valid token; invalid & expired tokens get 401
+	mtrReq := httptest.NewRequest(http.MethodGet, "/api/share/mtr?limit=10", nil)
+	mtrReq.Header.Set("X-Share-Token", minted.Token)
+	mtrRec := httptest.NewRecorder()
+	router.ServeHTTP(mtrRec, mtrReq)
+	if mtrRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/share/mtr got %d, want 200", mtrRec.Code)
+	}
+
+	expiredTok, _ := auth.SignShareToken(cfg.JWTSecret, auth.ShareTokenClaims{
+		TargetID:  targetA,
+		ExpiresAt: time.Now().UTC().Add(-time.Minute).Unix(),
+	})
+	expReq := httptest.NewRequest(http.MethodGet, "/api/share/series", nil)
+	expReq.Header.Set("X-Share-Token", expiredTok)
+	expRec := httptest.NewRecorder()
+	router.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusUnauthorized || !strings.Contains(expRec.Body.String(), "share_token_expired") {
+		t.Fatalf("expired share token got %d (%s), want 401 share_token_expired", expRec.Code, expRec.Body.String())
+	}
+
+	badReq := httptest.NewRequest(http.MethodGet, "/api/share/series", nil)
+	badReq.Header.Set("X-Share-Token", "tampered.token")
+	badRec := httptest.NewRecorder()
+	router.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized || !strings.Contains(badRec.Body.String(), "invalid_share_token") {
+		t.Fatalf("invalid share token got %d (%s), want 401 invalid_share_token", badRec.Code, badRec.Body.String())
+	}
+
+	// 7. PUT /api/settings validates alert_link_mode & share_link_ttl_hours
+	badModeReq := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"alert_link_mode":"evil"}`))
+	badModeReq.AddCookie(adminCookie)
+	badModeRec := httptest.NewRecorder()
+	router.ServeHTTP(badModeRec, badModeReq)
+	if badModeRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid alert_link_mode got %d, want 400", badModeRec.Code)
+	}
+
+	okSettingsReq := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"alert_link_mode":"dashboard","share_link_ttl_hours":720}`))
+	okSettingsReq.AddCookie(adminCookie)
+	okSettingsRec := httptest.NewRecorder()
+	router.ServeHTTP(okSettingsRec, okSettingsReq)
+	if okSettingsRec.Code != http.StatusOK {
+		t.Fatalf("valid settings update got %d (%s), want 200", okSettingsRec.Code, okSettingsRec.Body.String())
+	}
+	var stResp settingsResponse
+	_ = json.Unmarshal(okSettingsRec.Body.Bytes(), &stResp)
+	if stResp.AlertLinkMode != "dashboard" || stResp.ShareLinkTTLHours != 720 {
+		t.Fatalf("unexpected updated settings: mode=%q ttl=%d", stResp.AlertLinkMode, stResp.ShareLinkTTLHours)
 	}
 }

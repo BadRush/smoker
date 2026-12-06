@@ -304,20 +304,42 @@ export interface ResolvedDashboardGrid {
   activeSummary: string;
 }
 
+export const MOBILE_GRID_BREAKPOINT_PX = 640;
+
 export function resolveDashboardGrid(
   cfg: DashboardLayoutConfig,
-  assignedProbeCount = 2
+  assignedProbeCount = 2,
+  viewportWidth?: number
 ): ResolvedDashboardGrid {
+  const isMobileViewport =
+    viewportWidth !== undefined &&
+    Number.isFinite(viewportWidth) &&
+    viewportWidth > 0 &&
+    viewportWidth < MOBILE_GRID_BREAKPOINT_PX;
+
   const parsedWidth = parseWidthSpec(cfg.widthSpec);
-  const containerMaxWidth =
-    !parsedWidth || parsedWidth.kind === "auto" ? null : parsedWidth.cssValue;
+  const containerMaxWidth = isMobileViewport
+    ? null
+    : !parsedWidth || parsedWidth.kind === "auto"
+    ? null
+    : parsedWidth.cssValue;
   const isNarrowContainer =
-    parsedWidth?.kind === "px" && parsedWidth.value < 960;
+    isMobileViewport || (parsedWidth?.kind === "px" && parsedWidth.value < 960);
 
   const probeGridClassName =
-    cfg.probeLayout === "single" || assignedProbeCount <= 1
+    isMobileViewport || cfg.probeLayout === "single" || assignedProbeCount <= 1
       ? "grid grid-cols-1 gap-2.5"
       : "grid grid-cols-1 gap-2.5 sm:grid-cols-2";
+
+  if (isMobileViewport && cfg.preset !== "single-row") {
+    return {
+      containerMaxWidth: null,
+      isRowStrip: false,
+      gridClassName: "grid grid-cols-1 gap-3",
+      probeGridClassName,
+      activeSummary: "1 Col Mobile",
+    };
+  }
 
   if (cfg.preset === "single-col") {
     return {
@@ -338,12 +360,15 @@ export function resolveDashboardGrid(
       minPct: 20,
       maxPct: 100,
     });
-    const cardWidth =
+    const rawCardWidth =
       !rowW || rowW.kind === "auto" ? "480px" : rowW.cssValue;
+    const cardWidth = isMobileViewport
+      ? `min(${rawCardWidth}, 88vw)`
+      : rawCardWidth;
     return {
       containerMaxWidth,
       isRowStrip: true,
-      gridClassName: "flex flex-nowrap items-stretch gap-4 overflow-x-auto pb-2",
+      gridClassName: "flex flex-nowrap items-stretch gap-3 sm:gap-4 overflow-x-auto pb-2",
       rowCardStyle: {
         width: cardWidth,
         minWidth: cardWidth,

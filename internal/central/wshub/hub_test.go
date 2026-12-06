@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"smoker/internal/central/auth"
 	"smoker/internal/central/db"
@@ -168,5 +171,74 @@ func TestHandleLiveWSKioskTokenBoundary(t *testing.T) {
 	h.HandleLiveWS(recDisabled, reqDisabled)
 	if recDisabled.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when nocTVAllowUnauth=false even with valid kiosk key, got %d", recDisabled.Code)
+	}
+}
+
+func TestHandleLiveWSShareScopeIsolation(t *testing.T) {
+	t.Parallel()
+
+	secret := "test-jwt-secret-share-scope"
+	targetA := uuid.New()
+	targetB := uuid.New()
+
+	h := NewHub(nil, nil, secret)
+
+	// Invalid / expired tokens rejected before WS upgrade
+	reqBad := httptest.NewRequest(http.MethodGet, "/ws/live?scope=share&token=bogus.sig", nil)
+	recBad := httptest.NewRecorder()
+	h.HandleLiveWS(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for invalid share WS token, got %d", recBad.Code)
+	}
+
+	expTok, _ := auth.SignShareToken(secret, auth.ShareTokenClaims{
+		TargetID:  targetA,
+		ExpiresAt: time.Now().UTC().Add(-time.Minute).Unix(),
+	})
+	reqExp := httptest.NewRequest(http.MethodGet, "/ws/live?scope=share&token="+expTok, nil)
+	recExp := httptest.NewRecorder()
+	h.HandleLiveWS(recExp, reqExp)
+	if recExp.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for expired share WS token, got %d", recExp.Code)
+	}
+
+	// Valid share token connects & is strictly locked to target:<targetA>
+	validTok, err := auth.SignShareToken(secret, auth.ShareTokenClaims{
+		TargetID:  targetA,
+		ExpiresAt: time.Now().UTC().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleLiveWS))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/live?scope=share&token=" + validTok
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("share WS dial failed: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	// Malicious client tries to subscribe to matrix and another targetB -> must be ignored
+	_ = conn.Write(ctx, websocket.MessageText, []byte(`{"channel":"matrix"}`))
+	_ = conn.Write(ctx, websocket.MessageText, []byte(`{"channel":"target:`+targetB.String()+`"}`))
+	time.Sleep(40 * time.Millisecond)
+
+	// Broadcast to matrix, targetB, and targetA; share client must ONLY receive targetA
+	h.BroadcastUI("matrix", protocol.LiveEvent{Type: "probe_status", Channel: "matrix", Data: map[string]any{"secret": "matrix"}})
+	h.BroadcastUI("target:"+targetB.String(), protocol.LiveEvent{Type: "sample_tick", Channel: "target:" + targetB.String(), Data: map[string]any{"secret": "targetB"}})
+	h.BroadcastUI("target:"+targetA.String(), protocol.LiveEvent{Type: "sample_tick", Channel: "target:" + targetA.String(), Data: map[string]any{"ok": "targetA"}})
+
+	_, raw, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read share WS message failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"target:`+targetA.String()+`"`) || strings.Contains(string(raw), "matrix") || strings.Contains(string(raw), targetB.String()) {
+		t.Fatalf("share WS received unexpected or leaked event: %s", string(raw))
 	}
 }

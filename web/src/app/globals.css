@@ -22,12 +22,20 @@ body {
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
-/* Reserve consistent vertical scrollbar lane on admin shell pages so switching
+/* Reserve consistent vertical scrollbar lane on desktop admin shell pages so switching
    between tall (/ , /targets) and short (/probes, /alerts, /settings) views
-   never shifts centered headers or content horizontally (keeps /tv edge-to-edge). */
-html:has([data-noc-shell]) {
-  overflow-y: scroll;
-  scrollbar-gutter: stable;
+   never shifts centered headers or content horizontally (keeps /tv edge-to-edge
+   and avoids wasted gutter space on mobile touch browsers). */
+@media (min-width: 768px) {
+  html:has([data-noc-shell]) {
+    overflow-y: scroll;
+    scrollbar-gutter: stable;
+  }
+}
+
+/* Safe-area bottom padding utility for notched mobile browsers & standalone PWA */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 .tabular-nums {

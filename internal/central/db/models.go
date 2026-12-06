@@ -147,8 +147,10 @@ type SystemSettings struct {
 	BrandName                string    `json:"brand_name"`
 	AlertingEnabled          bool      `json:"alerting_enabled"`
 	PublicBaseURL            string    `json:"public_base_url"`
-	AlertTimezone            string    `json:"alert_timezone"`
-	DefaultConfirmCriticalSec int      `json:"default_confirm_critical_sec"`
+	AlertTimezone             string    `json:"alert_timezone"`
+	AlertLinkMode             string    `json:"alert_link_mode"`
+	ShareLinkTTLHours         int       `json:"share_link_ttl_hours"`
+	DefaultConfirmCriticalSec int       `json:"default_confirm_critical_sec"`
 	DefaultConfirmWarnSec    int       `json:"default_confirm_warn_sec"`
 	DefaultRecoverSec        int       `json:"default_recover_sec"`
 	NocTVAllowUnauth         *bool     `json:"-"`
@@ -164,6 +166,8 @@ type SettingsUpdateInput struct {
 	AlertingEnabled           *bool
 	PublicBaseURL             *string
 	AlertTimezone             *string
+	AlertLinkMode             *string
+	ShareLinkTTLHours         *int
 	DefaultConfirmCriticalSec *int
 	DefaultConfirmWarnSec     *int
 	DefaultRecoverSec         *int

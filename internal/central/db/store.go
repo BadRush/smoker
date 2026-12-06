@@ -106,6 +106,8 @@ func (s *Store) EnsureBootstrap(ctx context.Context, cfg config.CentralConfig) e
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS alerting_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS public_base_url TEXT NOT NULL DEFAULT '';
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS alert_timezone TEXT NOT NULL DEFAULT '';
+		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS alert_link_mode TEXT NOT NULL DEFAULT 'share';
+		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS share_link_ttl_hours INTEGER NOT NULL DEFAULT 168;
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS default_confirm_critical_sec INTEGER NOT NULL DEFAULT 25;
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS default_confirm_warn_sec INTEGER NOT NULL DEFAULT 60;
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS default_recover_sec INTEGER NOT NULL DEFAULT 45;
@@ -1546,6 +1548,7 @@ const settingsSelectCols = `
 	raw_retention_days, agg_retention_days, default_quorum_min,
 	COALESCE(brand_name, ''), alerting_enabled,
 	COALESCE(public_base_url, ''), COALESCE(alert_timezone, ''),
+	COALESCE(alert_link_mode, 'share'), share_link_ttl_hours,
 	default_confirm_critical_sec, default_confirm_warn_sec, default_recover_sec,
 	noc_tv_allow_unauth, noc_tv_kiosk_token_enc, updated_at
 `
@@ -1556,6 +1559,7 @@ func scanSystemSettings(row interface{ Scan(...any) error }) (SystemSettings, er
 		&st.RawRetentionDays, &st.AggRetentionDays, &st.DefaultQuorumMin,
 		&st.BrandName, &st.AlertingEnabled,
 		&st.PublicBaseURL, &st.AlertTimezone,
+		&st.AlertLinkMode, &st.ShareLinkTTLHours,
 		&st.DefaultConfirmCriticalSec, &st.DefaultConfirmWarnSec, &st.DefaultRecoverSec,
 		&st.NocTVAllowUnauth, &st.NocTVKioskTokenEnc, &st.UpdatedAt,
 	)
@@ -1610,6 +1614,17 @@ func (s *Store) UpdateSettings(ctx context.Context, in SettingsUpdateInput) (Sys
 	if in.AlertTimezone != nil {
 		alertTimezone = *in.AlertTimezone
 	}
+	alertLinkMode := prev.AlertLinkMode
+	if alertLinkMode == "" {
+		alertLinkMode = "share"
+	}
+	if in.AlertLinkMode != nil {
+		alertLinkMode = *in.AlertLinkMode
+	}
+	shareTTLHours := prev.ShareLinkTTLHours
+	if in.ShareLinkTTLHours != nil {
+		shareTTLHours = *in.ShareLinkTTLHours
+	}
 	defCritSec := prev.DefaultConfirmCriticalSec
 	if in.DefaultConfirmCriticalSec != nil {
 		defCritSec = *in.DefaultConfirmCriticalSec
@@ -1645,16 +1660,19 @@ func (s *Store) UpdateSettings(ctx context.Context, in SettingsUpdateInput) (Sys
 		    alerting_enabled = $5,
 		    public_base_url = $6,
 		    alert_timezone = $7,
-		    default_confirm_critical_sec = $8,
-		    default_confirm_warn_sec = $9,
-		    default_recover_sec = $10,
-		    noc_tv_allow_unauth = $11,
-		    noc_tv_kiosk_token_enc = $12,
+		    alert_link_mode = $8,
+		    share_link_ttl_hours = $9,
+		    default_confirm_critical_sec = $10,
+		    default_confirm_warn_sec = $11,
+		    default_recover_sec = $12,
+		    noc_tv_allow_unauth = $13,
+		    noc_tv_kiosk_token_enc = $14,
 		    updated_at = NOW()
 		WHERE id = 1
 		RETURNING `+settingsSelectCols,
 		rawDays, aggDays, defaultQuorum, brandName, alertingEnabled,
-		publicBaseURL, alertTimezone, defCritSec, defWarnSec, defRecoverSec,
+		publicBaseURL, alertTimezone, alertLinkMode, shareTTLHours,
+		defCritSec, defWarnSec, defRecoverSec,
 		tvAllowUnauth, tvTokenEnc,
 	))
 	if err != nil {

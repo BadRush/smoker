@@ -582,4 +582,67 @@ describe("tv-config helpers", () => {
     const formatted = formatCustomWindowShort(from, to);
     expect(formatted).toMatch(/\d{2}\s+[A-Z][a-z]{2}\s+\d{2}:\d{2}\s+–\s+\d{2}\s+[A-Z][a-z]{2}\s+\d{2}:\d{2}/);
   });
+
+  it("auto-adapts desktop multi-column/slides TV presets to proportional 1-col scroll on portrait mobile and max 2-col scroll on landscape phone", () => {
+    // Smartphone portrait (390x700) with aggressive desktop preset (4 cols + slides + 960px width)
+    expect(
+      resolveTvFlowMode(
+        { orientation: "landscape", layoutMode: "cols", flowMode: "slides" },
+        374,
+        660
+      )
+    ).toBe("scroll");
+
+    const phonePortrait = computeBestFitGrid({
+      width: 374,
+      height: 660,
+      orientation: "landscape",
+      layoutMode: "cols",
+      customCols: 4,
+      widthSpec: "75%",
+      scrollMode: true,
+      maxItems: 8,
+    });
+    expect(phonePortrait.cols).toBe(1);
+    expect(phonePortrait.cardWidth).toBe(374);
+    expect(phonePortrait.panelHeight).toBeGreaterThanOrEqual(150);
+    expect(phonePortrait.panelHeight).toBeLessThanOrEqual(182);
+    expect(phonePortrait.aspectRatio).toBeGreaterThanOrEqual(1.85);
+    expect(phonePortrait.aspectRatio).toBeLessThanOrEqual(2.35);
+
+    // Compact Android portrait (344px stage on 360px screen)
+    const compactPhone = computeBestFitGrid({
+      width: 344,
+      height: 620,
+      orientation: "landscape",
+      layoutMode: "auto",
+      scrollMode: true,
+      maxItems: 6,
+    });
+    expect(compactPhone.cols).toBe(1);
+    expect(compactPhone.panelHeight).toBeGreaterThanOrEqual(150);
+    expect(compactPhone.panelHeight).toBeLessThanOrEqual(170);
+
+    // Landscape phone (760x360) caps desktop 4-col preset to 2 comfortable scrollable columns
+    expect(
+      resolveTvFlowMode(
+        { orientation: "landscape", layoutMode: "cols", flowMode: "slides" },
+        760,
+        360
+      )
+    ).toBe("scroll");
+
+    const landscapePhone = computeBestFitGrid({
+      width: 760,
+      height: 360,
+      orientation: "landscape",
+      layoutMode: "cols",
+      customCols: 4,
+      scrollMode: true,
+      maxItems: 6,
+    });
+    expect(landscapePhone.cols).toBe(2);
+    expect(landscapePhone.panelHeight).toBeGreaterThanOrEqual(144);
+    expect(landscapePhone.panelHeight).toBeLessThanOrEqual(172);
+  });
 });

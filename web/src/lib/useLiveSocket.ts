@@ -13,7 +13,12 @@ export interface LiveEventMessage {
 export function useLiveSocket(
   channels: string[],
   onEvent: (ev: LiveEventMessage) => void,
-  options?: { scope?: "tv"; kioskKey?: string }
+  options?: {
+    scope?: "tv" | "share";
+    kioskKey?: string;
+    shareToken?: string;
+    enabled?: boolean;
+  }
 ): WsState {
   const [state, setState] = useState<WsState>("connecting");
   const handlerRef = useRef(onEvent);
@@ -22,8 +27,14 @@ export function useLiveSocket(
   const channelKey = channels.join("|");
   const scope = options?.scope;
   const kioskKey = options?.kioskKey;
+  const shareToken = options?.shareToken;
+  const enabled = options?.enabled ?? true;
 
   useEffect(() => {
+    if (!enabled) {
+      setState("connecting");
+      return;
+    }
     let active = true;
     let ws: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -35,6 +46,7 @@ export function useLiveSocket(
       const params = new URLSearchParams();
       if (scope) params.set("scope", scope);
       if (kioskKey) params.set("key", kioskKey);
+      if (shareToken) params.set("token", shareToken);
       const qs = params.toString();
       const url = `${proto}//${window.location.host}/ws/live${qs ? `?${qs}` : ""}`;
 
@@ -43,8 +55,10 @@ export function useLiveSocket(
         if (!active) return;
         backoffMs = 1000;
         setState("connected");
-        for (const ch of channels) {
-          ws?.send(JSON.stringify({ channel: ch }));
+        if (scope !== "share") {
+          for (const ch of channels) {
+            ws?.send(JSON.stringify({ channel: ch }));
+          }
         }
       };
 
@@ -77,7 +91,7 @@ export function useLiveSocket(
       ws?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [channelKey, scope, kioskKey]);
+  }, [channelKey, scope, kioskKey, shareToken, enabled]);
 
   return state;
 }

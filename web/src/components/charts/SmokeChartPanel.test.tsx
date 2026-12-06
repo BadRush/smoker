@@ -19,6 +19,8 @@ if (typeof globalThis.ResizeObserver === "undefined") {
 const setScaleSpy = vi.fn();
 const setDataSpy = vi.fn();
 const capturedOpts: Array<{
+  width?: number;
+  height?: number;
   cursor?: {
     drag?: { x?: boolean; y?: boolean; dist?: number };
     sync?: {
@@ -32,6 +34,7 @@ const capturedOpts: Array<{
   axes?: Array<{
     side?: number;
     scale?: string;
+    size?: number;
     splits?: () => number[];
     values?: (u: unknown, vals: number[]) => string[];
   }>;
@@ -700,5 +703,99 @@ describe("SmokeChartPanel", () => {
     setScaleSpy.mockClear();
     await user.click(resetBtn);
     expect(setScaleSpy).toHaveBeenCalledWith("x", { min: customFrom, max: customTo });
+  });
+
+  it("uses slim proportional mobile axes on < 640px viewports and supports 1-finger touch scrub & 2-finger pinch zoom", async () => {
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      value: 375,
+      configurable: true,
+      writable: true,
+    });
+    capturedOpts.length = 0;
+    mockPlotInstances.length = 0;
+
+    const t0 = 1_794_800_000;
+    const mobileSeries = {
+      probe_id: "p1",
+      probe_name: "Local Central Probe",
+      location_label: "Jakarta",
+      timestamps: [t0, t0 + 60, t0 + 120, t0 + 180, t0 + 240],
+      min_ms: [10, 12, 35, 11, 10],
+      p25_ms: [11, 14, 40, 12, 11],
+      p50_ms: [12, 15, 48, 13, 12],
+      p75_ms: [14, 17, 55, 15, 14],
+      p95_ms: [16, 20, 72, 18, 16],
+      max_ms: [18, 22, 80, 20, 18],
+      jitter_ms: [1, 1.5, 8, 1.2, 1],
+      loss_pct: [0, 0, 25, 0, 0],
+    };
+
+    try {
+      const { container } = render(
+        <SmokeChartPanel
+          syncKey="mobile-touch-sync"
+          targetName="SG Transit"
+          targetHost="203.0.113.14"
+          rangeLabel="3h"
+          series={mobileSeries}
+        />
+      );
+
+      await vi.waitFor(() => {
+        expect(capturedOpts.length).toBeGreaterThanOrEqual(1);
+      });
+
+      const opts = capturedOpts.at(-1)!;
+      // Slim mobile axes: left 40px, right 28px, proportional height 196px
+      expect(opts.axes?.[1]?.size).toBe(40);
+      expect(opts.axes?.[2]?.size).toBe(28);
+      expect(opts.axes?.[2]?.splits?.()).toEqual([0, 50, 100]);
+      expect(opts.height).toBe(196);
+
+      const chartEl = container.querySelector(".touch-pan-y") as HTMLElement;
+      expect(chartEl).toBeTruthy();
+
+      // 1-finger horizontal scrub updates readout to POINT mode
+      fireEvent.touchStart(chartEl, {
+        touches: [{ clientX: 120, clientY: 80 }],
+      });
+      fireEvent.touchMove(chartEl, {
+        touches: [{ clientX: 180, clientY: 82 }],
+      });
+      fireEvent.touchEnd(chartEl, {
+        touches: [],
+        changedTouches: [{ clientX: 180, clientY: 82 }],
+      });
+      expect(await screen.findByTestId("chart-readout-mode")).toHaveTextContent("POINT");
+
+      // Tapping POINT clears back to RANGE
+      fireEvent.click(screen.getByTestId("chart-readout-mode"));
+      expect(screen.getByTestId("chart-readout-mode")).toHaveTextContent("RANGE");
+
+      // 2-finger pinch-out zooms into X-axis and shows Reset Zoom
+      fireEvent.touchStart(chartEl, {
+        touches: [
+          { clientX: 130, clientY: 80 },
+          { clientX: 190, clientY: 80 },
+        ],
+      });
+      fireEvent.touchMove(chartEl, {
+        touches: [
+          { clientX: 80, clientY: 80 },
+          { clientX: 240, clientY: 80 },
+        ],
+      });
+      fireEvent.touchEnd(chartEl, { touches: [], changedTouches: [] });
+
+      expect(await screen.findByTestId("reset-zoom-btn")).toBeInTheDocument();
+      expect(screen.getByTestId("chart-readout-mode")).toHaveTextContent("ZOOM");
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        value: origInnerWidth,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });

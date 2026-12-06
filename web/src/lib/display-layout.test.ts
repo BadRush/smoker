@@ -158,4 +158,33 @@ describe("display-layout helpers", () => {
       "repeat(3, minmax(0, 1fr))"
     );
   });
+
+  it("adapts multi-column and single-row desktop presets cleanly on mobile viewports (< 640px)", () => {
+    const mobileCols = resolveDashboardGrid(
+      {
+        ...DEFAULT_DASHBOARD_LAYOUT,
+        preset: "cols",
+        customCols: 4,
+        widthSpec: "960px",
+      },
+      2,
+      390
+    );
+    expect(mobileCols.containerMaxWidth).toBeNull();
+    expect(mobileCols.gridClassName).toContain("grid-cols-1");
+    expect(mobileCols.gridStyle).toBeUndefined();
+    expect(mobileCols.probeGridClassName).toBe("grid grid-cols-1 gap-2.5");
+
+    const mobileRow = resolveDashboardGrid(
+      {
+        ...DEFAULT_DASHBOARD_LAYOUT,
+        preset: "single-row",
+        rowCardWidth: "600px",
+      },
+      2,
+      375
+    );
+    expect(mobileRow.isRowStrip).toBe(true);
+    expect(mobileRow.rowCardStyle?.width).toBe("min(600px, 88vw)");
+  });
 });

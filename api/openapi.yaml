@@ -617,6 +617,91 @@ paths:
                     type: array
                     items:
                       type: string
+  /api/share/series:
+    get:
+      operationId: getShareSeries
+      security: []
+      parameters:
+        - name: X-Share-Token
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: range
+          in: query
+          schema:
+            type: string
+            enum: [5m, 15m, 1h, 3h, 6h, 12h, 24h, 3d, 7d, 30d, 1y]
+        - name: from
+          in: query
+          schema:
+            type: string
+        - name: to
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Isolated single-target read-only series response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShareSeriesResponse'
+        '401':
+          description: Invalid or expired share token
+  /api/share/mtr:
+    get:
+      operationId: listShareMTR
+      security: []
+      parameters:
+        - name: X-Share-Token
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+      responses:
+        '200':
+          description: Read-only historical MTR snapshots for the shared target
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MTRSnapshot'
+        '401':
+          description: Invalid or expired share token
+  /api/targets/{id}/share-link:
+    post:
+      operationId: createTargetShareLink
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttl_hours: { type: integer, minimum: 0, maximum: 8760 }
+                from_sec: { type: integer }
+                to_sec: { type: integer }
+      responses:
+        '200':
+          description: Signed isolated share link
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShareLinkResponse'
   /api/targets/{id}/simulate:
     post:
       operationId: simulateTargetAnomaly
@@ -1329,6 +1414,8 @@ components:
         effective_public_base_url: { type: string }
         alert_timezone: { type: string }
         effective_alert_timezone: { type: string }
+        alert_link_mode: { type: string, enum: [share, dashboard] }
+        share_link_ttl_hours: { type: integer }
         default_confirm_critical_sec: { type: integer }
         default_confirm_warn_sec: { type: integer }
         default_recover_sec: { type: integer }
@@ -1346,6 +1433,8 @@ components:
         alerting_enabled: { type: boolean }
         public_base_url: { type: string }
         alert_timezone: { type: string }
+        alert_link_mode: { type: string, enum: [share, dashboard] }
+        share_link_ttl_hours: { type: integer }
         default_confirm_critical_sec: { type: integer }
         default_confirm_warn_sec: { type: integer }
         default_recover_sec: { type: integer }
@@ -1358,3 +1447,50 @@ components:
       properties:
         groups_created: { type: integer }
         targets_created: { type: integer }
+    ShareTarget:
+      type: object
+      required: [id, name, host, probe_type, port_or_path, interval_sec, latency_warn_ms, probe_latency_overrides]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        host: { type: string }
+        probe_type: { type: string }
+        port_or_path: { type: string }
+        interval_sec: { type: integer }
+        latency_warn_ms: { type: integer }
+        probe_latency_overrides:
+          type: object
+          additionalProperties: { type: integer }
+    ShareDefaultWindow:
+      type: object
+      required: [from_sec, to_sec]
+      properties:
+        from_sec: { type: integer }
+        to_sec: { type: integer }
+    ShareSeriesResponse:
+      type: object
+      required: [target, range, bucket_sec, series, brand_name, is_admin]
+      properties:
+        target:
+          $ref: '#/components/schemas/ShareTarget'
+        range: { type: string }
+        bucket_sec: { type: integer }
+        from_unix: { type: integer }
+        to_unix: { type: integer }
+        series:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProbeSeries'
+        default_window:
+          $ref: '#/components/schemas/ShareDefaultWindow'
+        expires_at: { type: string, format: date-time }
+        brand_name: { type: string }
+        is_admin: { type: boolean }
+    ShareLinkResponse:
+      type: object
+      required: [token, path, url]
+      properties:
+        token: { type: string }
+        path: { type: string }
+        url: { type: string }
+        expires_at: { type: string, format: date-time, nullable: true }

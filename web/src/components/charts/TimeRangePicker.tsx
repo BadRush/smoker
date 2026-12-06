@@ -114,6 +114,7 @@ export function TimeRangePicker({
     if (top + popHeight > window.innerHeight - 8 && rect.top - popHeight - 8 > 8) {
       top = rect.top - popHeight - 8;
     }
+    if (top < 8) top = 8;
     setPopoverStyle({
       position: "fixed",
       top: Math.round(top),
@@ -131,7 +132,7 @@ export function TimeRangePicker({
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
 
-    const handlePointerDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
       const target = e.target as Node | null;
       if (
         (groupRef.current && target && groupRef.current.contains(target)) ||
@@ -154,11 +155,13 @@ export function TimeRangePicker({
     const handleReposition = () => updatePopoverPosition();
 
     document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("touchstart", handlePointerDown, { passive: true });
     window.addEventListener("keydown", handleKeyDown, true);
     window.addEventListener("resize", handleReposition);
     window.addEventListener("scroll", handleReposition, true);
     return () => {
       document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("touchstart", handlePointerDown);
       window.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("resize", handleReposition);
       window.removeEventListener("scroll", handleReposition, true);
@@ -263,8 +266,8 @@ export function TimeRangePicker({
   }
 
   const pillSizeClass = compact
-    ? "px-1.5 xl:px-2 py-0.5 text-[10px] xl:text-[11px]"
-    : "px-2 py-1 text-xs";
+    ? "px-2 sm:px-1.5 xl:px-2 py-1 sm:py-0.5 text-[11px] sm:text-[10px] xl:text-[11px]"
+    : "px-2 py-1.5 sm:py-1 text-xs";
 
   const moreButtonLabel = isCustomActive && customWindow
     ? formatCustomWindowShort(customWindow.fromSec, customWindow.toSec)
@@ -282,7 +285,7 @@ export function TimeRangePicker({
             data-testid={`${testId}-popover`}
             style={popoverStyle}
             onClick={(e) => e.stopPropagation()}
-            className="rounded-xl border border-border bg-surface shadow-2xl overflow-hidden text-zinc-100"
+            className="max-h-[82dvh] overflow-y-auto rounded-xl border border-border bg-surface shadow-2xl text-zinc-100"
           >
             <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-border">
               {/* Left Column: Clean Presets + Quick Date */}

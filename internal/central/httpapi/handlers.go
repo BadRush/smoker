@@ -1124,45 +1124,256 @@ func (s *Server) handleListTVTargetMTR(w http.ResponseWriter, r *http.Request) {
 	s.handleListTargetMTR(w, r)
 }
 
-func (s *Server) allowTVManualMTR(targetID uuid.UUID, now time.Time) (bool, int) {
-	cooldown := s.tvMTRCooldown
-	if cooldown <= 0 {
-		cooldown = 30 * time.Second
-	}
-	s.tvMTRMu.Lock()
-	defer s.tvMTRMu.Unlock()
-	if s.tvMTRLastRun == nil {
-		s.tvMTRLastRun = make(map[uuid.UUID]time.Time)
-	}
-	if last, ok := s.tvMTRLastRun[targetID]; ok {
-		if rem := cooldown - now.Sub(last); rem > 0 {
-			secs := int(rem.Seconds()) + 1
-			if secs < 1 {
-				secs = 1
-			}
-			return false, secs
-		}
-	}
-	s.tvMTRLastRun[targetID] = now
-	return true, 0
-}
-
 func (s *Server) handleTriggerTVTargetMTR(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeTVRequest(w, r) {
+	if !s.isAdminAuthenticated(r) {
+		writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "Admin login required to trigger manual MTR")
 		return
 	}
-	if !s.isAdminAuthenticated(r) {
-		id, ok := parseUUIDParam(w, r, "id")
-		if !ok {
-			return
+	s.handleTriggerTargetMTR(w, r)
+}
+
+type shareTargetDTO struct {
+	ID                    uuid.UUID      `json:"id"`
+	Name                  string         `json:"name"`
+	Host                  string         `json:"host"`
+	ProbeType             string         `json:"probe_type"`
+	PortOrPath            string         `json:"port_or_path"`
+	IntervalSec           int            `json:"interval_sec"`
+	LatencyWarnMs         int            `json:"latency_warn_ms"`
+	ProbeLatencyOverrides map[string]int `json:"probe_latency_overrides"`
+}
+
+type shareDefaultWindowDTO struct {
+	FromSec int64 `json:"from_sec"`
+	ToSec   int64 `json:"to_sec"`
+}
+
+type shareSeriesResponse struct {
+	Target        shareTargetDTO         `json:"target"`
+	Range         string                 `json:"range"`
+	BucketSec     int                    `json:"bucket_sec"`
+	FromUnix      *int64                 `json:"from_unix,omitempty"`
+	ToUnix        *int64                 `json:"to_unix,omitempty"`
+	Series        []db.ProbeSeries       `json:"series"`
+	DefaultWindow *shareDefaultWindowDTO `json:"default_window,omitempty"`
+	ExpiresAt     *time.Time             `json:"expires_at,omitempty"`
+	BrandName     string                 `json:"brand_name"`
+	IsAdmin       bool                   `json:"is_admin"`
+}
+
+func (s *Server) authorizeShareRequest(w http.ResponseWriter, r *http.Request) (auth.ShareTokenClaims, bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	token := strings.TrimSpace(r.Header.Get("X-Share-Token"))
+	if token == "" {
+		writeProblem(w, r, http.StatusUnauthorized, "invalid_share_token", "Share token is required")
+		return auth.ShareTokenClaims{}, false
+	}
+	claims, err := auth.VerifyShareToken(s.cfg.JWTSecret, token, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, auth.ErrExpiredShareToken) {
+			writeProblem(w, r, http.StatusUnauthorized, "share_token_expired", "This shared graph link has expired")
+			return auth.ShareTokenClaims{}, false
 		}
-		if allowed, retryAfterSec := s.allowTVManualMTR(id, time.Now().UTC()); !allowed {
-			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
-			writeProblem(w, r, http.StatusTooManyRequests, "rate_limited", fmt.Sprintf("TV manual MTR is rate-limited; retry in %ds", retryAfterSec))
+		writeProblem(w, r, http.StatusUnauthorized, "invalid_share_token", "Invalid shared graph link")
+		return auth.ShareTokenClaims{}, false
+	}
+	return claims, true
+}
+
+func (s *Server) handleGetShareSeries(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.authorizeShareRequest(w, r)
+	if !ok {
+		return
+	}
+
+	q := r.URL.Query()
+	hasExplicitQuery := strings.TrimSpace(q.Get("range")) != "" ||
+		strings.TrimSpace(q.Get("from")) != "" ||
+		strings.TrimSpace(q.Get("to")) != ""
+
+	var win db.SeriesWindow
+	var err error
+	if !hasExplicitQuery && claims.FromSec > 0 && claims.ToSec > claims.FromSec {
+		fromT := time.Unix(claims.FromSec, 0).UTC()
+		toT := time.Unix(claims.ToSec, 0).UTC()
+		win = db.SeriesWindow{RangeKey: "custom", From: &fromT, To: &toT}
+	} else {
+		win, err = parseSeriesWindowParams(r, targetSeriesAllowedRanges, "1h")
+		if err != nil {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", err.Error())
 			return
 		}
 	}
-	s.handleTriggerTargetMTR(w, r)
+
+	res, err := s.store.QueryTargetSeriesWindow(r.Context(), claims.TargetID, win)
+	if err != nil {
+		handleStoreErr(w, r, err)
+		return
+	}
+	if s.cache != nil && len(res.Series) > 0 {
+		probes := make([]db.Probe, 0, len(res.Series))
+		for _, ps := range res.Series {
+			probes = append(probes, db.Probe{ID: ps.ProbeID})
+		}
+		cells := s.cache.BuildMatrixCells([]db.Target{res.Target}, probes, time.Now().UTC())
+		byProbe := make(map[uuid.UUID]ingest.MatrixCell, len(cells))
+		for _, c := range cells {
+			byProbe[c.ProbeID] = c
+		}
+		for i := range res.Series {
+			if c, ok := byProbe[res.Series[i].ProbeID]; ok {
+				res.Series[i].BaselineMs = c.BaselineMs
+				res.Series[i].WarnMs = c.WarnMs
+			}
+		}
+	}
+
+	brandName := ""
+	if st, stErr := s.store.GetSettings(r.Context()); stErr == nil {
+		brandName = st.BrandName
+	}
+
+	var defaultWin *shareDefaultWindowDTO
+	if claims.FromSec > 0 && claims.ToSec > claims.FromSec {
+		defaultWin = &shareDefaultWindowDTO{
+			FromSec: claims.FromSec,
+			ToSec:   claims.ToSec,
+		}
+	}
+	var expiresAt *time.Time
+	if claims.ExpiresAt > 0 {
+		t := time.Unix(claims.ExpiresAt, 0).UTC()
+		expiresAt = &t
+	}
+
+	overrides := res.Target.ProbeLatencyOverrides
+	if overrides == nil {
+		overrides = map[string]int{}
+	}
+
+	writeJSON(w, http.StatusOK, shareSeriesResponse{
+		Target: shareTargetDTO{
+			ID:                    res.Target.ID,
+			Name:                  res.Target.Name,
+			Host:                  res.Target.Host,
+			ProbeType:             res.Target.ProbeType,
+			PortOrPath:            res.Target.PortOrPath,
+			IntervalSec:           res.Target.IntervalSec,
+			LatencyWarnMs:         res.Target.LatencyWarnMs,
+			ProbeLatencyOverrides: overrides,
+		},
+		Range:         res.Range,
+		BucketSec:     res.BucketSec,
+		FromUnix:      res.FromUnix,
+		ToUnix:        res.ToUnix,
+		Series:        res.Series,
+		DefaultWindow: defaultWin,
+		ExpiresAt:     expiresAt,
+		BrandName:     brandName,
+		IsAdmin:       s.isAdminAuthenticated(r),
+	})
+}
+
+func (s *Server) handleListShareMTR(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.authorizeShareRequest(w, r)
+	if !ok {
+		return
+	}
+	limit := 10
+	if q := r.URL.Query().Get("limit"); q != "" {
+		if parsed, err := strconv.Atoi(q); err == nil && parsed > 0 && parsed <= 50 {
+			limit = parsed
+		}
+	}
+	snaps, err := s.store.ListMTRSnapshots(r.Context(), claims.TargetID, limit)
+	if err != nil {
+		handleStoreErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snaps)
+}
+
+func (s *Server) handleCreateTargetShareLink(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseUUIDParam(w, r, "id")
+	if !ok {
+		return
+	}
+	if _, err := s.store.GetTarget(r.Context(), id); err != nil {
+		handleStoreErr(w, r, err)
+		return
+	}
+
+	var body struct {
+		TTLHours *int   `json:"ttl_hours"`
+		FromSec  *int64 `json:"from_sec"`
+		ToSec    *int64 `json:"to_sec"`
+	}
+	if r.ContentLength > 0 {
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeProblem(w, r, http.StatusBadRequest, "bad_json", "Invalid share link payload")
+			return
+		}
+	}
+
+	ttlHours := 168
+	effectiveBase := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
+	if st, err := s.store.GetSettings(r.Context()); err == nil {
+		if b := strings.TrimRight(strings.TrimSpace(st.PublicBaseURL), "/"); b != "" {
+			effectiveBase = b
+		}
+		if st.ShareLinkTTLHours > 0 || st.AlertLinkMode != "" || !st.UpdatedAt.IsZero() {
+			ttlHours = st.ShareLinkTTLHours
+		}
+	}
+	if body.TTLHours != nil {
+		if *body.TTLHours < 0 || *body.TTLHours > 8760 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "ttl_hours must be between 0 and 8760")
+			return
+		}
+		ttlHours = *body.TTLHours
+	}
+
+	var fromSec, toSec int64
+	if body.FromSec != nil || body.ToSec != nil {
+		if body.FromSec == nil || body.ToSec == nil || *body.FromSec <= 0 || *body.ToSec <= *body.FromSec {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "from_sec and to_sec must both be provided with from_sec < to_sec")
+			return
+		}
+		fromSec = *body.FromSec
+		toSec = *body.ToSec
+	}
+
+	var expUnix int64
+	var expiresAt *time.Time
+	if ttlHours > 0 {
+		expT := time.Now().UTC().Add(time.Duration(ttlHours) * time.Hour)
+		expUnix = expT.Unix()
+		expiresAt = &expT
+	}
+
+	tok, err := auth.SignShareToken(s.cfg.JWTSecret, auth.ShareTokenClaims{
+		TargetID:  id,
+		ExpiresAt: expUnix,
+		FromSec:   fromSec,
+		ToSec:     toSec,
+	})
+	if err != nil {
+		writeProblem(w, r, http.StatusInternalServerError, "share_token_sign_failed", "Failed to generate share link")
+		return
+	}
+
+	path := "/share/" + tok
+	fullURL := path
+	if effectiveBase != "" {
+		fullURL = effectiveBase + path
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":      tok,
+		"path":       path,
+		"url":        fullURL,
+		"expires_at": expiresAt,
+	})
 }
 
 func (s *Server) handleTriggerTargetMTR(w http.ResponseWriter, r *http.Request) {
@@ -1880,6 +2091,8 @@ type settingsResponse struct {
 	EffectivePublicBaseURL    string    `json:"effective_public_base_url"`
 	AlertTimezone             string    `json:"alert_timezone"`
 	EffectiveAlertTimezone    string    `json:"effective_alert_timezone"`
+	AlertLinkMode             string    `json:"alert_link_mode"`
+	ShareLinkTTLHours         int       `json:"share_link_ttl_hours"`
 	DefaultConfirmCriticalSec int       `json:"default_confirm_critical_sec"`
 	DefaultConfirmWarnSec     int       `json:"default_confirm_warn_sec"`
 	DefaultRecoverSec         int       `json:"default_recover_sec"`
@@ -1917,6 +2130,15 @@ func (s *Server) buildSettingsResponse(st db.SystemSettings) settingsResponse {
 		defRec = 45
 	}
 
+	alertLinkMode := strings.TrimSpace(st.AlertLinkMode)
+	if alertLinkMode != "share" && alertLinkMode != "dashboard" {
+		alertLinkMode = "share"
+	}
+	shareTTLHours := st.ShareLinkTTLHours
+	if st.AlertLinkMode == "" && st.ShareLinkTTLHours == 0 && st.UpdatedAt.IsZero() {
+		shareTTLHours = 168
+	}
+
 	return settingsResponse{
 		RawRetentionDays:          st.RawRetentionDays,
 		AggRetentionDays:          st.AggRetentionDays,
@@ -1927,6 +2149,8 @@ func (s *Server) buildSettingsResponse(st db.SystemSettings) settingsResponse {
 		EffectivePublicBaseURL:    effBase,
 		AlertTimezone:             st.AlertTimezone,
 		EffectiveAlertTimezone:    effTZ,
+		AlertLinkMode:             alertLinkMode,
+		ShareLinkTTLHours:         shareTTLHours,
 		DefaultConfirmCriticalSec: defCrit,
 		DefaultConfirmWarnSec:     defWarn,
 		DefaultRecoverSec:         defRec,
@@ -1955,6 +2179,8 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		AlertingEnabled           *bool   `json:"alerting_enabled"`
 		PublicBaseURL             *string `json:"public_base_url"`
 		AlertTimezone             *string `json:"alert_timezone"`
+		AlertLinkMode             *string `json:"alert_link_mode"`
+		ShareLinkTTLHours         *int    `json:"share_link_ttl_hours"`
 		DefaultConfirmCriticalSec *int    `json:"default_confirm_critical_sec"`
 		DefaultConfirmWarnSec     *int    `json:"default_confirm_warn_sec"`
 		DefaultRecoverSec         *int    `json:"default_recover_sec"`
@@ -2029,6 +2255,21 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		in.AlertTimezone = &clean
+	}
+	if req.AlertLinkMode != nil {
+		clean := strings.ToLower(strings.TrimSpace(*req.AlertLinkMode))
+		if clean != "share" && clean != "dashboard" {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "alert_link_mode must be 'share' or 'dashboard'")
+			return
+		}
+		in.AlertLinkMode = &clean
+	}
+	if req.ShareLinkTTLHours != nil {
+		if *req.ShareLinkTTLHours < 0 || *req.ShareLinkTTLHours > 8760 {
+			writeProblem(w, r, http.StatusBadRequest, "validation_error", "share_link_ttl_hours must be between 0 and 8760")
+			return
+		}
+		in.ShareLinkTTLHours = req.ShareLinkTTLHours
 	}
 	if req.DefaultConfirmCriticalSec != nil {
 		if *req.DefaultConfirmCriticalSec < 0 || *req.DefaultConfirmCriticalSec > 3600 {

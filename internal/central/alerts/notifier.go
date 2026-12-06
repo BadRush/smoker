@@ -139,6 +139,7 @@ type AlertMessage struct {
 	MTRBottleneck      string           `json:"mtr_bottleneck,omitempty"`
 	IsReminder         bool             `json:"is_reminder,omitempty"`
 	DashboardBaseURL   string           `json:"-"`
+	GraphURL           string           `json:"-"`
 	Timezone           string           `json:"-"`
 	FleetSummary       string           `json:"fleet_summary,omitempty"`
 	ChannelSummary     string           `json:"channel_summary,omitempty"`
@@ -861,6 +862,9 @@ func formatMTRHopHTML(mtr string) string {
 }
 
 func formatDashboardZoomLinkHTML(msg AlertMessage) string {
+	if custom := strings.TrimSpace(msg.GraphURL); custom != "" {
+		return fmt.Sprintf(`<a href="%s">Open Live Graph</a>`, html.EscapeString(custom))
+	}
 	base := strings.TrimRight(strings.TrimSpace(msg.DashboardBaseURL), "/")
 	if base == "" || msg.TargetID == nil || *msg.TargetID == uuid.Nil {
 		return ""

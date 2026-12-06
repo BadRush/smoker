@@ -256,9 +256,10 @@ type Evaluator struct {
 	hub           *wshub.Hub
 	notifier      *Notifier
 	aesKey        []byte
-	now           func() time.Time
-	syncDispatch  bool
-	publicBaseURL string
+	now                func() time.Time
+	syncDispatch       bool
+	publicBaseURL      string
+	shareSigningSecret string
 
 	mu     sync.Mutex
 	states map[alertStateKey]*holddownState
@@ -285,6 +286,54 @@ func (e *Evaluator) SetSyncDispatch(sync bool) {
 
 func (e *Evaluator) SetPublicBaseURL(baseURL string) {
 	e.publicBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+}
+
+func (e *Evaluator) SetShareSigningSecret(secret string) {
+	e.shareSigningSecret = strings.TrimSpace(secret)
+}
+
+func (e *Evaluator) buildAlertGraphURL(
+	baseURL string,
+	mode string,
+	ttlHours int,
+	targetID *uuid.UUID,
+	now time.Time,
+	resolvedStart *time.Time,
+	resolvedEnd *time.Time,
+) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" || targetID == nil || *targetID == uuid.Nil {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(mode), "dashboard") || e.shareSigningSecret == "" {
+		return ""
+	}
+	var expUnix int64
+	if ttlHours > 0 {
+		expUnix = now.UTC().Add(time.Duration(ttlHours) * time.Hour).Unix()
+	}
+	var fromSec, toSec int64
+	if resolvedStart != nil && resolvedEnd != nil {
+		start := resolvedStart.UTC().Add(-15 * time.Minute)
+		end := resolvedEnd.UTC().Add(15 * time.Minute)
+		if end.Sub(start) > 30*24*time.Hour {
+			start = end.Add(-30 * 24 * time.Hour)
+		}
+		if end.After(start) {
+			fromSec = start.Unix()
+			toSec = end.Unix()
+		}
+	}
+	tok, err := auth.SignShareToken(e.shareSigningSecret, auth.ShareTokenClaims{
+		TargetID:  *targetID,
+		ExpiresAt: expUnix,
+		FromSec:   fromSec,
+		ToSec:     toSec,
+	})
+	if err != nil {
+		return ""
+	}
+	return base + "/share/" + tok
 }
 
 func (e *Evaluator) Run(ctx context.Context) {
@@ -378,6 +427,8 @@ func (e *Evaluator) ClearIncidentState(ruleID uuid.UUID, targetID *uuid.UUID) {
 func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 	effectiveBaseURL := e.publicBaseURL
 	effectiveTimezone := ""
+	effectiveAlertLinkMode := "share"
+	effectiveShareTTLHours := 168
 	defaultCritSec := int(DefaultConfirmCritical.Seconds())
 	defaultWarnSec := int(DefaultConfirmWarn.Seconds())
 
@@ -395,6 +446,14 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 		}
 		if tz := strings.TrimSpace(st.AlertTimezone); tz != "" {
 			effectiveTimezone = tz
+		}
+		if mode := strings.ToLower(strings.TrimSpace(st.AlertLinkMode)); mode == "share" || mode == "dashboard" {
+			effectiveAlertLinkMode = mode
+		}
+		if st.ShareLinkTTLHours > 0 || st.AlertLinkMode != "" || !st.UpdatedAt.IsZero() {
+			if st.ShareLinkTTLHours >= 0 {
+				effectiveShareTTLHours = st.ShareLinkTTLHours
+			}
 		}
 		if st.DefaultConfirmCriticalSec > 0 || st.DefaultConfirmWarnSec > 0 || !st.UpdatedAt.IsZero() {
 			if st.DefaultConfirmCriticalSec >= 0 {
@@ -570,6 +629,8 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 				rule:                 rule,
 				channelIDs:           effectiveChannels,
 				publicBaseURL:        effectiveBaseURL,
+				alertLinkMode:        effectiveAlertLinkMode,
+				shareLinkTTLHours:    effectiveShareTTLHours,
 				timezone:             effectiveTimezone,
 				defaultConfirmCrit:   defaultCritSec,
 				defaultConfirmWarn:   defaultWarnSec,
@@ -637,6 +698,8 @@ type incidentEvalInput struct {
 	rule               db.AlertRule
 	channelIDs         []uuid.UUID
 	publicBaseURL      string
+	alertLinkMode      string
+	shareLinkTTLHours  int
 	timezone           string
 	defaultConfirmCrit int
 	defaultConfirmWarn int
@@ -785,6 +848,8 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 			replyMap[k] = v
 		}
 
+		graphURL := e.buildAlertGraphURL(in.publicBaseURL, in.alertLinkMode, in.shareLinkTTLHours, in.targetID, now, nil, nil)
+
 		e.dispatch(ctx, in.key, now, needsInitial && !isNew, AlertMessage{
 			IncidentID:       inc.ID,
 			IncidentSeverity: inc.Severity,
@@ -810,6 +875,7 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 			MTRBottleneck:    mtrBottleneck,
 			IsReminder:       needsReminder,
 			DashboardBaseURL: in.publicBaseURL,
+			GraphURL:         graphURL,
 			Timezone:         in.timezone,
 			ReplyToByChannel: replyMap,
 			Summary:          summary,
@@ -888,6 +954,10 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 		for k, v := range resolved.TelegramMessageIDs {
 			replyMap[k] = v
 		}
+		resolvedStart := resolved.StartedAt
+		resolvedEnd := resolveAt
+		graphURL := e.buildAlertGraphURL(in.publicBaseURL, in.alertLinkMode, in.shareLinkTTLHours, in.targetID, now, &resolvedStart, &resolvedEnd)
+
 		e.dispatch(ctx, in.key, now, false, AlertMessage{
 			IncidentID:         resolved.ID,
 			IncidentSeverity:   resolved.Severity,
@@ -912,6 +982,7 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 			CurrentProbes:      in.currentProbes,
 			MTRBottleneck:      mtrBottleneck,
 			DashboardBaseURL:   in.publicBaseURL,
+			GraphURL:           graphURL,
 			Timezone:           in.timezone,
 			ReplyToByChannel:   replyMap,
 			Summary:            in.resolvedSummary + FormatDurationSLA(durSec),

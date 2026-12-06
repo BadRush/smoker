@@ -123,9 +123,6 @@ type Server struct {
 	tvMu          sync.RWMutex
 	tvAllowUnauth bool
 	tvKioskToken  string
-	tvMTRMu       sync.Mutex
-	tvMTRLastRun  map[uuid.UUID]time.Time
-	tvMTRCooldown time.Duration
 }
 
 func NewRouter(deps Dependencies) http.Handler {
@@ -140,8 +137,6 @@ func NewRouter(deps Dependencies) http.Handler {
 		limiter:       auth.NewLoginRateLimiter(12, time.Minute),
 		tvAllowUnauth: deps.Config.NocTVAllowUnauth,
 		tvKioskToken:  strings.TrimSpace(deps.Config.NocTVKioskToken),
-		tvMTRLastRun:  make(map[uuid.UUID]time.Time),
-		tvMTRCooldown: 30 * time.Second,
 	}
 	if s.store != nil {
 		if st, err := s.store.GetSettings(context.Background()); err == nil {
@@ -174,7 +169,7 @@ func NewRouter(deps Dependencies) http.Handler {
 		r.Get("/ws/live", s.hub.HandleLiveWS)
 	}
 
-	// Public Auth & TV Kiosk Routes
+	// Public Auth, TV Kiosk & Isolated Read-Only Share Routes
 	r.Post("/api/auth/login", s.handleLogin)
 	r.Post("/api/auth/logout", s.handleLogout)
 	r.Get("/api/tv/matrix", s.handleGetTVMatrix)
@@ -182,6 +177,8 @@ func NewRouter(deps Dependencies) http.Handler {
 	r.Get("/api/tv/presets", s.handleListTVPresets)
 	r.Get("/api/tv/targets/{id}/mtr", s.handleListTVTargetMTR)
 	r.Post("/api/tv/targets/{id}/mtr/run", s.handleTriggerTVTargetMTR)
+	r.Get("/api/share/series", s.handleGetShareSeries)
+	r.Get("/api/share/mtr", s.handleListShareMTR)
 
 	// Protected API Routes (Admin-only)
 	r.Group(func(pr chi.Router) {
@@ -221,6 +218,7 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Get("/api/targets/{id}/series", s.handleGetTargetSeries)
 		pr.Get("/api/targets/{id}/mtr", s.handleListTargetMTR)
 		pr.Post("/api/targets/{id}/mtr/run", s.handleTriggerTargetMTR)
+		pr.Post("/api/targets/{id}/share-link", s.handleCreateTargetShareLink)
 
 		pr.Get("/api/alerts/rules", s.handleListAlertRules)
 		pr.Post("/api/alerts/rules", s.handleCreateAlertRule)

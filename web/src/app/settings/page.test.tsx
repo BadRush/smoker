@@ -395,6 +395,8 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
 
     await user.type(screen.getByLabelText(/Public Dashboard URL/i), "https://noc.example.org");
     await user.selectOptions(screen.getByLabelText(/Alert Notification Timezone/i), "Asia/Makassar");
+    await user.selectOptions(screen.getByTestId("alert-link-mode-select"), "dashboard");
+    await user.selectOptions(screen.getByTestId("share-link-ttl-select"), "720");
     await user.click(screen.getByRole("button", { name: "Save General Settings" }));
 
     await waitFor(() => {
@@ -404,6 +406,8 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
         body: expect.objectContaining({
           brand_name: "NOC Core Team",
           public_base_url: "https://noc.example.org",
+          alert_link_mode: "dashboard",
+          share_link_ttl_hours: 720,
           alert_timezone: "Asia/Makassar",
           raw_retention_days: 14,
           agg_retention_days: 730,

@@ -64,6 +64,7 @@ func main() {
 	aesKey := auth.DeriveAESKey(cfg.AppEncryptionKey)
 	evaluator := alerts.NewEvaluator(store, cache, hub, notifier, aesKey, nil)
 	evaluator.SetPublicBaseURL(cfg.PublicBaseURL)
+	evaluator.SetShareSigningSecret(cfg.JWTSecret)
 
 	go hub.RunStalenessMonitor(ctx)
 	go evaluator.Run(ctx)

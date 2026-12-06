@@ -276,14 +276,16 @@ describe("NocTvWallboardPage layout controls", () => {
     expect(await screen.findByPlaceholderText(/search target name/i)).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
-    // Clicking Zoom on TV card opens Zoom Modal with top Run MTR button and bottom Run MTR Now button
+    // Clicking Zoom on TV card when unauthenticated (guest) opens strictly read-only Zoom Modal:
+    // hides Run MTR, Run MTR Now, and Share Link buttons while preserving MTR history & Copy PNG
     const zoomBtns = screen.getAllByTestId("zoom-chart-btn");
     await user.click(zoomBtns[0]);
     const zoomModal = await screen.findByTestId("tv-zoom-modal");
     expect(zoomModal).toBeInTheDocument();
-    const runMtrBtn = screen.getByTestId("tv-zoom-run-mtr-btn");
-    expect(runMtrBtn).toBeInTheDocument();
-    await user.click(runMtrBtn);
+    expect(screen.queryByTestId("tv-zoom-run-mtr-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("mtr-run-now-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("zoom-share-link-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("mtr-snapshots-panel")).toBeInTheDocument();
     await user.click(screen.getByTestId("tv-zoom-close-btn"));
 
     // Toggle to Per-Target compact mode via Configure TV drawer -> collapses to 1 focal card with probe switcher chips
@@ -464,6 +466,22 @@ describe("NocTvWallboardPage layout controls", () => {
             status: 200,
           });
         }
+        if (url.includes("/share-link") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              token: "tok-admin-1",
+              path: "/share/tok-admin-1",
+              url: "https://smoker.test/share/tok-admin-1",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/mtr/run") && method === "POST") {
+          return new Response(JSON.stringify({ request_ids: ["req-1"] }), { status: 202 });
+        }
+        if (url.includes("/mtr")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
         return new Response(JSON.stringify({}), { status: 200 });
       })
     );
@@ -511,6 +529,17 @@ describe("NocTvWallboardPage layout controls", () => {
         }),
       });
     });
+
+    // Close drawer and verify Admin session unlocks Run MTR & Share Link inside TV Zoom Modal
+    await user.keyboard("{Escape}");
+    const zoomBtns = screen.getAllByTestId("zoom-chart-btn");
+    await user.click(zoomBtns[0]);
+    expect(await screen.findByTestId("tv-zoom-modal")).toBeInTheDocument();
+    expect(screen.getByTestId("tv-zoom-run-mtr-btn")).toBeInTheDocument();
+    const shareBtn = screen.getByTestId("zoom-share-link-btn");
+    expect(shareBtn).toBeInTheDocument();
+    await user.click(shareBtn);
+    expect(await screen.findByText("Link Copied")).toBeInTheDocument();
   });
 
   it("renders a clean SMOKER 3-zone topbar (Option A + Variant A1) without clutter, wrapping clock, or duplicate slide labels", async () => {
@@ -803,5 +832,82 @@ describe("NocTvWallboardPage layout controls", () => {
         requestedUrls.filter((u) => u.includes("/api/tv/series?range=3h")).length
       ).toBeGreaterThan(countBeforeReclick);
     });
+  });
+
+  it("renders HTTP 401 Access Gate on protected /tv with Admin Login link and Kiosk Key unlock flow", async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/tv");
+    let unlocked = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/api/tv/matrix")) {
+          if (url.includes("key=tvk_secret_mobile")) {
+            unlocked = true;
+            return new Response(JSON.stringify(TV_SNAPSHOT), { status: 200 });
+          }
+          if (!unlocked) {
+            return new Response(
+              JSON.stringify({ detail: "Valid NOC TV kiosk key or admin session required" }),
+              { status: 401 }
+            );
+          }
+          return new Response(JSON.stringify(TV_SNAPSHOT), { status: 200 });
+        }
+        if (url.startsWith("/api/tv/series")) {
+          return new Response(JSON.stringify({ range: "3h", targets: {} }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<NocTvWallboardPage />);
+
+    const gate = await screen.findByTestId("tv-auth-gate");
+    expect(gate).toBeInTheDocument();
+    expect(screen.getByTestId("tv-auth-login-link")).toHaveAttribute(
+      "href",
+      "/login?next=/tv"
+    );
+
+    await user.type(screen.getByTestId("tv-auth-kiosk-input"), "tvk_secret_mobile");
+    await user.click(screen.getByTestId("tv-auth-kiosk-submit"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("tv-auth-gate")).not.toBeInTheDocument();
+      expect(screen.getAllByTestId("tv-target-card").length).toBeGreaterThan(0);
+    });
+  });
+
+  it("adapts desktop multi-column/slides TV preset into 1-column scroll with mobile quick range strip on smartphone viewports (< 640px)", async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true, writable: true });
+    Object.defineProperty(window, "innerHeight", { value: 780, configurable: true, writable: true });
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/tv?layout=cols&cols=4&flow=slides");
+
+    try {
+      render(<NocTvWallboardPage />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("tv-target-card")).toHaveLength(4);
+      });
+
+      const grid = screen.getByTestId("tv-cards-grid");
+      expect(grid).toHaveAttribute("data-cols", "1");
+      expect(grid).toHaveAttribute("data-flow", "scroll");
+      expect(screen.getByTestId("tv-mobile-quickbar")).toBeInTheDocument();
+      expect(screen.getByTestId("tv-range-selector")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/");
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: origW, configurable: true, writable: true });
+      Object.defineProperty(window, "innerHeight", { value: origH, configurable: true, writable: true });
+    }
   });
 });

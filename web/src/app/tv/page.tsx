@@ -11,6 +11,8 @@ import {
   Copy,
   Download,
   Flame,
+  KeyRound,
+  Lock,
   Maximize2,
   Pause,
   Pin,
@@ -100,6 +102,7 @@ import {
   type TvWallConfig,
 } from "@/lib/tv-config";
 import { useLiveSocket, type LiveEventMessage } from "@/lib/useLiveSocket";
+import { useViewport } from "@/lib/useViewport";
 
 function playAlertChime() {
   if (typeof window === "undefined") return;
@@ -140,6 +143,7 @@ interface FocalTargetCardProps {
   onSelectProbe: (targetId: string, probeId: string) => void;
   onZoomTarget: (targetId: string) => void;
   isHighlight?: boolean;
+  isMobile?: boolean;
 }
 
 function FocalTargetCard({
@@ -156,6 +160,7 @@ function FocalTargetCard({
   onSelectProbe,
   onZoomTarget,
   isHighlight = false,
+  isMobile = false,
 }: FocalTargetCardProps) {
   const { target, worstStatus, cells, isPinnedVip, isImpaired } = item;
   const isPerProbeCard = Boolean(item.focalProbeId);
@@ -210,15 +215,17 @@ function FocalTargetCard({
               minWidth: layout.cardWidth,
               flexShrink: 0,
             }
+          : isMobile
+          ? undefined
           : {
               height: layout.cardHeight,
             }
       }
-      className={`flex w-full shrink-0 flex-col justify-between gap-1 rounded-lg border p-2 overflow-hidden ${cardBorderClass}`}
+      className={`flex w-full shrink-0 flex-col justify-between gap-1.5 sm:gap-1 rounded-lg border p-2 overflow-hidden ${cardBorderClass}`}
     >
       {/* Compact Header (2 tight rows: Target + Actions/Status on row 1, Host + optional Multi-Probe Switcher on row 2) */}
       <div className="flex shrink-0 flex-col gap-0.5">
-        <div className="flex h-5 items-center justify-between gap-1.5 min-w-0">
+        <div className="flex min-h-7 sm:h-5 items-center justify-between gap-1.5 min-w-0">
           <div className="flex items-center gap-1.5 min-w-0">
             <button
               type="button"
@@ -257,7 +264,7 @@ function FocalTargetCard({
                 data-testid="reset-zoom-btn"
                 title="Reset time zoom to full window"
                 aria-label="Reset zoom"
-                className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-amber-300 transition-colors hover:bg-amber-500/25"
+                className="inline-flex h-7 w-7 sm:h-auto sm:w-auto items-center justify-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-amber-300 transition-colors hover:bg-amber-500/25"
               >
                 <RotateCcw className="h-3 w-3" aria-hidden="true" />
               </button>
@@ -272,7 +279,7 @@ function FocalTargetCard({
               data-testid="zoom-chart-btn"
               title="Zoom & inspect target graph"
               aria-label="Zoom graph"
-              className="inline-flex items-center gap-1 rounded border border-border bg-elevated/90 px-1.5 py-0.5 text-[10px] font-mono text-zinc-200 transition-colors hover:border-emerald-500/50 hover:text-emerald-300"
+              className="inline-flex h-7 w-7 sm:h-auto sm:w-auto items-center justify-center gap-1 rounded border border-border bg-elevated/90 px-1.5 py-0.5 text-[10px] font-mono text-zinc-200 transition-colors hover:border-emerald-500/50 hover:text-emerald-300"
             >
               <Maximize2 className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -287,7 +294,7 @@ function FocalTargetCard({
                 data-testid="copy-chart-png-btn"
                 title="Copy evidence graph as PNG to clipboard"
                 aria-label="Copy graph as PNG"
-                className="inline-flex items-center gap-1 rounded border border-border bg-elevated/90 px-1.5 py-0.5 text-[10px] font-mono text-zinc-200 transition-colors hover:border-cyan-500/50 hover:text-cyan-300"
+                className="inline-flex h-7 min-w-7 sm:h-auto sm:min-w-0 items-center justify-center gap-1 rounded border border-border bg-elevated/90 px-1.5 py-0.5 text-[10px] font-mono text-zinc-200 transition-colors hover:border-cyan-500/50 hover:text-cyan-300"
               >
                 {exportState === "copied" ? (
                   <>
@@ -309,14 +316,14 @@ function FocalTargetCard({
 
             <span
               data-testid="tv-card-status-badge"
-              className={`inline-flex shrink-0 items-center rounded border px-1.5 py-0 text-[10px] font-mono font-semibold leading-tight ${vis.badgeClass}`}
+              className={`inline-flex h-7 sm:h-auto shrink-0 items-center rounded border px-1.5 py-0 text-[10px] font-mono font-semibold leading-tight ${vis.badgeClass}`}
             >
               {vis.label}
             </span>
           </div>
         </div>
 
-        <div className="flex h-4 items-center justify-between gap-2 min-w-0 text-[11px]">
+        <div className="flex min-h-4 sm:h-4 items-center justify-between gap-2 min-w-0 text-[11px]">
           <div className="flex items-center gap-1.5 min-w-0">
             <p
               title={groupName ? `${target.host} · ${groupName}` : target.host}
@@ -382,7 +389,7 @@ function FocalTargetCard({
                 Click to zoom &amp; inspect MTR
               </span>
             </button>
-            <div className="flex h-[18px] shrink-0 items-center justify-between gap-2 border-t border-border/50 pt-0.5 text-[10px] font-mono tabular-nums text-zinc-400">
+            <div className="flex shrink-0 flex-col gap-1 sm:h-[18px] sm:flex-row sm:items-center sm:justify-between sm:gap-2 border-t border-border/50 pt-1 sm:pt-0.5 text-[11px] font-mono tabular-nums text-zinc-400">
               <div className="min-w-0 flex-1 truncate">
                 <span
                   data-testid={isPerProbeCard ? "tv-card-probe-badge" : undefined}
@@ -393,7 +400,7 @@ function FocalTargetCard({
                 {item.focalProbeLocation ? ` · ${item.focalProbeLocation}` : ""}
                 {` · Every ${target.interval_sec}s`}
               </div>
-              <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+              <div className="flex shrink-0 items-center justify-between sm:justify-end gap-2 whitespace-nowrap">
                 <span>NORMAL —</span>
                 <span>HIGH —</span>
                 <span>LOSS 0.0%</span>
@@ -406,7 +413,7 @@ function FocalTargetCard({
             compact
             fillHeight
             hideActions
-            fixedHeight={layout.panelHeight + 18}
+            fixedHeight={layout.panelHeight + (isMobile ? 44 : 18)}
             syncKey={`tv-${isHighlight ? "hi" : "grid"}-${target.id}`}
             series={focalSeries}
             targetName={target.name}
@@ -482,6 +489,14 @@ export default function NocTvWallboardPage() {
   const [newPresetDefault, setNewPresetDefault] = useState<boolean>(true);
   const [presetBusy, setPresetBusy] = useState<boolean>(false);
   const [presetNotice, setPresetNotice] = useState<string | null>(null);
+  const viewport = useViewport();
+  const isMobile = viewport.isMobile;
+  const isCompactTopbar = viewport.ready && viewport.width < 1024;
+  const [authGateRequired, setAuthGateRequired] = useState<boolean>(false);
+  const [authGateDetail, setAuthGateDetail] = useState<string>("");
+  const [kioskInput, setKioskInput] = useState<string>("");
+  const [kioskBusy, setKioskBusy] = useState<boolean>(false);
+  const [kioskErr, setKioskErr] = useState<string | null>(null);
   const [kioskKey, setKioskKey] = useState<string>("");
   const [stageBox, setStageBox] = useState<{ width: number; height: number }>({
     width: 1900,
@@ -537,15 +552,15 @@ export default function NocTvWallboardPage() {
         const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
         const w = Math.floor(el.clientWidth - padX);
         const h = Math.floor(el.clientHeight - padY);
-        if (w > 200 && h > 200) {
+        if (w > 200 && h > 140) {
           setStageBox((prev) =>
             prev.width === w && prev.height === h ? prev : { width: w, height: h }
           );
           return;
         }
       }
-      const fallbackW = Math.max(320, window.innerWidth - 20);
-      const fallbackH = Math.max(300, window.innerHeight - 94);
+      const fallbackW = Math.max(320, window.innerWidth - 16);
+      const fallbackH = Math.max(240, window.innerHeight - 94);
       setStageBox((prev) =>
         prev.width === fallbackW && prev.height === fallbackH
           ? prev
@@ -746,21 +761,61 @@ export default function NocTvWallboardPage() {
       if (snap.brand_name !== undefined) {
         saveEvidenceBrandName(snap.brand_name);
       }
+      setAuthGateRequired(false);
+      setAuthGateDetail("");
+      setKioskErr(null);
       setData(snap);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthGateRequired(true);
+        setAuthGateDetail(err.detail);
+        setError(null);
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load NOC TV matrix");
     }
   }, []);
 
+  async function handleUnlockKiosk(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanKey = kioskInput.trim();
+    if (!cleanKey) {
+      setKioskErr("Enter a valid TV kiosk key.");
+      return;
+    }
+    setKioskBusy(true);
+    setKioskErr(null);
+    try {
+      const snap = await apiRequest<MatrixSnapshot>(
+        `/api/tv/matrix?key=${encodeURIComponent(cleanKey)}`
+      );
+      if (snap.brand_name !== undefined) {
+        saveEvidenceBrandName(snap.brand_name);
+      }
+      setData(snap);
+      setAuthGateRequired(false);
+      setAuthGateDetail("");
+      setKioskInput("");
+      setKioskKey(cleanKey);
+      void loadTvPresets();
+    } catch (err) {
+      setKioskErr(
+        err instanceof ApiError ? err.detail : "Unable to verify kiosk key"
+      );
+    } finally {
+      setKioskBusy(false);
+    }
+  }
+
   useEffect(() => {
-    if (!urlHydrated) return;
+    if (!urlHydrated || authGateRequired) return;
     void loadTvMatrix();
     void loadTvPresets();
     const poll = setInterval(() => {
       void loadTvMatrix();
     }, 5000);
     return () => clearInterval(poll);
-  }, [urlHydrated, loadTvMatrix, loadTvPresets]);
+  }, [urlHydrated, authGateRequired, loadTvMatrix, loadTvPresets]);
 
   // Live 24h + short date clock ticker (single-line NOC format: "19 Nov · 16:57:57")
   useEffect(() => {
@@ -1559,10 +1614,10 @@ export default function NocTvWallboardPage() {
       data-orientation={cfg.orientation}
       data-flow={effectiveFlow}
       data-layout={cfg.layoutMode}
-      className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-zinc-100 select-none"
+      className="flex h-[100dvh] w-full flex-col overflow-hidden bg-canvas text-zinc-100 select-none pb-safe"
     >
       {/* Clean 3-Zone NOC TV Topbar (Option A + Variant A1 quiet inline alerts) */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 xl:gap-3 border-b border-border bg-surface px-3 xl:px-4 overflow-hidden">
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 xl:gap-3 border-b border-border bg-surface px-2.5 sm:px-3 xl:px-4 overflow-hidden">
         {/* Zone 1 (Left): Brand + Live Stream + Core KPIs + Quiet Inline Alert Indicator */}
         <div className="flex items-center gap-2 xl:gap-2.5 shrink-0">
           <div className="flex items-center gap-2 shrink-0">
@@ -1700,45 +1755,47 @@ export default function NocTvWallboardPage() {
           ) : null}
         </div>
 
-        {/* Zone 2 (Center): Graph Time Range + Saved Preset Switcher */}
-        <div className="flex items-center gap-2 min-w-0 shrink">
-          <TimeRangePicker
-            compact
-            value={cfg.range}
-            customWindow={customWindow}
-            loading={seriesLoading}
-            onSelectPreset={(r) => handleSelectPresetRange(r as TvRange)}
-            onApplyCustom={handleApplyCustomWindow}
-            ariaLabel="TV Graph time range"
-            testId="tv-range-selector"
-            className="hidden lg:inline-flex"
-          />
+        {/* Zone 2 (Center): Graph Time Range + Saved Preset Switcher (desktop >= 1024px) */}
+        {!isCompactTopbar && (
+          <div className="flex items-center gap-2 min-w-0 shrink">
+            <TimeRangePicker
+              compact
+              value={cfg.range}
+              customWindow={customWindow}
+              loading={seriesLoading}
+              onSelectPreset={(r) => handleSelectPresetRange(r as TvRange)}
+              onApplyCustom={handleApplyCustomWindow}
+              ariaLabel="TV Graph time range"
+              testId="tv-range-selector"
+              className="hidden lg:inline-flex"
+            />
 
-          {presets.length > 0 && (
-            <div className="hidden md:inline-flex items-center gap-1.5 rounded-md border border-border bg-canvas/80 px-2 h-7 max-w-[175px] shrink-0 focus-within:border-emerald-500">
-              <Bookmark className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-              <select
-                aria-label="Switch TV preset"
-                data-testid="tv-header-preset-select"
-                value={activePresetSlug ?? ""}
-                onChange={(e) => {
-                  const chosen = presets.find((p) => p.slug === e.target.value);
-                  if (chosen) applyTvPreset(chosen);
-                }}
-                className="min-w-0 flex-1 bg-transparent text-[11px] font-mono text-zinc-200 focus:outline-none truncate cursor-pointer"
-              >
-                <option value="" disabled className="bg-surface text-zinc-400">
-                  Presets...
-                </option>
-                {presets.map((p) => (
-                  <option key={p.id} value={p.slug} className="bg-surface text-zinc-100">
-                    {p.is_default ? `★ ${p.name}` : p.name}
+            {presets.length > 0 && (
+              <div className="hidden md:inline-flex items-center gap-1.5 rounded-md border border-border bg-canvas/80 px-2 h-7 max-w-[175px] shrink-0 focus-within:border-emerald-500">
+                <Bookmark className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                <select
+                  aria-label="Switch TV preset"
+                  data-testid="tv-header-preset-select"
+                  value={activePresetSlug ?? ""}
+                  onChange={(e) => {
+                    const chosen = presets.find((p) => p.slug === e.target.value);
+                    if (chosen) applyTvPreset(chosen);
+                  }}
+                  className="min-w-0 flex-1 bg-transparent text-[11px] font-mono text-zinc-200 focus:outline-none truncate cursor-pointer"
+                >
+                  <option value="" disabled className="bg-surface text-zinc-400">
+                    Presets...
                   </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </div>
+                  {presets.map((p) => (
+                    <option key={p.id} value={p.slug} className="bg-surface text-zinc-100">
+                      {p.is_default ? `★ ${p.name}` : p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Zone 3 (Right — Static): Unified Slide/Play + 3-Icon Bar [Search | Fullscreen | Configure] + Dashboard + Clock */}
         <div className="flex items-center gap-1.5 xl:gap-2 shrink-0">
@@ -1867,7 +1924,7 @@ export default function NocTvWallboardPage() {
 
           <Link
             href="/"
-            className="hidden md:inline-flex h-7 items-center rounded-md px-2 text-xs font-medium text-zinc-400 hover:bg-elevated hover:text-zinc-100 whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            className="inline-flex h-7 items-center rounded-md px-1.5 sm:px-2 text-xs font-medium text-zinc-400 hover:bg-elevated hover:text-zinc-100 whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
           >
             Dashboard
           </Link>
@@ -1883,13 +1940,141 @@ export default function NocTvWallboardPage() {
         </div>
       </header>
 
+      {/* Compact Mobile/Tablet Quick Strip (< 1024px): Time Range + Preset Switcher */}
+      {isCompactTopbar && !authGateRequired && (
+        <div
+          data-testid="tv-mobile-quickbar"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-surface/80 px-2 py-1.5 overflow-x-auto"
+        >
+          <TimeRangePicker
+            compact
+            value={cfg.range}
+            customWindow={customWindow}
+            loading={seriesLoading}
+            onSelectPreset={(r) => handleSelectPresetRange(r as TvRange)}
+            onApplyCustom={handleApplyCustomWindow}
+            ariaLabel="TV Graph time range"
+            testId="tv-range-selector"
+          />
+
+          {presets.length > 0 && (
+            <div className="inline-flex items-center gap-1.5 rounded-md border border-border bg-canvas/80 px-2 h-7 max-w-[155px] shrink-0 focus-within:border-emerald-500">
+              <Bookmark className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+              <select
+                aria-label="Switch TV preset"
+                data-testid="tv-header-preset-select"
+                value={activePresetSlug ?? ""}
+                onChange={(e) => {
+                  const chosen = presets.find((p) => p.slug === e.target.value);
+                  if (chosen) applyTvPreset(chosen);
+                }}
+                className="min-w-0 flex-1 bg-transparent text-[11px] font-mono text-zinc-200 focus:outline-none truncate cursor-pointer"
+              >
+                <option value="" disabled className="bg-surface text-zinc-400">
+                  Presets...
+                </option>
+                {presets.map((p) => (
+                  <option key={p.id} value={p.slug} className="bg-surface text-zinc-100">
+                    {p.is_default ? `★ ${p.name}` : p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Fit-to-Screen or Vertical-Scroll Wallboard Body */}
       <main
         ref={mainRef}
-        className={`flex flex-1 min-h-0 flex-col gap-2 p-2.5 ${
-          effectiveFlow === "scroll" ? "overflow-y-auto" : "overflow-hidden"
+        className={`flex flex-1 min-h-0 flex-col gap-2 p-2 sm:p-2.5 ${
+          effectiveFlow === "scroll" || authGateRequired
+            ? "overflow-y-auto"
+            : "overflow-hidden"
         }`}
       >
+        {authGateRequired && !data ? (
+          <section
+            aria-label="TV Display authentication required"
+            data-testid="tv-auth-gate"
+            className="flex flex-1 items-center justify-center p-3"
+          >
+            <div className="w-full max-w-sm rounded-xl border border-border bg-surface p-5 shadow-2xl space-y-4">
+              <div className="flex items-center gap-3">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-cyan-500/40 bg-cyan-500/15 text-cyan-300">
+                  <Lock className="h-5 w-5" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <h2 className="text-sm font-bold text-zinc-100">
+                    NOC TV Display Protected
+                  </h2>
+                  <p className="text-xs text-zinc-400">
+                    {authGateDetail || "Kiosk key or admin session required."}
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={handleUnlockKiosk} className="space-y-2.5" noValidate>
+                <label
+                  htmlFor="tv-kiosk-key-input"
+                  className="block text-xs font-medium text-zinc-300"
+                >
+                  Kiosk Access Key
+                </label>
+                <div className="relative">
+                  <KeyRound
+                    className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-500"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="tv-kiosk-key-input"
+                    data-testid="tv-auth-kiosk-input"
+                    type="password"
+                    autoComplete="off"
+                    value={kioskInput}
+                    onChange={(e) => {
+                      setKioskInput(e.target.value);
+                      setKioskErr(null);
+                    }}
+                    placeholder="Enter kiosk key"
+                    className="w-full rounded-md border border-border bg-canvas pl-9 pr-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-500 focus:border-cyan-500 focus:outline-none"
+                  />
+                </div>
+                {kioskErr && (
+                  <p role="alert" className="text-xs text-rose-400">
+                    {kioskErr}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  data-testid="tv-auth-kiosk-submit"
+                  disabled={kioskBusy}
+                  aria-busy={kioskBusy}
+                  className="w-full rounded-md bg-cyan-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-cyan-400 disabled:opacity-60 transition-colors"
+                >
+                  {kioskBusy ? "Verifying..." : "Unlock TV Display"}
+                </button>
+              </form>
+
+              <div className="relative flex items-center">
+                <div className="flex-grow border-t border-border" />
+                <span className="mx-2 text-[10px] font-mono uppercase text-zinc-500">
+                  or
+                </span>
+                <div className="flex-grow border-t border-border" />
+              </div>
+
+              <Link
+                href="/login?next=/tv"
+                data-testid="tv-auth-login-link"
+                className="flex w-full items-center justify-center rounded-md border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
+              >
+                Sign in as Admin
+              </Link>
+            </div>
+          </section>
+        ) : (
+          <>
         {error && (
           <div
             role="alert"
@@ -2099,6 +2284,7 @@ export default function NocTvWallboardPage() {
                   onSelectProbe={handleSelectProbe}
                   onZoomTarget={handleOpenZoomTarget}
                   isHighlight
+                  isMobile={isMobile}
                 />
               ))}
             </div>
@@ -2203,6 +2389,7 @@ export default function NocTvWallboardPage() {
                           selectedProbeId={selectedProbeByTarget[item.target.id]}
                           onSelectProbe={handleSelectProbe}
                           onZoomTarget={handleOpenZoomTarget}
+                          isMobile={isMobile}
                         />
                       ))}
                     </div>
@@ -2256,6 +2443,7 @@ export default function NocTvWallboardPage() {
                           selectedProbeId={selectedProbeByTarget[item.target.id]}
                           onSelectProbe={handleSelectProbe}
                           onZoomTarget={handleOpenZoomTarget}
+                          isMobile={isMobile}
                         />
                       ))}
                     </div>
@@ -2302,12 +2490,15 @@ export default function NocTvWallboardPage() {
                   selectedProbeId={selectedProbeByTarget[item.target.id]}
                   onSelectProbe={handleSelectProbe}
                   onZoomTarget={handleOpenZoomTarget}
+                  isMobile={isMobile}
                 />
               ))}
             </section>
           );
         })()}
         </div>
+          </>
+        )}
       </main>
 
       {/* Compact Friendly Telemetry Legend Strip */}
@@ -2353,6 +2544,7 @@ export default function NocTvWallboardPage() {
         return (
           <TargetZoomModal
             mode="tv"
+            isAdmin={isAdmin}
             target={zTarget}
             groupName={zTarget.group_id ? groupMap.get(zTarget.group_id) : null}
             cells={data.cells}

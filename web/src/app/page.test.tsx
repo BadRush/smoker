@@ -368,4 +368,41 @@ describe("MatrixWallPage (Dashboard)", () => {
     expect(screen.queryByTestId("tv-zoom-modal")).not.toBeInTheDocument();
     expect(window.location.search).toBe("");
   });
+
+  it("auto-defaults to 1-column Charts Grid with collapsible filters on mobile viewports (< 640px)", async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true, writable: true });
+    Object.defineProperty(window, "innerHeight", { value: 844, configurable: true, writable: true });
+
+    try {
+      const user = userEvent.setup();
+      render(<MatrixWallPage />);
+
+      // Defaults straight into Charts Grid (1-column cards) on mobile phones
+      const cards = await screen.findAllByTestId("grid-target-card");
+      expect(cards).toHaveLength(2);
+      const grids = screen.getAllByTestId("dash-section-grid");
+      expect(grids[0].className).toContain("grid-cols-1");
+
+      // Secondary filters start collapsed behind Filters button on mobile
+      const filterToggle = screen.getByTestId("dash-mobile-filters-btn");
+      expect(filterToggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("dash-probe-filter")).not.toBeInTheDocument();
+
+      // Expanding Filters reveals probe/protocol filters and updates active badge
+      await user.click(filterToggle);
+      expect(filterToggle).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByTestId("dash-probe-filter")).toBeInTheDocument();
+      await user.click(screen.getByTestId("dash-proto-dns"));
+      expect(filterToggle).toHaveTextContent("1");
+
+      // User can still toggle to Matrix table on mobile
+      await user.click(screen.getByRole("button", { name: /matrix/i }));
+      expect(screen.getByRole("table")).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: origW, configurable: true, writable: true });
+      Object.defineProperty(window, "innerHeight", { value: origH, configurable: true, writable: true });
+    }
+  });
 });

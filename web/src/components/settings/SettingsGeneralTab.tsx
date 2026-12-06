@@ -19,6 +19,13 @@ const PRESET_TIMEZONES = [
 
 const PRESET_TZ_VALUES = new Set(PRESET_TIMEZONES.map((z) => z.value));
 
+const SHARE_TTL_OPTIONS = [
+  { value: 24, label: "24 Hours" },
+  { value: 168, label: "7 Days (Default)" },
+  { value: 720, label: "30 Days" },
+  { value: 0, label: "Never Expires" },
+];
+
 export interface SettingsGeneralTabProps {
   settings: SystemSettings | null;
   onSettingsUpdated: (next: SystemSettings) => void;
@@ -34,6 +41,8 @@ export function SettingsGeneralTab({
 }: SettingsGeneralTabProps) {
   const [brandName, setBrandName] = useState("");
   const [publicBaseUrl, setPublicBaseUrl] = useState("");
+  const [alertLinkMode, setAlertLinkMode] = useState<"share" | "dashboard">("share");
+  const [shareLinkTTLHours, setShareLinkTTLHours] = useState<number>(168);
   const [tzMode, setTzMode] = useState<string>("");
   const [customTz, setCustomTz] = useState("");
   const [rawDays, setRawDays] = useState(14);
@@ -48,6 +57,14 @@ export function SettingsGeneralTab({
     if (!settings) return;
     setBrandName((settings.brand_name ?? "").trim());
     setPublicBaseUrl((settings.public_base_url ?? "").trim());
+    setAlertLinkMode(
+      settings.alert_link_mode === "dashboard" ? "dashboard" : "share"
+    );
+    setShareLinkTTLHours(
+      typeof settings.share_link_ttl_hours === "number"
+        ? settings.share_link_ttl_hours
+        : 168
+    );
     const storedTz = (settings.alert_timezone ?? "").trim();
     if (PRESET_TZ_VALUES.has(storedTz)) {
       setTzMode(storedTz);
@@ -80,6 +97,8 @@ export function SettingsGeneralTab({
         body: JSON.stringify({
           brand_name: cleanBrand,
           public_base_url: publicBaseUrl.trim(),
+          alert_link_mode: alertLinkMode,
+          share_link_ttl_hours: Number(shareLinkTTLHours),
           alert_timezone: resolvedTzInput,
           raw_retention_days: Number(rawDays),
           agg_retention_days: Number(aggDays),
@@ -258,6 +277,71 @@ export function SettingsGeneralTab({
             <p className="mt-1 text-[11px] text-zinc-400">
               Effective:{" "}
               <span className="font-mono text-zinc-200">{effectiveTimezone}</span>
+            </p>
+          </div>
+        </div>
+
+        {/* Telegram Graph Link Mode & Share TTL */}
+        <div className="grid gap-4 border-t border-border/70 pt-4 sm:grid-cols-2">
+          <div>
+            <label
+              htmlFor="alert-link-mode"
+              className="mb-1 block text-xs font-medium text-zinc-300"
+            >
+              Telegram Graph Link Mode
+            </label>
+            <select
+              id="alert-link-mode"
+              data-testid="alert-link-mode-select"
+              value={alertLinkMode}
+              onChange={(e) =>
+                setAlertLinkMode(
+                  e.target.value === "dashboard" ? "dashboard" : "share"
+                )
+              }
+              className="w-full rounded border border-border bg-canvas px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="share">
+                Isolated Read-Only Share (/share/...)
+              </option>
+              <option value="dashboard">
+                Admin Dashboard Deep Link (/?zoom=...)
+              </option>
+            </select>
+            <p className="mt-1 text-[11px] text-zinc-400">
+              {alertLinkMode === "share"
+                ? "Opens 1 isolated target graph read-only without login (Copy PNG enabled, manual MTR blocked)."
+                : "Redirects to Admin Dashboard zoom modal (requires admin login)."}
+            </p>
+          </div>
+
+          <div>
+            <label
+              htmlFor="share-link-ttl"
+              className="mb-1 block text-xs font-medium text-zinc-300"
+            >
+              Read-Only Share Link Expiration (TTL)
+            </label>
+            <select
+              id="share-link-ttl"
+              data-testid="share-link-ttl-select"
+              value={shareLinkTTLHours}
+              onChange={(e) => setShareLinkTTLHours(Number(e.target.value))}
+              className="w-full rounded border border-border bg-canvas px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+            >
+              {SHARE_TTL_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+              {!SHARE_TTL_OPTIONS.some((o) => o.value === shareLinkTTLHours) && (
+                <option value={shareLinkTTLHours}>
+                  Custom ({shareLinkTTLHours}h)
+                </option>
+              )}
+            </select>
+            <p className="mt-1 text-[11px] text-zinc-400">
+              Applies to both Telegram alert share links and manual Share Link copies.
             </p>
           </div>
         </div>

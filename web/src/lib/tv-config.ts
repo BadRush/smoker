@@ -668,7 +668,21 @@ const TARGET_GRAPH_RATIO = 7 / 3;
 const GRID_GAP_PX = 10;
 const CARD_CHROME_W = 18;
 const CARD_CHROME_H = 86;
+const MOBILE_CARD_CHROME_H = 114;
+const MOBILE_BREAKPOINT_PX = 640;
 const MIN_PANEL_H = 108;
+
+export function isMobileTvStage(stageWidth: number, stageHeight: number): {
+  isMobilePortrait: boolean;
+  isLandscapePhone: boolean;
+} {
+  const safeW = Math.max(320, Math.floor(stageWidth));
+  const safeH = Math.max(240, Math.floor(stageHeight));
+  return {
+    isMobilePortrait: safeW < MOBILE_BREAKPOINT_PX,
+    isLandscapePhone: safeW >= MOBILE_BREAKPOINT_PX && safeW < 920 && safeH < 500,
+  };
+}
 
 export function selectFocalProbeCell(
   cells: MatrixCell[],
@@ -699,6 +713,13 @@ export function resolveTvFlowMode(
   stageWidth: number,
   stageHeight: number
 ): "slides" | "scroll" {
+  const { isMobilePortrait, isLandscapePhone } = isMobileTvStage(
+    stageWidth,
+    stageHeight
+  );
+  if ((isMobilePortrait || isLandscapePhone) && cfg.layoutMode !== "single-row") {
+    return "scroll";
+  }
   if (cfg.flowMode === "slides" || cfg.flowMode === "scroll") {
     return cfg.flowMode;
   }
@@ -716,9 +737,17 @@ function resolveScrollPanelHeight(
   panelWidth: number,
   cols: number,
   safeW: number,
-  customChartH: number
+  customChartH: number,
+  isLandscapePhone = false
 ): number {
   if (customChartH > 0) return customChartH;
+  if (safeW < MOBILE_BREAKPOINT_PX) {
+    // Proportional ~2:1 landscape SmokePing canvas on smartphone screens (360-430px)
+    return Math.max(150, Math.min(182, Math.round(panelWidth / 2.05)));
+  }
+  if (isLandscapePhone) {
+    return Math.max(144, Math.min(172, Math.round(panelWidth / 2.15)));
+  }
   const ratio = cols === 1 && safeW >= 1000 ? 3.5 : 2.35;
   return Math.max(190, Math.min(310, Math.round(panelWidth / ratio)));
 }
@@ -737,10 +766,12 @@ export function computeBestFitGrid(input: {
   scrollMode?: boolean;
 }): TvGridLayout {
   const baseW = Math.max(320, Math.floor(input.width));
-  const safeW = input.widthSpec
-    ? resolveEffectivePixelWidth(input.widthSpec, baseW)
-    : baseW;
-  const safeH = Math.max(300, Math.floor(input.height));
+  const safeH = Math.max(240, Math.floor(input.height));
+  const { isMobilePortrait, isLandscapePhone } = isMobileTvStage(baseW, safeH);
+  const safeW =
+    isMobilePortrait || !input.widthSpec
+      ? baseW
+      : resolveEffectivePixelWidth(input.widthSpec, baseW);
   const isPortrait = input.orientation === "portrait" || safeH > safeW * 1.15;
   const layoutMode: LayoutPreset = input.layoutMode ?? "auto";
   const customChartH =
@@ -752,6 +783,60 @@ export function computeBestFitGrid(input: {
   const maxColsCap = isPortrait ? (safeW < 900 ? 1 : 2) : safeW >= 2400 ? 5 : 4;
   const itemLimit =
     input.maxItems && input.maxItems > 0 ? input.maxItems : undefined;
+
+  // Non-destructive runtime mobile override: never squish desktop multi-col/slides presets onto a phone screen
+  if (isMobilePortrait && layoutMode !== "single-row") {
+    const cardWidth = baseW;
+    const panelWidth = Math.max(200, cardWidth - CARD_CHROME_W);
+    const panelHeight = resolveScrollPanelHeight(panelWidth, 1, baseW, customChartH);
+    const cardHeight = panelHeight + MOBILE_CARD_CHROME_H;
+    const rows = Math.max(1, itemLimit ?? 1);
+    return {
+      cols: 1,
+      rows,
+      cardsPerPage: rows,
+      cardWidth,
+      cardHeight,
+      panelWidth,
+      panelHeight,
+      aspectRatio: Number((panelWidth / Math.max(1, panelHeight)).toFixed(2)),
+    };
+  }
+
+  // Landscape phone (e.g. 760x370 or 844x390): cap to max 2 comfortable scrollable columns
+  if (isLandscapePhone && layoutMode !== "single-row") {
+    const desiredCols =
+      layoutMode === "single-col"
+        ? 1
+        : layoutMode === "cols" && input.customCols && input.customCols > 0
+        ? Math.min(2, clampColumnCount(input.customCols, 2))
+        : safeW >= 680
+        ? 2
+        : 1;
+    const cols = itemLimit ? Math.min(desiredCols, itemLimit) : desiredCols;
+    const cardWidth =
+      cols === 1 ? safeW : Math.floor((safeW - GRID_GAP_PX * (cols - 1)) / cols);
+    const panelWidth = Math.max(200, cardWidth - CARD_CHROME_W);
+    const panelHeight = resolveScrollPanelHeight(
+      panelWidth,
+      cols,
+      safeW,
+      customChartH,
+      true
+    );
+    const cardHeight = panelHeight + CARD_CHROME_H;
+    const rows = Math.max(1, Math.ceil((itemLimit ?? cols) / cols));
+    return {
+      cols,
+      rows,
+      cardsPerPage: rows * cols,
+      cardWidth,
+      cardHeight,
+      panelWidth,
+      panelHeight,
+      aspectRatio: Number((panelWidth / Math.max(1, panelHeight)).toFixed(2)),
+    };
+  }
 
   if (layoutMode === "single-col") {
     const cardWidth = safeW;

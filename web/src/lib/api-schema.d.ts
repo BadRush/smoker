@@ -390,6 +390,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/share/series": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getShareSeries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/share/mtr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listShareMTR"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{id}/share-link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["createTargetShareLink"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/targets/{id}/simulate": {
         parameters: {
             query?: never;
@@ -921,6 +969,9 @@ export interface components {
             effective_public_base_url?: string;
             alert_timezone?: string;
             effective_alert_timezone?: string;
+            /** @enum {string} */
+            alert_link_mode?: "share" | "dashboard";
+            share_link_ttl_hours?: number;
             default_confirm_critical_sec?: number;
             default_confirm_warn_sec?: number;
             default_recover_sec?: number;
@@ -938,6 +989,9 @@ export interface components {
             alerting_enabled?: boolean;
             public_base_url?: string;
             alert_timezone?: string;
+            /** @enum {string} */
+            alert_link_mode?: "share" | "dashboard";
+            share_link_ttl_hours?: number;
             default_confirm_critical_sec?: number;
             default_confirm_warn_sec?: number;
             default_recover_sec?: number;
@@ -948,6 +1002,43 @@ export interface components {
         SeedResult: {
             groups_created: number;
             targets_created: number;
+        };
+        ShareTarget: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            host: string;
+            probe_type: string;
+            port_or_path: string;
+            interval_sec: number;
+            latency_warn_ms: number;
+            probe_latency_overrides: {
+                [key: string]: number;
+            };
+        };
+        ShareDefaultWindow: {
+            from_sec: number;
+            to_sec: number;
+        };
+        ShareSeriesResponse: {
+            target: components["schemas"]["ShareTarget"];
+            range: string;
+            bucket_sec: number;
+            from_unix?: number;
+            to_unix?: number;
+            series: components["schemas"]["ProbeSeries"][];
+            default_window?: components["schemas"]["ShareDefaultWindow"];
+            /** Format: date-time */
+            expires_at?: string;
+            brand_name: string;
+            is_admin: boolean;
+        };
+        ShareLinkResponse: {
+            token: string;
+            path: string;
+            url: string;
+            /** Format: date-time */
+            expires_at?: string | null;
         };
     };
     responses: never;
@@ -1748,6 +1839,100 @@ export interface operations {
                     "application/json": {
                         request_ids: string[];
                     };
+                };
+            };
+        };
+    };
+    getShareSeries: {
+        parameters: {
+            query?: {
+                range?: "5m" | "15m" | "1h" | "3h" | "6h" | "12h" | "24h" | "3d" | "7d" | "30d" | "1y";
+                from?: string;
+                to?: string;
+            };
+            header: {
+                "X-Share-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Isolated single-target read-only series response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShareSeriesResponse"];
+                };
+            };
+            /** @description Invalid or expired share token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listShareMTR: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header: {
+                "X-Share-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read-only historical MTR snapshots for the shared target */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MTRSnapshot"][];
+                };
+            };
+            /** @description Invalid or expired share token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    createTargetShareLink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    ttl_hours?: number;
+                    from_sec?: number;
+                    to_sec?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Signed isolated share link */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShareLinkResponse"];
                 };
             };
         };

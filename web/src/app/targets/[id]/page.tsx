@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { ArrowLeft, Pencil, RefreshCw, ServerCrash } from "lucide-react";
+import { ArrowLeft, Check, Link2, Pencil, RefreshCw, ServerCrash } from "lucide-react";
 import { NocShell } from "@/components/layout/NocShell";
 import { SmokeChartPanel } from "@/components/charts/SmokeChartPanel";
 import { TimeRangePicker } from "@/components/charts/TimeRangePicker";
@@ -14,6 +14,7 @@ import {
   type MTRSnapshot,
   type TargetSeriesResponse,
 } from "@/lib/api";
+import { copyTextToClipboard, createTargetShareUrl } from "@/lib/share-link";
 import {
   appendLiveTick,
   rangeKeyToSeconds,
@@ -57,6 +58,7 @@ export default function TargetDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [runningMtr, setRunningMtr] = useState(false);
   const [mtrError, setMtrError] = useState<string | null>(null);
+  const [shareState, setShareState] = useState<"idle" | "copying" | "copied" | "error">("idle");
 
   const mtrTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const detailReqSeqRef = useRef(0);
@@ -301,11 +303,24 @@ export default function TargetDetailPage() {
     }
   }
 
+  async function handleCopyShareLink() {
+    setShareState("copying");
+    try {
+      const { url } = await createTargetShareUrl(targetId, customWindow);
+      await copyTextToClipboard(url);
+      setShareState("copied");
+      setTimeout(() => setShareState("idle"), 2000);
+    } catch {
+      setShareState("error");
+      setTimeout(() => setShareState("idle"), 2500);
+    }
+  }
+
   return (
     <NocShell wsState={wsState}>
-      <div className="space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+      <div className="space-y-4 sm:space-y-6">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <Link
               href="/"
               className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-elevated text-zinc-300 hover:text-white"
@@ -314,12 +329,12 @@ export default function TargetDetailPage() {
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
             </Link>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="truncate text-xl font-bold text-zinc-50">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                <h1 className="truncate text-lg sm:text-xl font-bold text-zinc-50">
                   {data?.target.name ?? "Target Telemetry"}
                 </h1>
                 {data?.target && (
-                  <span className="rounded border border-border bg-elevated px-2 py-0.5 text-xs font-mono uppercase text-emerald-400">
+                  <span className="rounded border border-border bg-elevated px-2 py-0.5 text-[11px] sm:text-xs font-mono uppercase text-emerald-400">
                     {data.target.probe_type} · {data.target.interval_sec}s
                   </span>
                 )}
@@ -342,7 +357,7 @@ export default function TargetDetailPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:flex-wrap sm:gap-2 overflow-x-auto sm:overflow-visible pb-0.5 sm:pb-0">
             <TimeRangePicker
               value={rangeKey}
               customWindow={customWindow}
@@ -354,21 +369,47 @@ export default function TargetDetailPage() {
               testId="target-detail-range-selector"
             />
 
+            <button
+              type="button"
+              data-testid="target-detail-share-link-btn"
+              disabled={shareState === "copying"}
+              onClick={() => void handleCopyShareLink()}
+              title="Generate and copy an isolated read-only share link for this target"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-emerald-500/45 bg-emerald-500/10 px-2.5 sm:px-3 py-1.5 text-xs font-mono font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-60 whitespace-nowrap"
+            >
+              {shareState === "copied" ? (
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>
+                {shareState === "copied"
+                  ? "Link Copied"
+                  : shareState === "error"
+                  ? "Share Failed"
+                  : shareState === "copying"
+                  ? "Sharing..."
+                  : "Share Link"}
+              </span>
+            </button>
+
             <Link
               href={`/targets?edit=${targetId}`}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-elevated px-2.5 sm:px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600 whitespace-nowrap"
             >
               <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Edit Target</span>
+              <span className="hidden sm:inline">Edit Target</span>
+              <span className="sm:hidden">Edit</span>
             </Link>
 
             <button
               type="button"
               onClick={() => void loadDetail()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600"
+              aria-label="Reload target telemetry"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-elevated px-2.5 sm:px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600 whitespace-nowrap"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Reload</span>
+              <span className="hidden sm:inline">Reload</span>
             </button>
           </div>
         </div>

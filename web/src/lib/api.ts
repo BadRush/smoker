@@ -26,17 +26,23 @@ export type SystemSettingsInput = components["schemas"]["SystemSettingsInput"];
 export type SessionInfo = components["schemas"]["SessionInfo"];
 export type TVPreset = components["schemas"]["TVPreset"];
 export type TVPresetInput = components["schemas"]["TVPresetInput"];
+export type ShareTarget = components["schemas"]["ShareTarget"];
+export type ShareDefaultWindow = components["schemas"]["ShareDefaultWindow"];
+export type ShareSeriesResponse = components["schemas"]["ShareSeriesResponse"];
+export type ShareLinkResponse = components["schemas"]["ShareLinkResponse"];
 
 export class ApiError extends Error {
   status: number;
   detail: string;
   requestId?: string;
+  code?: string;
 
-  constructor(status: number, detail: string, requestId?: string) {
+  constructor(status: number, detail: string, requestId?: string, code?: string) {
     super(detail);
     this.status = status;
     this.detail = detail;
     this.requestId = requestId;
+    this.code = code;
   }
 }
 
@@ -81,7 +87,11 @@ export async function apiRequest<T>(
         : `HTTP ${res.status}`;
     const reqId =
       typeof parsed.request_id === "string" ? parsed.request_id : undefined;
-    throw new ApiError(res.status, detail, reqId);
+    const rawType = typeof parsed.type === "string" ? parsed.type : undefined;
+    const code = rawType?.startsWith("urn:smoker:error:")
+      ? rawType.slice("urn:smoker:error:".length)
+      : rawType;
+    throw new ApiError(res.status, detail, reqId, code);
   }
 
   return parsed as T;

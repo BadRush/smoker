@@ -1822,4 +1822,158 @@ func TestGroupDefaultChannelRoutingAndLiveSettings(t *testing.T) {
 	}
 }
 
+func TestEvaluatorShareLinkGenerationForFiringResolvedAndDashboardMode(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	now := t0
+	aesKey := auth.DeriveAESKey("0123456789abcdef0123456789abcdef")
+	jwtSecret := "test-evaluator-share-signing-secret"
+	enc, _ := auth.EncryptAESGCM(aesKey, []byte(`{"bot_token":"b","chat_id":"-10099"}`))
+
+	var sentMu sync.Mutex
+	var sentTexts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sentMu.Lock()
+		sentTexts = append(sentTexts, body.Text)
+		sentMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":77}}`))
+	}))
+	defer srv.Close()
+
+	p1, t1, r1, chID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	store := &fakeAlertStore{
+		probes: []db.Probe{{ID: p1, Name: "POP-JKT", Status: "online"}},
+		targets: []db.Target{{
+			ID: t1, Name: "Core-Link", Host: "1.1.1.1", ProbeType: "icmp",
+			IntervalSec: 1, Enabled: true, AlertsEnabled: true, AssignAllProbes: true,
+		}},
+		rules: []db.AlertRule{{
+			ID: r1, Name: "Core Loss", TargetID: &t1, Metric: "loss_pct",
+			ThresholdValue: 10, DurationSec: 10, QuorumMinProbes: 1,
+			CooldownSec: 600, ConfirmSec: 1, RecoverSec: 1, Enabled: true,
+			ChannelIDs: []uuid.UUID{chID},
+		}},
+		channels: []db.AlertChannel{{
+			ID: chID, Type: "telegram", Name: "NOC", ConfigEncrypted: enc, Enabled: true, SeverityFilter: "all",
+		}},
+		settings: &db.SystemSettings{
+			AlertingEnabled:   true,
+			PublicBaseURL:     "https://smoker.noc.test",
+			AlertLinkMode:     "share",
+			ShareLinkTTLHours: 24,
+			UpdatedAt:         t0,
+		},
+	}
+
+	cache := ingest.NewRollingCache(5 * time.Minute)
+	addLoss := func(ts time.Time) {
+		for i := 0; i < 4; i++ {
+			cache.Add(p1, t1, ts.Add(-time.Duration(i)*time.Second), nil, 0, true, ts)
+		}
+	}
+	addOK := func(ts time.Time) {
+		rtt := int32(12000)
+		for i := 0; i < 12; i++ {
+			cache.Add(p1, t1, ts.Add(-time.Duration(i)*time.Second), &rtt, 0, false, ts)
+		}
+	}
+
+	ev := NewEvaluator(store, cache, nil, NewNotifierWithHTTP(srv.Client(), srv.URL), aesKey, func() time.Time { return now })
+	ev.SetSyncDispatch(true)
+	ev.SetShareSigningSecret(jwtSecret)
+
+	// 1. Trigger FIRING alert -> must contain /share/<token> with live default (no from/to) & 24h TTL
+	addLoss(now)
+	_ = ev.EvaluateOnce(context.Background())
+	now = t0.Add(2 * time.Second)
+	addLoss(now)
+	_ = ev.EvaluateOnce(context.Background())
+
+	sentMu.Lock()
+	if len(sentTexts) != 1 {
+		t.Fatalf("expected 1 FIRING alert, got %d", len(sentTexts))
+	}
+	firingText := sentTexts[0]
+	sentMu.Unlock()
+
+	extractShareToken := func(htmlText string) string {
+		prefix := `href="https://smoker.noc.test/share/`
+		idx := strings.Index(htmlText, prefix)
+		if idx < 0 {
+			return ""
+		}
+		rest := htmlText[idx+len(prefix):]
+		end := strings.Index(rest, `"`)
+		if end < 0 {
+			return ""
+		}
+		return rest[:end]
+	}
+
+	firingTok := extractShareToken(firingText)
+	if firingTok == "" {
+		t.Fatalf("expected /share/<token> link in FIRING alert:\n%s", firingText)
+	}
+	firingClaims, err := auth.VerifyShareToken(jwtSecret, firingTok, now)
+	if err != nil {
+		t.Fatalf("VerifyShareToken(firing) failed: %v", err)
+	}
+	if firingClaims.TargetID != t1 || firingClaims.FromSec != 0 || firingClaims.ToSec != 0 {
+		t.Fatalf("unexpected firing share claims: %+v", firingClaims)
+	}
+	wantExp := now.Add(24 * time.Hour).Unix()
+	if firingClaims.ExpiresAt != wantExp {
+		t.Fatalf("firing ExpiresAt = %d, want %d", firingClaims.ExpiresAt, wantExp)
+	}
+
+	// 2. Recover -> RESOLVED alert must encode incident window (StartedAt - 15m .. ResolvedAt + 15m)
+	now = t0.Add(20 * time.Second)
+	addOK(now)
+	_ = ev.EvaluateOnce(context.Background())
+	now = t0.Add(22 * time.Second)
+	addOK(now)
+	_ = ev.EvaluateOnce(context.Background())
+
+	sentMu.Lock()
+	if len(sentTexts) != 2 {
+		t.Fatalf("expected 2 alerts (FIRING+RESOLVED), got %d", len(sentTexts))
+	}
+	resolvedText := sentTexts[1]
+	sentMu.Unlock()
+
+	resolvedTok := extractShareToken(resolvedText)
+	if resolvedTok == "" {
+		t.Fatalf("expected /share/<token> link in RESOLVED alert:\n%s", resolvedText)
+	}
+	resolvedClaims, err := auth.VerifyShareToken(jwtSecret, resolvedTok, now)
+	if err != nil {
+		t.Fatalf("VerifyShareToken(resolved) failed: %v", err)
+	}
+	if resolvedClaims.TargetID != t1 || resolvedClaims.FromSec == 0 || resolvedClaims.ToSec <= resolvedClaims.FromSec {
+		t.Fatalf("expected incident window bounds in RESOLVED share token, got %+v", resolvedClaims)
+	}
+
+	// 3. Switch settings to dashboard mode -> falls back to /?zoom=<id>
+	store.settings.AlertLinkMode = "dashboard"
+	now = t0.Add(60 * time.Second)
+	addLoss(now)
+	_ = ev.EvaluateOnce(context.Background())
+	now = t0.Add(62 * time.Second)
+	addLoss(now)
+	_ = ev.EvaluateOnce(context.Background())
+
+	sentMu.Lock()
+	defer sentMu.Unlock()
+	if len(sentTexts) != 3 {
+		t.Fatalf("expected 3rd alert in dashboard mode, got %d", len(sentTexts))
+	}
+	if !strings.Contains(sentTexts[2], `href="https://smoker.noc.test/?zoom=`+t1.String()+`"`) {
+		t.Fatalf("expected legacy /?zoom= link in dashboard mode:\n%s", sentTexts[2])
+	}
+}
+
 

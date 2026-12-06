@@ -128,8 +128,25 @@ export const SmokeChartPanel = forwardRef<
   },
   ref
 ) {
+  const [isNarrow, setIsNarrow] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.innerWidth > 0 && window.innerWidth < 640;
+  });
+  const isNarrowRef = useRef(isNarrow);
+  isNarrowRef.current = isNarrow;
+
   const effectiveFillHeight = fillHeight || (fixedHeight !== undefined && fixedHeight > 0);
-  const defaultHeight = compact ? (effectiveFillHeight ? 96 : 132) : 210;
+  const defaultHeight = isNarrow
+    ? compact
+      ? effectiveFillHeight
+        ? 96
+        : 162
+      : 196
+    : compact
+    ? effectiveFillHeight
+      ? 96
+      : 132
+    : 210;
   const shouldShowMeta = showThresholdMeta ?? !compact;
   const effectiveWarnMs = warnMs ?? series.warn_ms ?? null;
   const effectiveBaselineMs = baselineMs ?? series.baseline_ms ?? null;
@@ -319,20 +336,38 @@ export const SmokeChartPanel = forwardRef<
       const targetEl = containerRef.current;
       const sync = UPlot.sync(syncKey);
 
+      const narrow = isNarrowRef.current;
       const measureHeight = (rectH?: number) => {
         if (!effectiveFillHeight) return defaultHeight;
         const raw = rectH ?? targetEl.clientHeight;
         return Math.max(72, Math.floor(raw > 20 ? raw : defaultHeight));
       };
 
-      const initW = Math.max(targetEl.clientWidth, compact ? 220 : 300);
+      const measuredW = targetEl.clientWidth;
+      const initW =
+        measuredW > 0
+          ? Math.max(180, measuredW)
+          : compact
+          ? 220
+          : 300;
       const initH = measureHeight();
       sizeRef.current = { w: initW, h: initH };
+
+      const useSlimAxes = narrow;
+      const xAxisSize = useSlimAxes ? 30 : compact ? 34 : 38;
+      const xAxisSpace = useSlimAxes ? 58 : compact ? 52 : 64;
+      const yAxisSize = useSlimAxes ? 40 : compact ? 56 : 64;
+      const lossAxisSize = useSlimAxes ? 28 : compact ? 36 : 44;
+      const axisFont = useSlimAxes
+        ? "9.5px JetBrains Mono, monospace"
+        : compact
+        ? "10px JetBrains Mono, monospace"
+        : "11px JetBrains Mono, monospace";
 
       const opts: uPlot.Options = {
         width: initW,
         height: initH,
-        padding: [10, compact ? 4 : 6, 0, 6],
+        padding: useSlimAxes ? [8, 4, 0, 4] : [10, compact ? 4 : 6, 0, 6],
         legend: { show: false },
         cursor: {
           sync: compact
@@ -356,7 +391,10 @@ export const SmokeChartPanel = forwardRef<
                 setSeries: true,
                 scales: ["x", null],
               },
-          drag: { x: true, y: false, dist: 6 },
+          drag:
+            compact && useSlimAxes
+              ? { x: false, y: false, dist: 8 }
+              : { x: true, y: false, dist: 6 },
           bind: {
             dblclick: () => null,
           },
@@ -446,41 +484,42 @@ export const SmokeChartPanel = forwardRef<
         axes: [
           {
             stroke: "#71717a",
-            size: compact ? 34 : 38,
-            gap: 4,
-            space: compact ? 52 : 64,
+            size: xAxisSize,
+            gap: useSlimAxes ? 3 : 4,
+            space: xAxisSpace,
             grid: { stroke: "rgba(39, 39, 42, 0.7)", width: 1 },
             ticks: { stroke: "#27272a", width: 1, size: 4 },
-            font: compact
-              ? "10px JetBrains Mono, monospace"
-              : "11px JetBrains Mono, monospace",
+            font: axisFont,
             values: (_u, splits) => formatAxisTicks24(splits),
           },
           {
             stroke: "#71717a",
-            size: compact ? 56 : 64,
-            gap: 4,
+            size: yAxisSize,
+            gap: useSlimAxes ? 3 : 4,
             grid: { stroke: "rgba(39, 39, 42, 0.7)", width: 1 },
             ticks: { stroke: "#27272a", width: 1, size: 4 },
-            font: compact
-              ? "10px JetBrains Mono, monospace"
-              : "11px JetBrains Mono, monospace",
-            values: (_u, vals) => vals.map((v) => `${v.toFixed(v < 10 ? 1 : 0)}ms`),
+            font: axisFont,
+            values: (_u, vals) =>
+              vals.map((v) =>
+                useSlimAxes
+                  ? v === 0
+                    ? "0"
+                    : `${v.toFixed(v < 10 ? 1 : 0)}ms`
+                  : `${v.toFixed(v < 10 ? 1 : 0)}ms`
+              ),
           },
           {
             scale: "loss",
             side: 1,
-            stroke: compact ? "#71717a" : "#a1a1aa",
-            size: compact ? 36 : 44,
-            gap: 4,
-            space: compact ? 16 : 24,
-            incrs: compact ? [50, 100] : [25, 50, 100],
+            stroke: compact || useSlimAxes ? "#71717a" : "#a1a1aa",
+            size: lossAxisSize,
+            gap: useSlimAxes ? 3 : 4,
+            space: compact || useSlimAxes ? 16 : 24,
+            incrs: compact || useSlimAxes ? [50, 100] : [25, 50, 100],
             grid: { show: false },
             ticks: { stroke: "#27272a", width: 1, size: 4 },
-            font: compact
-              ? "10px JetBrains Mono, monospace"
-              : "11px JetBrains Mono, monospace",
-            splits: () => getLossAxisSplits(compact),
+            font: axisFont,
+            splits: () => getLossAxisSplits(compact || useSlimAxes),
             values: (_u, vals) => vals.map((v) => `${v}%`),
           },
         ],
@@ -547,6 +586,17 @@ export const SmokeChartPanel = forwardRef<
           for (const entry of entries) {
             const w = Math.floor(entry.contentRect.width);
             const h = measureHeight(entry.contentRect.height);
+            if (w > 100) {
+              const curNarrow = isNarrowRef.current;
+              if (!curNarrow && w < 450) {
+                setIsNarrow(true);
+                return;
+              }
+              if (curNarrow && w >= 475) {
+                setIsNarrow(false);
+                return;
+              }
+            }
             if (
               w > 100 &&
               plotRef.current &&
@@ -573,13 +623,210 @@ export const SmokeChartPanel = forwardRef<
       setIsZoomed(false);
       setZoomedXRange(null);
     };
-  }, [hasData, syncKey, defaultHeight, compact, effectiveFillHeight]);
+  }, [hasData, syncKey, defaultHeight, compact, effectiveFillHeight, isNarrow]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => {
+      const el = containerRef.current;
+      const w = el && el.clientWidth > 100 ? el.clientWidth : window.innerWidth;
+      if (!isNarrowRef.current && w < 450) {
+        setIsNarrow(true);
+      } else if (isNarrowRef.current && w >= 640 && (!el || el.clientWidth === 0 || el.clientWidth >= 475)) {
+        setIsNarrow(false);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Touch interaction for detail/zoom charts (!compact):
+  // - 1-finger tap or horizontal scrub inspects live POINT readout while preserving vertical scroll
+  // - 2-finger pinch zooms the X time axis smoothly and reveals Reset Zoom
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !hasData || compact) return;
+
+    type TouchGesture =
+      | { kind: "none" }
+      | { kind: "single"; startX: number; startY: number; mode: "pending" | "scrub" | "scroll" }
+      | {
+          kind: "pinch";
+          initDist: number;
+          anchorRatio: number;
+          initMin: number;
+          initMax: number;
+          canonMin: number;
+          canonMax: number;
+        };
+
+    let gesture: TouchGesture = { kind: "none" };
+
+    const getPlotHorizontalBounds = () => {
+      const rect = el.getBoundingClientRect();
+      const plot = plotRef.current;
+      const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+      const bbox = (plot as unknown as { bbox?: { left?: number; width?: number } })?.bbox;
+      if (bbox && typeof bbox.width === "number" && bbox.width > 20) {
+        const left = (bbox.left ?? 0) / dpr;
+        const width = bbox.width / dpr;
+        return { rectLeft: rect.left, plotLeft: left, plotWidth: width };
+      }
+      const leftPad = isNarrowRef.current ? 44 : 68;
+      const rightPad = isNarrowRef.current ? 32 : 48;
+      const fallbackW = Math.max(40, (rect.width || sizeRef.current.w || 300) - leftPad - rightPad);
+      return { rectLeft: rect.left, plotLeft: leftPad, plotWidth: fallbackW };
+    };
+
+    const scrubAtClientX = (clientX: number) => {
+      const s = seriesRef.current;
+      const ts = s.timestamps;
+      if (!ts || ts.length === 0) return;
+      const plot = plotRef.current;
+      const { rectLeft, plotLeft, plotWidth } = getPlotHorizontalBounds();
+      const relX = clientX - rectLeft - plotLeft;
+      const clampedRel = Math.max(0, Math.min(plotWidth, relX));
+      const ratio = plotWidth > 0 ? clampedRel / plotWidth : 0;
+
+      const xMin = plot?.scales?.x?.min ?? ts[0];
+      const xMax = plot?.scales?.x?.max ?? ts[ts.length - 1];
+      const targetTs = xMin + ratio * Math.max(1, xMax - xMin);
+
+      // Binary search nearest timestamp index
+      let lo = 0;
+      let hi = ts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (ts[mid] < targetTs) lo = mid + 1;
+        else hi = mid;
+      }
+      let bestIdx = lo;
+      if (bestIdx > 0 && Math.abs(ts[bestIdx - 1] - targetTs) < Math.abs(ts[bestIdx] - targetTs)) {
+        bestIdx = bestIdx - 1;
+      }
+      setHoverIdx(bestIdx);
+      (plot as unknown as { setCursor?: (c: { left: number; top: number }) => void })?.setCursor?.({
+        left: clampedRel,
+        top: 10,
+      });
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        const midClientX = (t0.clientX + t1.clientX) / 2;
+        const { rectLeft, plotLeft, plotWidth } = getPlotHorizontalBounds();
+        const anchorRatio = Math.max(
+          0,
+          Math.min(1, (midClientX - rectLeft - plotLeft) / Math.max(1, plotWidth))
+        );
+        const canon = getCanonicalBounds();
+        const plot = plotRef.current;
+        const ts = seriesRef.current.timestamps;
+        const canonMin = canon ? canon[0] : ts[0] ?? 0;
+        const canonMax = canon ? canon[1] : ts[ts.length - 1] ?? canonMin + 60;
+        const initMin = plot?.scales?.x?.min ?? canonMin;
+        const initMax = plot?.scales?.x?.max ?? canonMax;
+        gesture = {
+          kind: "pinch",
+          initDist: Math.max(12, dist),
+          anchorRatio,
+          initMin,
+          initMax,
+          canonMin,
+          canonMax,
+        };
+        return;
+      }
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        gesture = {
+          kind: "single",
+          startX: t.clientX,
+          startY: t.clientY,
+          mode: "pending",
+        };
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (gesture.kind === "pinch" && e.touches.length === 2) {
+        e.preventDefault();
+        const plot = plotRef.current;
+        if (!plot) return;
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const curDist = Math.max(
+          12,
+          Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)
+        );
+        const scaleFactor = gesture.initDist / curDist;
+        const initSpan = Math.max(10, gesture.initMax - gesture.initMin);
+        const canonSpan = Math.max(10, gesture.canonMax - gesture.canonMin);
+        const minSpan = Math.min(canonSpan, Math.max(30, Math.round(canonSpan * 0.04)));
+        const nextSpan = Math.max(minSpan, Math.min(canonSpan, initSpan * scaleFactor));
+        const anchorTs = gesture.initMin + gesture.anchorRatio * initSpan;
+        let nextMin = anchorTs - gesture.anchorRatio * nextSpan;
+        let nextMax = nextMin + nextSpan;
+        if (nextMin < gesture.canonMin) {
+          nextMin = gesture.canonMin;
+          nextMax = Math.min(gesture.canonMax, nextMin + nextSpan);
+        }
+        if (nextMax > gesture.canonMax) {
+          nextMax = gesture.canonMax;
+          nextMin = Math.max(gesture.canonMin, nextMax - nextSpan);
+        }
+        const zoomed = nextMin > gesture.canonMin + 2 || nextMax < gesture.canonMax - 2;
+        updateZoomState(zoomed, zoomed ? [nextMin, nextMax] : null);
+        runProgrammaticScale(plot, () => {
+          plot.setScale?.("x", { min: nextMin, max: nextMax });
+        });
+        return;
+      }
+
+      if (gesture.kind === "single" && e.touches.length === 1) {
+        const t = e.touches[0];
+        const dx = Math.abs(t.clientX - gesture.startX);
+        const dy = Math.abs(t.clientY - gesture.startY);
+        if (gesture.mode === "pending" && (dx >= 6 || dy >= 6)) {
+          gesture.mode = dx >= dy ? "scrub" : "scroll";
+        }
+        if (gesture.mode === "scrub") {
+          e.preventDefault();
+          scrubAtClientX(t.clientX);
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (gesture.kind === "single" && gesture.mode === "pending" && e.changedTouches.length > 0) {
+        scrubAtClientX(e.changedTouches[0].clientX);
+      }
+      if (e.touches.length === 0) {
+        gesture = { kind: "none" };
+      }
+    };
+
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [hasData, compact, runProgrammaticScale]);
 
   useEffect(() => {
     const plot = plotRef.current;
     const el = containerRef.current;
     if (!plot || !el || !fixedHeight || fixedHeight <= 0) return;
-    const w = Math.max(el.clientWidth || sizeRef.current.w, compact ? 220 : 300);
+    const rawW = el.clientWidth || sizeRef.current.w;
+    const w = rawW > 0 ? Math.max(180, rawW) : compact ? 220 : 300;
     const measuredH = el.clientHeight > 20 ? el.clientHeight : Math.max(72, fixedHeight - 24);
     const h = Math.max(72, Math.floor(measuredH));
     if (w !== sizeRef.current.w || h !== sizeRef.current.h) {
@@ -702,7 +949,7 @@ export const SmokeChartPanel = forwardRef<
           ? "group flex flex-1 min-h-0 flex-col gap-1 overflow-hidden"
           : compact
           ? "group flex flex-col gap-1.5"
-          : "group rounded-lg border border-border bg-surface p-4 space-y-2.5"
+          : "group rounded-lg border border-border bg-surface p-2.5 sm:p-4 space-y-2 sm:space-y-2.5"
       }
     >
       {showTopActionBar && (
@@ -805,10 +1052,10 @@ export const SmokeChartPanel = forwardRef<
       <div
         className={
           effectiveFillHeight
-            ? "flex flex-1 min-h-0 flex-col rounded border border-border/40 bg-canvas/35 px-1.5 py-0.5 overflow-hidden"
+            ? "flex flex-1 min-h-0 flex-col rounded border border-border/40 bg-canvas/35 px-1 sm:px-1.5 py-0.5 overflow-hidden"
             : compact
-            ? "rounded border border-border/50 bg-canvas/40 px-2 py-1 overflow-hidden"
-            : "rounded-md border border-border/60 bg-canvas/40 p-2 overflow-hidden"
+            ? "rounded border border-border/50 bg-canvas/40 px-1 sm:px-2 py-0.5 sm:py-1 overflow-hidden"
+            : "rounded-md border border-border/60 bg-canvas/40 p-1 sm:p-2 overflow-hidden"
         }
       >
         {series.timestamps.length === 0 ? (
@@ -875,7 +1122,7 @@ export const SmokeChartPanel = forwardRef<
               if (!start) return;
               const dx = Math.abs((e.clientX ?? 0) - start.x);
               const dy = Math.abs((e.clientY ?? 0) - start.y);
-              if (dx >= 6 || dy >= 6) {
+              if (dx >= 8 || dy >= 8) {
                 suppressNextClickRef.current = true;
               }
             }}
@@ -885,7 +1132,7 @@ export const SmokeChartPanel = forwardRef<
               pointerDownPosRef.current = null;
               const dx = Math.abs(e.clientX - start.x);
               const dy = Math.abs(e.clientY - start.y);
-              if (dx >= 6 || dy >= 6) {
+              if (dx >= 8 || dy >= 8) {
                 suppressNextClickRef.current = true;
               }
             }}
@@ -897,7 +1144,7 @@ export const SmokeChartPanel = forwardRef<
               onZoomClick?.();
             }}
             style={effectiveFillHeight ? undefined : { minHeight: defaultHeight }}
-            className={`${
+            className={`touch-pan-y ${
               effectiveFillHeight ? "flex-1 min-h-[72px] w-full overflow-hidden" : "w-full"
             } ${onZoomClick ? "cursor-zoom-in" : "cursor-crosshair"}`}
           />
@@ -908,8 +1155,8 @@ export const SmokeChartPanel = forwardRef<
       <div
         className={
           compact
-            ? "flex h-[18px] shrink-0 items-center justify-between gap-2 border-t border-border/50 pt-0.5 text-[10px] sm:text-[11px] font-mono tabular-nums min-w-0"
-            : "flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-2 text-xs font-mono tabular-nums min-w-0"
+            ? "flex shrink-0 flex-col gap-1 sm:h-[18px] sm:flex-row sm:items-center sm:justify-between sm:gap-2 border-t border-border/50 pt-1 sm:pt-0.5 text-[11px] font-mono tabular-nums min-w-0"
+            : "flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3 border-t border-border/60 pt-2 text-xs font-mono tabular-nums min-w-0"
         }
       >
         <div className="min-w-0 flex-1 truncate text-zinc-400">
@@ -927,8 +1174,8 @@ export const SmokeChartPanel = forwardRef<
           data-testid={!compact ? "chart-summary-readouts" : undefined}
           className={
             compact
-              ? "flex min-w-0 shrink-0 items-center gap-2 overflow-hidden whitespace-nowrap"
-              : "flex flex-wrap items-center gap-x-3.5 gap-y-1"
+              ? "flex min-w-0 shrink-0 items-center justify-between sm:justify-end gap-2 overflow-hidden whitespace-nowrap"
+              : "grid grid-cols-3 gap-x-2 gap-y-1.5 sm:flex sm:flex-wrap sm:items-center sm:gap-x-3.5 sm:gap-y-1"
           }
         >
           {compact ? (
@@ -978,12 +1225,15 @@ export const SmokeChartPanel = forwardRef<
             </>
           ) : isHovering ? (
             <>
-              <span
+              <button
+                type="button"
                 data-testid="chart-readout-mode"
-                className="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0 text-[10px] font-mono font-semibold text-cyan-300"
+                onClick={() => setHoverIdx(null)}
+                title="Tap to clear point inspection"
+                className="col-span-3 sm:col-span-1 w-fit cursor-pointer rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0 text-[10px] font-mono font-semibold text-cyan-300"
               >
                 POINT
-              </span>
+              </button>
               <div title="Minimum RTT in hovered bucket">
                 <span className="text-zinc-400 mr-1 cursor-help">MIN</span>
                 <span className="text-zinc-200">{formatMs(displayReadout.min)}</span>
@@ -1031,16 +1281,18 @@ export const SmokeChartPanel = forwardRef<
             </>
           ) : (
             <>
-              <span
+              <button
+                type="button"
+                disabled
                 data-testid="chart-readout-mode"
-                className={`rounded border px-1.5 py-0 text-[10px] font-mono font-semibold ${
+                className={`col-span-3 sm:col-span-1 w-fit cursor-default rounded border px-1.5 py-0 text-[10px] font-mono font-semibold ${
                   isZoomed
                     ? "border-amber-500/45 bg-amber-500/15 text-amber-300"
                     : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
                 }`}
               >
                 {isZoomed ? "ZOOM" : "RANGE"}
-              </span>
+              </button>
               <div title="Best (minimum) observed RTT across active window">
                 <span className="text-zinc-400 mr-1 cursor-help">MIN</span>
                 <span className="text-zinc-200">{formatMs(windowSummary.bestMs)}</span>

@@ -510,39 +510,55 @@ func (h *Hub) sendFrame(pc *probeConn, msgType string, payload any) error {
 	}
 }
 
-// HandleLiveWS serves authenticated browser subscribers (/ws/live) and optional read-only TV wallboards (/ws/live?scope=tv).
+// HandleLiveWS serves authenticated browser subscribers (/ws/live), optional read-only TV wallboards (/ws/live?scope=tv),
+// and isolated single-target share links (/ws/live?scope=share&token=...).
 func (h *Hub) HandleLiveWS(w http.ResponseWriter, r *http.Request) {
-	isTVScope := r.URL.Query().Get("scope") == "tv"
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	isTVScope := scope == "tv"
+	isShareScope := scope == "share"
+
+	var shareTargetChannel string
 	authenticated := false
-	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil {
-		if _, err := auth.VerifySessionToken(h.jwtSecret, cookie.Value); err == nil {
-			authenticated = true
-		}
-	}
-	if !authenticated {
-		tvAuthorized := false
-		if isTVScope {
-			allowUnauth, kioskToken := h.tvSecuritySnapshot()
-			if allowUnauth {
-				if kioskToken != "" {
-					kioskCandidate := strings.TrimSpace(r.URL.Query().Get("key"))
-					if kioskCandidate == "" {
-						kioskCandidate = strings.TrimSpace(r.Header.Get("X-TV-Kiosk-Key"))
-					}
-					if kioskCandidate == "" {
-						if cookie, err := r.Cookie(auth.TVKioskCookieName); err == nil {
-							kioskCandidate = strings.TrimSpace(cookie.Value)
-						}
-					}
-					tvAuthorized = auth.VerifyTVKioskToken(kioskToken, kioskCandidate)
-				} else {
-					tvAuthorized = true
-				}
-			}
-		}
-		if !tvAuthorized {
+
+	if isShareScope {
+		tok := strings.TrimSpace(r.URL.Query().Get("token"))
+		claims, err := auth.VerifyShareToken(h.jwtSecret, tok, time.Now().UTC())
+		if err != nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+		shareTargetChannel = "target:" + claims.TargetID.String()
+	} else {
+		if cookie, err := r.Cookie(auth.SessionCookieName); err == nil {
+			if _, err := auth.VerifySessionToken(h.jwtSecret, cookie.Value); err == nil {
+				authenticated = true
+			}
+		}
+		if !authenticated {
+			tvAuthorized := false
+			if isTVScope {
+				allowUnauth, kioskToken := h.tvSecuritySnapshot()
+				if allowUnauth {
+					if kioskToken != "" {
+						kioskCandidate := strings.TrimSpace(r.URL.Query().Get("key"))
+						if kioskCandidate == "" {
+							kioskCandidate = strings.TrimSpace(r.Header.Get("X-TV-Kiosk-Key"))
+						}
+						if kioskCandidate == "" {
+							if cookie, err := r.Cookie(auth.TVKioskCookieName); err == nil {
+								kioskCandidate = strings.TrimSpace(cookie.Value)
+							}
+						}
+						tvAuthorized = auth.VerifyTVKioskToken(kioskToken, kioskCandidate)
+					} else {
+						tvAuthorized = true
+					}
+				}
+			}
+			if !tvAuthorized {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 	}
 
@@ -553,10 +569,15 @@ func (h *Hub) HandleLiveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	initialSubs := map[string]bool{"matrix": true}
+	if isShareScope {
+		initialSubs = map[string]bool{shareTargetChannel: true}
+	}
+
 	client := &uiClient{
 		conn: conn,
 		send: make(chan []byte, 64),
-		subs: map[string]bool{"matrix": true},
+		subs: initialSubs,
 	}
 
 	h.mu.Lock()
@@ -594,6 +615,10 @@ func (h *Hub) HandleLiveWS(w http.ResponseWriter, r *http.Request) {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
 			return
+		}
+		if isShareScope {
+			// Isolated share clients are strictly locked to their single signed target channel.
+			continue
 		}
 		var sub protocol.LiveSubscribe
 		if json.Unmarshal(data, &sub) == nil && sub.Channel != "" {

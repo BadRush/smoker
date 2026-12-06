@@ -153,6 +153,15 @@ export function NocShell({
               <span>Logout</span>
             </button>
 
+            <Link
+              href="/tv"
+              aria-label="Open TV Display"
+              className="md:hidden inline-flex h-9 items-center gap-1.5 rounded-md border border-border bg-elevated px-2.5 text-xs font-medium text-cyan-300 hover:border-cyan-500/50 hover:text-cyan-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
+              <Tv className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>TV</span>
+            </Link>
+
             <button
               type="button"
               onClick={() => setMobileOpen((prev) => !prev)}
@@ -210,7 +219,7 @@ export function NocShell({
 
       <main
         style={mainMaxWidth ? { maxWidth: mainMaxWidth } : undefined}
-        className={`mx-auto w-full flex-1 px-4 py-6 sm:px-6 ${
+        className={`mx-auto w-full flex-1 px-2.5 py-3 sm:px-6 sm:py-6 pb-safe ${
           mainMaxWidth ? "" : "max-w-[1600px]"
         }`}
       >
