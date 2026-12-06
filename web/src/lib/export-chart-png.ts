@@ -426,7 +426,11 @@ export async function exportSmokeChartPng({
   const capW = ctx.measureText(capturedLabel).width;
   ctx.fillText(capturedLabel, contentW - padX - capW, footerY);
 
-  const blob = await new Promise<Blob>((resolve, reject) => {
+  // Wrap canvas.toBlob in a Promise WITHOUT awaiting first so that
+  // navigator.clipboard.write() runs synchronously inside the user's click
+  // gesture. Awaiting before write() expires transient user activation in
+  // Safari and Firefox and causes NotAllowedError -> unwanted file download.
+  const blobPromise = new Promise<Blob>((resolve, reject) => {
     outCanvas.toBlob((b) => {
       if (b) resolve(b);
       else reject(new Error("PNG encoding failed"));
@@ -440,13 +444,27 @@ export async function exportSmokeChartPng({
     typeof ClipboardItem !== "undefined"
   ) {
     try {
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      await navigator.clipboard.write([
+        new ClipboardItem({ "image/png": blobPromise }),
+      ]);
       return "copied";
     } catch {
-      // Fallback to direct file download on insecure HTTP origins or permission denial
+      // Fallback retry for older Chromium/WebKit versions that require a
+      // concrete Blob rather than a Promise<Blob> in ClipboardItem.
+      try {
+        const resolvedBlob = await blobPromise;
+        await navigator.clipboard.write([
+          new ClipboardItem({ "image/png": resolvedBlob }),
+        ]);
+        return "copied";
+      } catch {
+        // Fallback to direct file download on insecure HTTP non-localhost
+        // origins (window.isSecureContext === false) or permission denial.
+      }
     }
   }
 
+  const blob = await blobPromise;
   const url = URL.createObjectURL(blob);
   try {
     const link = document.createElement("a");

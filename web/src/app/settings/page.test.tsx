@@ -416,6 +416,16 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
     expect(await screen.findByTestId("keyboard-shortcuts-modal")).toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(screen.queryByTestId("keyboard-shortcuts-modal")).not.toBeInTheDocument();
+
+    // NocShell omits STREAM LIVE badge and keeps unconditional border on every desktop nav link (zero tab shift)
+    expect(screen.queryByText(/STREAM LIVE/i)).not.toBeInTheDocument();
+    const navLinks = screen
+      .getByRole("navigation", { name: "Main navigation" })
+      .querySelectorAll("a");
+    expect(navLinks.length).toBeGreaterThanOrEqual(5);
+    for (const link of Array.from(navLinks)) {
+      expect(link.className).toContain("border");
+    }
   });
 
   it("Tab 2 (Notifications): saves Default Alert Policy, validates Telegram thread_id, and displays Safe Delete Channel dialog warning about exclusive rules", async () => {

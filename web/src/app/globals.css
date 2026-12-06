@@ -22,6 +22,14 @@ body {
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
+/* Reserve consistent vertical scrollbar lane on admin shell pages so switching
+   between tall (/ , /targets) and short (/probes, /alerts, /settings) views
+   never shifts centered headers or content horizontally (keeps /tv edge-to-edge). */
+html:has([data-noc-shell]) {
+  overflow-y: scroll;
+  scrollbar-gutter: stable;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
