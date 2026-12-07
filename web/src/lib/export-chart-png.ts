@@ -11,6 +11,7 @@ import {
   formatMs,
   formatZoomRangeBadge,
   getLossAxisSplits,
+  resolveGapThresholdSec,
   sliceSeriesToBounds,
   type ProbeSeriesInput,
   type SeriesEvidenceStats,
@@ -102,7 +103,8 @@ export function drawVectorSmokePlot(
   boxY: number,
   boxW: number,
   boxH: number,
-  warnMs?: number | null
+  warnMs?: number | null,
+  gapThresholdSec?: number | null
 ): SmokePlotBoxGeometry {
   const mLeft = 62;
   const mRight = 48;
@@ -201,6 +203,7 @@ export function drawVectorSmokePlot(
     toY,
     yMax,
     warnMs: effectiveWarn,
+    gapThresholdSec,
   });
 
   return { gLeft, gTop, gW, gH, gRight, gBottom };
@@ -241,6 +244,8 @@ export interface ExportChartOptions {
   targetHost?: string;
   rangeLabel?: string;
   warnMs?: number | null;
+  bucketSec?: number | null;
+  intervalSec?: number | null;
   brandName?: string | null;
   /** Active visible time bounds [minTs, maxTs] (drag-zoom or custom window) to slice plot & summary. */
   visibleBounds?: readonly [number, number] | null;
@@ -257,6 +262,8 @@ export async function exportSmokeChartPng({
   targetHost,
   rangeLabel,
   warnMs,
+  bucketSec,
+  intervalSec,
   brandName,
   visibleBounds,
   isZoomed = false,
@@ -344,6 +351,12 @@ export async function exportSmokeChartPng({
   ctx.fillStyle = "#090d14";
   ctx.fillRect(padX, headerH, plotW, plotH);
   if (effectiveSeries.timestamps.length > 0) {
+    const gapThresholdSec = resolveGapThresholdSec({
+      timestamps: effectiveSeries.timestamps,
+      bucketSec,
+      intervalSec,
+      rangeLabel,
+    });
     drawVectorSmokePlot(
       ctx,
       effectiveSeries,
@@ -351,7 +364,8 @@ export async function exportSmokeChartPng({
       headerH,
       plotW,
       plotH,
-      effectiveWarn
+      effectiveWarn,
+      gapThresholdSec
     );
   } else if (srcCanvas) {
     ctx.drawImage(srcCanvas, padX, headerH, plotW, plotH);

@@ -812,3 +812,91 @@ export function computeSeriesSummary(
     endTs: len > 0 ? targetSeries.timestamps[len - 1] : fallbackEnd,
   };
 }
+
+/** Maps a Smoker range preset label (e.g. "5m", "3h", "24h", "Live 5m") to its backend SQL bucket_sec. */
+export function rangeKeyToBucketSec(rangeLabel?: string | null): number {
+  if (!rangeLabel) return 0;
+  const clean = rangeLabel
+    .trim()
+    .toLowerCase()
+    .replace(/^live\s+/, "")
+    .replace(/\s+live$/, "");
+  switch (clean) {
+    case "5m":
+      return 1;
+    case "15m":
+      return 5;
+    case "1h":
+      return 15;
+    case "3h":
+      return 30;
+    case "6h":
+    case "12h":
+    case "24h":
+      return 60;
+    case "3d":
+    case "7d":
+      return 300;
+    case "30d":
+      return 3600;
+    case "1y":
+      return 21600;
+    default:
+      return 0;
+  }
+}
+
+/** Computes the median positive step (seconds) between consecutive timestamps in a series. */
+export function inferMedianStepSec(timestamps: readonly number[]): number {
+  if (!timestamps || timestamps.length < 2) return 0;
+  const diffs: number[] = [];
+  for (let i = 1; i < timestamps.length; i++) {
+    const dt = timestamps[i] - timestamps[i - 1];
+    if (Number.isFinite(dt) && dt > 0) {
+      diffs.push(dt);
+    }
+  }
+  if (diffs.length === 0) return 0;
+  diffs.sort((a, b) => a - b);
+  return diffs[Math.floor(diffs.length / 2)];
+}
+
+export interface GapThresholdOptions {
+  timestamps?: readonly number[];
+  bucketSec?: number | null;
+  intervalSec?: number | null;
+  rangeLabel?: string | null;
+}
+
+/**
+ * Resolves the time delta (in seconds) beyond which two adjacent timestamps are treated as a
+ * probe-offline / missing-data gap rather than a continuous trace:
+ *   max(bucketSec * 2.5, intervalSec * 3, 15)
+ * Falls back gracefully to rangeLabel bucket width and median observed step when bucketSec is omitted.
+ */
+export function resolveGapThresholdSec({
+  timestamps,
+  bucketSec,
+  intervalSec,
+  rangeLabel,
+}: GapThresholdOptions): number {
+  const explicitBucket =
+    typeof bucketSec === "number" && Number.isFinite(bucketSec) && bucketSec > 0
+      ? bucketSec
+      : 0;
+  const effInterval =
+    typeof intervalSec === "number" &&
+    Number.isFinite(intervalSec) &&
+    intervalSec > 0
+      ? intervalSec
+      : 0;
+
+  if (explicitBucket > 0) {
+    return Math.max(explicitBucket * 2.5, effInterval * 3, 15);
+  }
+
+  const labelBucket = rangeKeyToBucketSec(rangeLabel);
+  const medianStep = timestamps ? inferMedianStepSec(timestamps) : 0;
+  const fallbackStep = Math.max(labelBucket, effInterval, medianStep);
+  return Math.max(fallbackStep * 2.5, effInterval * 3, 15);
+}

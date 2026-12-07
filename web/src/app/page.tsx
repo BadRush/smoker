@@ -239,6 +239,7 @@ function DashboardGridTargetCard({
                 targetName={t.name}
                 targetHost={t.host}
                 rangeLabel="15m Live"
+                bucketSec={Math.max(10, t.interval_sec)}
                 intervalSec={t.interval_sec}
                 baselineMs={cell.baseline_ms ?? null}
                 warnMs={resolveEffectiveWarnMs({
@@ -1320,6 +1321,7 @@ export default function MatrixWallPage() {
                                   <MiniSparkline
                                     points={cell.sparkline ?? []}
                                     status={cell.status}
+                                    intervalSec={t.interval_sec}
                                     warnMs={resolveEffectiveWarnMs({
                                       cellWarnMs: cell.warn_ms,
                                       target: t,

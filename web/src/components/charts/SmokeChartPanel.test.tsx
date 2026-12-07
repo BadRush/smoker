@@ -45,17 +45,18 @@ const capturedOpts: Array<{
 }> = [];
 const mockPlotInstances: Array<{
   scales: { x: { min: number; max: number }; y: { min: number; max: number } };
-  cursor: { idx: number | null };
+  cursor: { idx: number | null; left?: number };
   series: Array<{ idxs?: [number, number] }>;
   data: [number[], Array<number | null>];
   opts: (typeof capturedOpts)[number];
+  posToVal: (pos: number, scaleKey: string) => number;
   simulateUserDragZoom: (min: number, max: number) => void;
 }> = [];
 
 vi.mock("uplot", () => {
   class FakeUPlot {
     scales = { x: { min: 0, max: 0 }, y: { min: 0, max: 100 } };
-    cursor: { idx: number | null } = { idx: null };
+    cursor: { idx: number | null; left?: number } = { idx: null };
     series: Array<{ idxs?: [number, number] }> = [{ idxs: [0, 0] }, {}];
     data: [number[], Array<number | null>] = [[], []];
     opts: (typeof capturedOpts)[number];
@@ -135,6 +136,13 @@ vi.mock("uplot", () => {
       this.queuedCommit = true;
       fn(this);
       this._commit();
+    }
+    posToVal(pos: number, scaleKey: string) {
+      if (scaleKey !== "x") return 0;
+      const w = this.opts.width ?? 400;
+      const min = this.scales.x.min;
+      const max = this.scales.x.max;
+      return min + (pos / Math.max(1, w)) * (max - min);
     }
     destroy() {}
     setData(data: [number[], Array<number | null>], resetScales?: boolean) {
@@ -756,7 +764,7 @@ describe("SmokeChartPanel", () => {
       const chartEl = container.querySelector(".touch-pan-y") as HTMLElement;
       expect(chartEl).toBeTruthy();
 
-      // 1-finger horizontal scrub updates readout to POINT mode
+      // 1-finger horizontal scrub in empty leading zone shows NO DATA; scrubbing over live data shows POINT
       fireEvent.touchStart(chartEl, {
         touches: [{ clientX: 120, clientY: 80 }],
       });
@@ -766,6 +774,19 @@ describe("SmokeChartPanel", () => {
       fireEvent.touchEnd(chartEl, {
         touches: [],
         changedTouches: [{ clientX: 180, clientY: 82 }],
+      });
+      expect(await screen.findByTestId("chart-readout-mode")).toHaveTextContent("NO DATA");
+
+      // Scrub over actual data samples at the right edge of the 3h window -> POINT mode
+      fireEvent.touchStart(chartEl, {
+        touches: [{ clientX: 250, clientY: 80 }],
+      });
+      fireEvent.touchMove(chartEl, {
+        touches: [{ clientX: 295, clientY: 82 }],
+      });
+      fireEvent.touchEnd(chartEl, {
+        touches: [],
+        changedTouches: [{ clientX: 295, clientY: 82 }],
       });
       expect(await screen.findByTestId("chart-readout-mode")).toHaveTextContent("POINT");
 
@@ -797,5 +818,72 @@ describe("SmokeChartPanel", () => {
         writable: true,
       });
     }
+  });
+
+  it("displays NO DATA (—) when hovering inside a probe-offline gap and forwards bucketSec/intervalSec to PNG export", async () => {
+    const user = userEvent.setup();
+    exportMock.mockClear();
+    mockPlotInstances.length = 0;
+
+    const t0 = 1_796_603_100;
+    const gapSeries = {
+      probe_id: "p-bali",
+      probe_name: "Probe-Bali",
+      location_label: "Denpasar",
+      timestamps: [t0, t0 + 30, t0 + 1950, t0 + 1980],
+      min_ms: [0.3, 0.3, 8.0, 0.3],
+      p25_ms: [0.35, 0.35, 8.0, 0.35],
+      p50_ms: [0.4, 0.45, 8.0, 0.42],
+      p75_ms: [0.5, 0.55, 8.0, 0.5],
+      p95_ms: [0.7, 0.8, 8.0, 0.75],
+      max_ms: [0.9, 1.0, 8.0, 0.95],
+      jitter_ms: [0.1, 0.1, 0.5, 0.1],
+      loss_pct: [0, 0, 0, 0],
+    };
+
+    render(
+      <SmokeChartPanel
+        syncKey="gap-hover-sync"
+        targetName="BALI.NAKULA"
+        targetHost="172.24.18.71"
+        rangeLabel="3h"
+        bucketSec={30}
+        intervalSec={5}
+        fixedBounds={[t0, t0 + 2000]}
+        series={gapSeries}
+      />
+    );
+
+    await vi.waitFor(() => {
+      expect(mockPlotInstances.length).toBeGreaterThanOrEqual(1);
+    });
+    const inst = mockPlotInstances.at(-1)!;
+    inst.scales.x = { min: t0, max: t0 + 2000 };
+    const w = inst.opts.width ?? 400;
+
+    // Hover in the middle of the 32-minute gap (t0 + 1000) -> NO DATA with em-dash readouts
+    inst.cursor = { idx: 1, left: w * 0.5 };
+    inst.opts.hooks?.setCursor?.[0]?.(inst);
+
+    expect(await screen.findByTestId("chart-readout-mode")).toHaveTextContent("NO DATA");
+    const readouts = screen.getByTestId("chart-summary-readouts");
+    expect(readouts).toHaveTextContent("NORMAL—");
+    expect(readouts).toHaveTextContent("LOSS—");
+
+    // Hover right on real point idx=2 (t0 + 1950 @ 8.0ms) -> POINT with exact value
+    inst.cursor = { idx: 2, left: (1950 / 2000) * w };
+    inst.opts.hooks?.setCursor?.[0]?.(inst);
+
+    expect(await screen.findByTestId("chart-readout-mode")).toHaveTextContent("POINT");
+    expect(screen.getByTestId("chart-summary-readouts")).toHaveTextContent("8.0 ms");
+
+    // Copy PNG forwards bucketSec & intervalSec for gap-aware PNG export
+    await user.click(screen.getByTestId("copy-chart-png-btn"));
+    expect(exportMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bucketSec: 30,
+        intervalSec: 5,
+      })
+    );
   });
 });

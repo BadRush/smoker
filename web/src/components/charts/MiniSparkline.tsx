@@ -3,6 +3,7 @@
 import type { SparkPoint } from "@/lib/api";
 import {
   classifySampleSeverity,
+  resolveGapThresholdSec,
   TRACE_COLORS,
   worseSeverity,
   type CellStatus,
@@ -13,6 +14,7 @@ interface MiniSparklineProps {
   points: SparkPoint[];
   status: CellStatus | string;
   warnMs?: number | null;
+  intervalSec?: number | null;
 }
 
 const WIDTH = 120;
@@ -31,7 +33,7 @@ function fallbackStatusSeverity(status: string): TraceSeverity {
   }
 }
 
-export function MiniSparkline({ points, status, warnMs }: MiniSparklineProps) {
+export function MiniSparkline({ points, status, warnMs, intervalSec }: MiniSparklineProps) {
   if (!points || points.length === 0) {
     return (
       <svg
@@ -76,8 +78,24 @@ export function MiniSparkline({ points, status, warnMs }: MiniSparklineProps) {
       : rawHi;
   const spanY = Math.max(0.5, hi - lo);
 
-  const xAt = (idx: number) =>
-    points.length <= 1 ? WIDTH / 2 : (idx / (points.length - 1)) * (WIDTH - 2) + 1;
+  const timestamps = points.map((pt) => pt.ts);
+  const firstTs = timestamps[0] ?? 0;
+  const lastTs = timestamps[timestamps.length - 1] ?? firstTs;
+  const hasTimeSpan = points.length > 1 && lastTs > firstTs;
+  const timeSpan = Math.max(1, lastTs - firstTs);
+  const gapThresholdSec = resolveGapThresholdSec({
+    timestamps,
+    bucketSec: intervalSec && intervalSec > 0 ? Math.max(10, intervalSec) : null,
+    intervalSec,
+  });
+
+  const xAt = (idx: number) => {
+    if (points.length <= 1) return WIDTH / 2;
+    if (hasTimeSpan) {
+      return ((points[idx].ts - firstTs) / timeSpan) * (WIDTH - 2) + 1;
+    }
+    return (idx / (points.length - 1)) * (WIDTH - 2) + 1;
+  };
   const yAt = (val: number) => {
     const norm = Math.max(0, Math.min(1, (val - lo) / spanY));
     return HEIGHT - PAD_Y - norm * (HEIGHT - PAD_Y * 2);
@@ -105,9 +123,14 @@ export function MiniSparkline({ points, status, warnMs }: MiniSparklineProps) {
     if (cur.p50 === null || cur.p50 === undefined) continue;
 
     const prev = i > 0 ? points[i - 1] : null;
-    const hasPrev = prev !== null && prev.p50 !== null && prev.p50 !== undefined;
+    const gapFromPrev = prev !== null && cur.ts - prev.ts > gapThresholdSec;
+    const hasPrev =
+      !gapFromPrev && prev !== null && prev.p50 !== null && prev.p50 !== undefined;
+
     const next = i + 1 < points.length ? points[i + 1] : null;
-    const hasNext = next !== null && next.p50 !== null && next.p50 !== undefined;
+    const gapToNext = next !== null && next.ts - cur.ts > gapThresholdSec;
+    const hasNext =
+      !gapToNext && next !== null && next.p50 !== null && next.p50 !== undefined;
 
     if (!hasPrev && !hasNext) {
       singleDots.push({

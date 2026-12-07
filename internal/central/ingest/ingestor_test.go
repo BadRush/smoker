@@ -125,3 +125,43 @@ func TestRollingCacheMultiProbeAutoBaselineAndSimulation(t *testing.T) {
 		t.Fatalf("expected cleared probeFar status=healthy, got %s", clearedCells[1].Status)
 	}
 }
+
+func TestRollingCacheSparklinePreservesMidWindowOutageGap(t *testing.T) {
+	t.Parallel()
+
+	cache := NewRollingCache(10 * time.Minute)
+	probeID := uuid.New()
+	targetID := uuid.New()
+	now := time.Now().UTC().Truncate(time.Second)
+	rtt := int32(500)
+
+	// 25 samples from -290s to -210s, then 130s probe-offline gap, then 25 samples from -80s to -5s
+	for i := 290; i >= 210; i -= 3 {
+		ts := now.Add(-time.Duration(i) * time.Second)
+		cache.Add(probeID, targetID, ts, &rtt, 50, false, now)
+	}
+	for i := 80; i >= 5; i -= 3 {
+		ts := now.Add(-time.Duration(i) * time.Second)
+		cache.Add(probeID, targetID, ts, &rtt, 50, false, now)
+	}
+
+	cells := cache.BuildMatrixCells(
+		[]db.Target{{ID: targetID, AssignAllProbes: true, TimeoutMs: 1000}},
+		[]db.Probe{{ID: probeID}},
+		now,
+	)
+	if len(cells) != 1 || len(cells[0].Sparkline) < 4 {
+		t.Fatalf("expected sparkline points across two segments, got %+v", cells)
+	}
+
+	var maxGap int64
+	sp := cells[0].Sparkline
+	for i := 1; i < len(sp); i++ {
+		if dt := sp[i].TS - sp[i-1].TS; dt > maxGap {
+			maxGap = dt
+		}
+	}
+	if maxGap < 120 {
+		t.Fatalf("expected sparkline time-bucketing to preserve >=120s outage gap, got maxGap=%ds", maxGap)
+	}
+}

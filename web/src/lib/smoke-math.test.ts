@@ -9,8 +9,11 @@ import {
   formatLoss,
   formatMs,
   getLossAxisSplits,
+  inferMedianStepSec,
+  rangeKeyToBucketSec,
   rangeKeyToSeconds,
   resolveEffectiveWarnMs,
+  resolveGapThresholdSec,
   resolveTargetBestPathSummary,
   sparklineToProbeSeries,
   statusVisuals,
@@ -249,5 +252,32 @@ describe("smoke-math helpers", () => {
     );
     expect(explicitSummary.recommendedRuleThresholdMs).toBe(12);
     expect(explicitSummary.concreteFillMs).toBe(12);
+  });
+
+  it("computes adaptive gap thresholds from bucketSec, intervalSec, rangeLabel, and median step", () => {
+    expect(rangeKeyToBucketSec("5m")).toBe(1);
+    expect(rangeKeyToBucketSec("Live 5m")).toBe(1);
+    expect(rangeKeyToBucketSec("1h")).toBe(15);
+    expect(rangeKeyToBucketSec("3h")).toBe(30);
+    expect(rangeKeyToBucketSec("24h")).toBe(60);
+    expect(rangeKeyToBucketSec("7d")).toBe(300);
+    expect(rangeKeyToBucketSec("30d")).toBe(3600);
+    expect(rangeKeyToBucketSec("1y")).toBe(21600);
+    expect(rangeKeyToBucketSec("CUSTOM")).toBe(0);
+
+    expect(inferMedianStepSec([100, 130, 160, 2080, 2110])).toBe(30);
+
+    // 5m (bucket=1s), interval=5s -> max(2.5, 15, 15) = 15s
+    expect(resolveGapThresholdSec({ bucketSec: 1, intervalSec: 5 })).toBe(15);
+    // 5m (bucket=1s), slow interval=30s -> max(2.5, 90, 15) = 90s
+    expect(resolveGapThresholdSec({ bucketSec: 1, intervalSec: 30 })).toBe(90);
+    // 3h (bucket=30s), interval=5s -> max(75, 15, 15) = 75s
+    expect(resolveGapThresholdSec({ bucketSec: 30, intervalSec: 5 })).toBe(75);
+    // 24h (bucket=60s), interval=5s -> 150s
+    expect(resolveGapThresholdSec({ bucketSec: 60, intervalSec: 5 })).toBe(150);
+    // Unlabeled fallback infers median step (e.g. 60s -> 150s)
+    expect(
+      resolveGapThresholdSec({ timestamps: [1000, 1060, 1120, 1180] })
+    ).toBe(150);
   });
 });

@@ -23,6 +23,7 @@ import {
   formatMs,
   getLossAxisSplits,
   rangeKeyToSeconds,
+  resolveGapThresholdSec,
   type ProbeSeriesInput,
 } from "@/lib/smoke-math";
 import { createSmokePlugin } from "./uplotSmokePlugin";
@@ -77,6 +78,7 @@ interface SmokeChartPanelProps {
   fixedBounds?: readonly [number, number] | null;
   rangeVersion?: number;
   loading?: boolean;
+  bucketSec?: number | null;
   intervalSec?: number | null;
   baselineMs?: number | null;
   warnMs?: number | null;
@@ -95,8 +97,13 @@ interface HoverReadout {
   p50: number | null;
   p95: number | null;
   jitter: number | null;
-  loss: number;
+  loss: number | null;
 }
+
+type HoverState =
+  | { kind: "point"; idx: number }
+  | { kind: "gap"; ts: number }
+  | null;
 
 export const SmokeChartPanel = forwardRef<
   SmokeChartPanelHandle,
@@ -115,6 +122,7 @@ export const SmokeChartPanel = forwardRef<
     fixedBounds,
     rangeVersion = 0,
     loading = false,
+    bucketSec,
     intervalSec,
     baselineMs,
     warnMs,
@@ -194,8 +202,21 @@ export const SmokeChartPanel = forwardRef<
     return series.timestamps.length - 1;
   }, [series]);
 
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [hoverState, setHoverState] = useState<HoverState>(null);
   const [exportState, setExportState] = useState<ExportButtonState>("idle");
+
+  const gapThresholdSec = useMemo(
+    () =>
+      resolveGapThresholdSec({
+        timestamps: series.timestamps,
+        bucketSec,
+        intervalSec,
+        rangeLabel,
+      }),
+    [series.timestamps, bucketSec, intervalSec, rangeLabel]
+  );
+  const gapThresholdRef = useRef<number>(gapThresholdSec);
+  gapThresholdRef.current = gapThresholdSec;
 
   const getCanonicalBounds = () =>
     computeChartXBounds(
@@ -219,7 +240,20 @@ export const SmokeChartPanel = forwardRef<
   };
 
   const displayReadout: HoverReadout = useMemo(() => {
-    const idx = hoverIdx !== null && hoverIdx < series.timestamps.length ? hoverIdx : latestIdx;
+    if (hoverState?.kind === "gap") {
+      return {
+        ts: hoverState.ts,
+        min: null,
+        p50: null,
+        p95: null,
+        jitter: null,
+        loss: null,
+      };
+    }
+    const idx =
+      hoverState?.kind === "point" && hoverState.idx < series.timestamps.length
+        ? hoverState.idx
+        : latestIdx;
     if (idx < 0 || idx >= series.timestamps.length) {
       return { ts: null, min: null, p50: null, p95: null, jitter: null, loss: 0 };
     }
@@ -231,7 +265,7 @@ export const SmokeChartPanel = forwardRef<
       jitter: series.jitter_ms[idx] ?? null,
       loss: series.loss_pct[idx] ?? 0,
     };
-  }, [hoverIdx, latestIdx, series]);
+  }, [hoverState, latestIdx, series]);
 
   const hasData = series.timestamps.length > 0;
 
@@ -300,6 +334,8 @@ export const SmokeChartPanel = forwardRef<
         targetHost,
         rangeLabel,
         warnMs: effectiveWarnMs,
+        bucketSec,
+        intervalSec,
         visibleBounds: activeBounds,
         isZoomed: isZoomedRef.current,
       });
@@ -538,7 +574,29 @@ export const SmokeChartPanel = forwardRef<
           setCursor: [
             (u) => {
               const idx = u.cursor.idx;
-              setHoverIdx(idx === null || idx === undefined ? null : idx);
+              if (idx === null || idx === undefined) {
+                setHoverState(null);
+                return;
+              }
+              const left = u.cursor.left;
+              const tsArr = seriesRef.current.timestamps;
+              if (
+                typeof left === "number" &&
+                left >= 0 &&
+                typeof u.posToVal === "function" &&
+                idx >= 0 &&
+                idx < tsArr.length
+              ) {
+                const cursorTs = u.posToVal(left, "x");
+                if (
+                  Number.isFinite(cursorTs) &&
+                  Math.abs(cursorTs - tsArr[idx]) > gapThresholdRef.current / 2
+                ) {
+                  setHoverState({ kind: "gap", ts: Math.round(cursorTs) });
+                  return;
+                }
+              }
+              setHoverState({ kind: "point", idx });
             },
           ],
           setScale: [
@@ -555,7 +613,7 @@ export const SmokeChartPanel = forwardRef<
             },
           ],
         },
-        plugins: [createSmokePlugin(seriesRef, warnMsRef, !compact)],
+        plugins: [createSmokePlugin(seriesRef, warnMsRef, !compact, gapThresholdRef)],
       };
 
       programmaticScaleRef.current = true;
@@ -704,7 +762,11 @@ export const SmokeChartPanel = forwardRef<
       if (bestIdx > 0 && Math.abs(ts[bestIdx - 1] - targetTs) < Math.abs(ts[bestIdx] - targetTs)) {
         bestIdx = bestIdx - 1;
       }
-      setHoverIdx(bestIdx);
+      if (Math.abs(ts[bestIdx] - targetTs) > gapThresholdRef.current / 2) {
+        setHoverState({ kind: "gap", ts: Math.round(targetTs) });
+      } else {
+        setHoverState({ kind: "point", idx: bestIdx });
+      }
       (plot as unknown as { setCursor?: (c: { left: number; top: number }) => void })?.setCursor?.({
         left: clampedRel,
         top: 10,
@@ -884,6 +946,7 @@ export const SmokeChartPanel = forwardRef<
     fixedFromSec,
     fixedToSec,
     rangeVersion,
+    gapThresholdSec,
     runProgrammaticScale,
   ]);
 
@@ -911,13 +974,20 @@ export const SmokeChartPanel = forwardRef<
     [series, activeWindowBounds]
   );
 
+  const isGapHover = hoverState?.kind === "gap";
   const isHovering =
-    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < series.timestamps.length;
+    isGapHover ||
+    (hoverState?.kind === "point" &&
+      hoverState.idx >= 0 &&
+      hoverState.idx < series.timestamps.length);
 
   const readoutSeverity = classifySampleSeverity({
     p50: !compact && !isHovering ? windowSummary.normalMs : displayReadout.p50,
     p95: !compact && !isHovering ? windowSummary.highMs : displayReadout.p95,
-    lossPct: !compact && !isHovering ? windowSummary.peakLossPct : displayReadout.loss,
+    lossPct:
+      !compact && !isHovering
+        ? windowSummary.peakLossPct
+        : displayReadout.loss ?? 0,
     warnMs: effectiveWarnMs,
   });
 
@@ -1214,12 +1284,14 @@ export const SmokeChartPanel = forwardRef<
                 <span className="text-zinc-400 mr-1 cursor-help">LOSS</span>
                 <span
                   className={
-                    displayReadout.loss > 0
+                    displayReadout.loss === null
+                      ? "text-zinc-400"
+                      : displayReadout.loss > 0
                       ? "text-rose-400 font-semibold"
                       : "text-zinc-300"
                   }
                 >
-                  {formatLoss(displayReadout.loss)}
+                  {displayReadout.loss === null ? "—" : formatLoss(displayReadout.loss)}
                 </span>
               </div>
             </>
@@ -1228,11 +1300,15 @@ export const SmokeChartPanel = forwardRef<
               <button
                 type="button"
                 data-testid="chart-readout-mode"
-                onClick={() => setHoverIdx(null)}
+                onClick={() => setHoverState(null)}
                 title="Tap to clear point inspection"
-                className="col-span-3 sm:col-span-1 w-fit cursor-pointer rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0 text-[10px] font-mono font-semibold text-cyan-300"
+                className={`col-span-3 sm:col-span-1 w-fit cursor-pointer rounded border px-1.5 py-0 text-[10px] font-mono font-semibold ${
+                  isGapHover
+                    ? "border-zinc-600 bg-zinc-800/80 text-zinc-300"
+                    : "border-cyan-500/40 bg-cyan-500/15 text-cyan-300"
+                }`}
               >
-                POINT
+                {isGapHover ? "NO DATA" : "POINT"}
               </button>
               <div title="Minimum RTT in hovered bucket">
                 <span className="text-zinc-400 mr-1 cursor-help">MIN</span>
@@ -1242,7 +1318,9 @@ export const SmokeChartPanel = forwardRef<
                 <span className="text-zinc-400 mr-1 cursor-help">NORMAL</span>
                 <span
                   className={
-                    readoutSeverity === "critical"
+                    isGapHover
+                      ? "text-zinc-400 font-semibold"
+                      : readoutSeverity === "critical"
                       ? "text-rose-400 font-semibold"
                       : readoutSeverity === "warn"
                       ? "text-amber-400 font-semibold"
@@ -1274,8 +1352,14 @@ export const SmokeChartPanel = forwardRef<
               </div>
               <div title="Packet loss in hovered bucket">
                 <span className="text-zinc-400 mr-1 cursor-help">LOSS</span>
-                <span className={lossToneClass(displayReadout.loss)}>
-                  {formatLoss(displayReadout.loss)}
+                <span
+                  className={
+                    displayReadout.loss === null
+                      ? "text-zinc-400"
+                      : lossToneClass(displayReadout.loss)
+                  }
+                >
+                  {displayReadout.loss === null ? "—" : formatLoss(displayReadout.loss)}
                 </span>
               </div>
             </>

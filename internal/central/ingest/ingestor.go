@@ -436,15 +436,30 @@ func buildSparkline(buf []cachedSample, now time.Time) []SparkPoint {
 		return out
 	}
 
+	// Bucket by equal time slots over [firstTs, lastTs] rather than equal sample counts
+	// so probe-offline gaps inside the 5-minute window remain sparse and visually faithful.
+	firstTs := recent[0].ts
+	lastTs := recent[len(recent)-1].ts
+	span := lastTs.Sub(firstTs)
+	if span <= 0 {
+		span = time.Second
+	}
+	buckets := make([][]cachedSample, maxPoints)
+	for _, s := range recent {
+		slot := int((s.ts.Sub(firstTs) * maxPoints) / (span + time.Nanosecond))
+		if slot < 0 {
+			slot = 0
+		} else if slot >= maxPoints {
+			slot = maxPoints - 1
+		}
+		buckets[slot] = append(buckets[slot], s)
+	}
+
 	out := make([]SparkPoint, 0, maxPoints)
-	n := len(recent)
-	for b := 0; b < maxPoints; b++ {
-		start := (b * n) / maxPoints
-		end := ((b + 1) * n) / maxPoints
-		if end <= start {
+	for _, slice := range buckets {
+		if len(slice) == 0 {
 			continue
 		}
-		slice := recent[start:end]
 		pt := SparkPoint{TS: slice[len(slice)-1].ts.Unix()}
 		rtts := make([]int32, 0, len(slice))
 		var losses int

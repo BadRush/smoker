@@ -10,6 +10,10 @@ export interface SmokeWarnRef {
   current: number | null;
 }
 
+export interface SmokeGapRef {
+  current: number;
+}
+
 /**
  * Custom uPlot plugin rendering SmokePing-style layered quantile clouds,
  * vertical packet loss indicators, a dashed WARN threshold reference line,
@@ -20,7 +24,8 @@ export interface SmokeWarnRef {
 export function createSmokePlugin(
   seriesRef: SmokeBandsRef,
   warnMsRef?: SmokeWarnRef,
-  showWarnLabel = true
+  showWarnLabel = true,
+  gapThresholdRef?: SmokeGapRef
 ): uPlot.Plugin {
   return {
     hooks: {
@@ -37,6 +42,7 @@ export function createSmokePlugin(
             toY: (val) => u.valToPos(val, "y", true),
             yMax: u.scales.y?.max,
             warnMs: warnMsRef?.current ?? s.warn_ms ?? null,
+            gapThresholdSec: gapThresholdRef?.current,
             showWarnLabel,
           });
         },

@@ -1,6 +1,7 @@
 import {
   classifySampleSeverity,
   formatMs,
+  resolveGapThresholdSec,
   TRACE_COLORS,
   worseSeverity,
   type ProbeSeriesInput,
@@ -22,6 +23,7 @@ export interface DrawSmokeSceneOptions {
   toY: (val: number) => number;
   yMax?: number;
   warnMs?: number | null;
+  gapThresholdSec?: number | null;
   showWarnLabel?: boolean;
   lineWidth?: number;
 }
@@ -48,7 +50,8 @@ function drawSegmentedSmokeBand(
   severities: TraceSeverity[],
   toX: (ts: number) => number,
   toY: (val: number) => number,
-  layer: "outerCloud" | "innerCloud"
+  layer: "outerCloud" | "innerCloud",
+  gapThresholdSec: number
 ) {
   const flushSubPoly = (start: number, end: number, sev: TraceSeverity) => {
     if (end - start < 1) return;
@@ -86,6 +89,13 @@ function drawSegmentedSmokeBand(
 
   let segStart = -1;
   for (let i = 0; i < timestamps.length; i++) {
+    const hasGapBefore =
+      i > 0 && timestamps[i] - timestamps[i - 1] > gapThresholdSec;
+    if (hasGapBefore && segStart !== -1) {
+      flushContiguousValid(segStart, i - 1);
+      segStart = -1;
+    }
+
     const valid =
       lower[i] !== null &&
       lower[i] !== undefined &&
@@ -117,11 +127,19 @@ export function drawSmokeScene({
   toY,
   yMax,
   warnMs,
+  gapThresholdSec,
   showWarnLabel = true,
   lineWidth = 2,
 }: DrawSmokeSceneOptions): void {
   const ts = series.timestamps;
   if (!ts || ts.length === 0) return;
+
+  const effGapThreshold =
+    typeof gapThresholdSec === "number" &&
+    Number.isFinite(gapThresholdSec) &&
+    gapThresholdSec > 0
+      ? gapThresholdSec
+      : resolveGapThresholdSec({ timestamps: ts });
 
   const { left, top, width, height } = box;
   const right = left + width;
@@ -150,7 +168,7 @@ export function drawSmokeScene({
   ctx.rect(left, top, width, height);
   ctx.clip();
 
-  // 1. Outer & inner quantile smoke bands (segmented by normal/warn/critical)
+  // 1. Outer & inner quantile smoke bands (segmented by normal/warn/critical and broken cleanly across probe-offline gaps)
   drawSegmentedSmokeBand(
     ctx,
     ts,
@@ -159,7 +177,8 @@ export function drawSmokeScene({
     severities,
     toX,
     toY,
-    "outerCloud"
+    "outerCloud",
+    effGapThreshold
   );
   drawSegmentedSmokeBand(
     ctx,
@@ -169,7 +188,8 @@ export function drawSmokeScene({
     severities,
     toX,
     toY,
-    "innerCloud"
+    "innerCloud",
+    effGapThreshold
   );
 
   // 2. Vertical packet loss indicators (linearly calibrated 0%..100% to right Y-axis)
@@ -236,10 +256,13 @@ export function drawSmokeScene({
     const vCur = series.p50_ms[i];
     if (vCur === null || vCur === undefined) continue;
 
+    const gapFromPrev = i > 0 && ts[i] - ts[i - 1] > effGapThreshold;
+    const gapToNext = i + 1 < ts.length && ts[i + 1] - ts[i] > effGapThreshold;
+
     const vPrev = i > 0 ? series.p50_ms[i - 1] : null;
-    const hasPrev = vPrev !== null && vPrev !== undefined;
+    const hasPrev = !gapFromPrev && vPrev !== null && vPrev !== undefined;
     const vNext = i + 1 < ts.length ? series.p50_ms[i + 1] : null;
-    const hasNext = vNext !== null && vNext !== undefined;
+    const hasNext = !gapToNext && vNext !== null && vNext !== undefined;
 
     if (!hasPrev && !hasNext) {
       dots.push({

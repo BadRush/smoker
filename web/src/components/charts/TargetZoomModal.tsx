@@ -67,6 +67,7 @@ export function TargetZoomModal({
   const [rangeVersion, setRangeVersion] = useState<number>(0);
   const [zoomProbeFilter, setZoomProbeFilter] = useState<string>("");
   const [zoomSeries, setZoomSeries] = useState<ProbeSeries[]>([]);
+  const [zoomBucketSec, setZoomBucketSec] = useState<number | null>(null);
   const [zoomMtrSnaps, setZoomMtrSnaps] = useState<MTRSnapshot[]>([]);
   const [shareState, setShareState] = useState<"idle" | "copying" | "copied" | "error">("idle");
   const [zoomLoading, setZoomLoading] = useState<boolean>(true);
@@ -90,13 +91,19 @@ export function TargetZoomModal({
         ? apiRequest<BatchSeriesResponse>(
             `/api/tv/series?${rangeQuery}&ids=${encodeURIComponent(target.id)}`
           )
-            .then((res) => res.targets[target.id] ?? [])
-            .catch(() => [])
+            .then((res) => ({
+              series: res.targets[target.id] ?? [],
+              bucketSec: typeof res.bucket_sec === "number" ? res.bucket_sec : null,
+            }))
+            .catch(() => ({ series: [] as ProbeSeries[], bucketSec: null }))
         : apiRequest<TargetSeriesResponse>(
             `/api/targets/${encodeURIComponent(target.id)}/series?${rangeQuery}`
           )
-            .then((res) => res.series ?? [])
-            .catch(() => []);
+            .then((res) => ({
+              series: res.series ?? [],
+              bucketSec: typeof res.bucket_sec === "number" ? res.bucket_sec : null,
+            }))
+            .catch(() => ({ series: [] as ProbeSeries[], bucketSec: null }));
 
     const mtrUrl =
       mode === "tv"
@@ -105,9 +112,10 @@ export function TargetZoomModal({
 
     const mtrPromise = apiRequest<MTRSnapshot[]>(mtrUrl).catch(() => []);
 
-    void Promise.all([seriesPromise, mtrPromise]).then(([serList, mtrList]) => {
+    void Promise.all([seriesPromise, mtrPromise]).then(([serPayload, mtrList]) => {
       if (cancelled) return;
-      setZoomSeries(Array.isArray(serList) ? serList : []);
+      setZoomSeries(Array.isArray(serPayload.series) ? serPayload.series : []);
+      setZoomBucketSec(serPayload.bucketSec);
       setZoomMtrSnaps(Array.isArray(mtrList) ? mtrList : []);
       setHasLoadedSeries(true);
       setZoomLoading(false);
@@ -541,6 +549,7 @@ export function TargetZoomModal({
                 }
                 rangeVersion={rangeVersion}
                 loading={zoomLoading}
+                bucketSec={zoomBucketSec}
                 intervalSec={target.interval_sec}
                 baselineMs={cell.baseline_ms ?? series.baseline_ms ?? null}
                 warnMs={resolveEffectiveWarnMs({

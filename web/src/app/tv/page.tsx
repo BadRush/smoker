@@ -135,6 +135,7 @@ interface FocalTargetCardProps {
   range: TvRange;
   customWindow?: CustomTimeWindow | null;
   rangeVersion?: number;
+  bucketSec?: number | null;
   seriesLoading?: boolean;
   probeMap: Map<string, string>;
   groupMap: Map<string, string>;
@@ -152,6 +153,7 @@ function FocalTargetCard({
   range,
   customWindow = null,
   rangeVersion = 0,
+  bucketSec = null,
   seriesLoading = false,
   probeMap,
   groupMap,
@@ -427,6 +429,7 @@ function FocalTargetCard({
             }
             rangeVersion={rangeVersion}
             loading={seriesLoading}
+            bucketSec={bucketSec}
             intervalSec={target.interval_sec}
             probeBadgeTestId={isPerProbeCard ? "tv-card-probe-badge" : undefined}
             baselineMs={focalCell.baseline_ms ?? focalSeries.baseline_ms ?? null}
@@ -461,6 +464,9 @@ export default function NocTvWallboardPage() {
   const [seriesByRange, setSeriesByRange] = useState<
     Record<string, Record<string, ProbeSeries[]>>
   >({});
+  const [bucketSecByRange, setBucketSecByRange] = useState<
+    Record<string, number>
+  >({});
   const activeSeriesKey = customWindow
     ? `custom:${customWindow.fromSec}:${customWindow.toSec}`
     : cfg.range;
@@ -468,6 +474,7 @@ export default function NocTvWallboardPage() {
     () => seriesByRange[activeSeriesKey] ?? {},
     [seriesByRange, activeSeriesKey]
   );
+  const activeBucketSec = bucketSecByRange[activeSeriesKey] ?? null;
   const [error, setError] = useState<string | null>(null);
   const [pageIdx, setPageIdx] = useState(0);
   const [countdown, setCountdown] = useState(DEFAULT_TV_CONFIG.rotateSec);
@@ -1205,6 +1212,12 @@ export default function NocTvWallboardPage() {
           ...res.targets,
         },
       }));
+      if (typeof res.bucket_sec === "number" && res.bucket_sec > 0) {
+        setBucketSecByRange((prev) => ({
+          ...prev,
+          [requestedKey]: res.bucket_sec,
+        }));
+      }
     } catch {
       // Fall back gracefully to live rolling cache if batch series fetch temporarily fails
     } finally {
@@ -2276,6 +2289,7 @@ export default function NocTvWallboardPage() {
                   range={cfg.range}
                   customWindow={customWindow}
                   rangeVersion={rangeVersion}
+                  bucketSec={activeBucketSec}
                   seriesLoading={seriesLoading}
                   probeMap={probeMap}
                   groupMap={groupMap}
@@ -2382,6 +2396,7 @@ export default function NocTvWallboardPage() {
                           range={cfg.range}
                           customWindow={customWindow}
                           rangeVersion={rangeVersion}
+                          bucketSec={activeBucketSec}
                           seriesLoading={seriesLoading}
                           probeMap={probeMap}
                           groupMap={groupMap}
@@ -2436,6 +2451,7 @@ export default function NocTvWallboardPage() {
                           range={cfg.range}
                           customWindow={customWindow}
                           rangeVersion={rangeVersion}
+                          bucketSec={activeBucketSec}
                           seriesLoading={seriesLoading}
                           probeMap={probeMap}
                           groupMap={groupMap}
@@ -2483,6 +2499,7 @@ export default function NocTvWallboardPage() {
                   range={cfg.range}
                   customWindow={customWindow}
                   rangeVersion={rangeVersion}
+                  bucketSec={activeBucketSec}
                   seriesLoading={seriesLoading}
                   probeMap={probeMap}
                   groupMap={groupMap}

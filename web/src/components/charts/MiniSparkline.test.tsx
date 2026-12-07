@@ -27,4 +27,28 @@ describe("MiniSparkline", () => {
     expect(strokes).toContain(TRACE_COLORS.warn.stroke);
     expect(strokes).toContain(TRACE_COLORS.critical.stroke);
   });
+
+  it("positions points proportionally by timestamp and splits lines across probe-offline gaps", () => {
+    const { container } = render(
+      <MiniSparkline
+        status="healthy"
+        intervalSec={5}
+        points={[
+          { ts: 1000, min: 4, p50: 5, p95: 6, loss: 0 },
+          { ts: 1010, min: 4, p50: 5, p95: 6, loss: 0 },
+          // 120s gap (probe offline) -> isolated single point -> 120s gap
+          { ts: 1130, min: 12, p50: 14, p95: 16, loss: 0 },
+          { ts: 1250, min: 4, p50: 5, p95: 6, loss: 0 },
+          { ts: 1260, min: 4, p50: 5, p95: 6, loss: 0 },
+        ]}
+      />
+    );
+
+    // Only 2 connected line segments (1000->1010 and 1250->1260), NEVER bridging across the 120s gaps
+    const paths = Array.from(container.querySelectorAll("path"));
+    expect(paths).toHaveLength(2);
+    // Isolated point at ts=1130 renders as a dot circle
+    const dots = Array.from(container.querySelectorAll("circle"));
+    expect(dots).toHaveLength(1);
+  });
 });

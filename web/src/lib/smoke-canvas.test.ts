@@ -120,4 +120,54 @@ describe("drawSmokeScene", () => {
     expect(fillRectCalls[2][1]).toBeCloseTo(10, 4);
     expect(fillRectCalls[2][3]).toBeCloseTo(200, 4);
   });
+
+  it("breaks smoke clouds and P50 median trace cleanly across probe-offline gaps and dots isolated points", () => {
+    const { ctx } = createMockCtx();
+    const moveToCalls = (ctx.moveTo as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    const lineToCalls = (ctx.lineTo as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    const arcCalls = (ctx.arc as unknown as ReturnType<typeof vi.fn>).mock.calls;
+
+    // Bali VM outage reproduction (3h window, bucket=30s, gapThreshold=75s):
+    // 1000, 1030 (normal) -> 1920s offline gap -> 2950 (isolated single dot) -> 600s gap -> 3550, 3580 (normal)
+    const series: ProbeSeriesInput = {
+      probe_id: "p-bali",
+      probe_name: "Probe-Bali",
+      location_label: "Denpasar",
+      timestamps: [1000, 1030, 2950, 3550, 3580],
+      min_ms: [0.3, 0.3, 8.0, 0.3, 0.3],
+      p25_ms: [0.35, 0.35, 8.0, 0.35, 0.35],
+      p50_ms: [0.4, 0.45, 8.0, 0.4, 0.42],
+      p75_ms: [0.5, 0.55, 8.0, 0.5, 0.5],
+      p95_ms: [0.7, 0.8, 8.0, 0.7, 0.75],
+      max_ms: [0.9, 1.0, 8.0, 0.9, 0.95],
+      jitter_ms: [0.1, 0.1, 0.5, 0.1, 0.1],
+      loss_pct: [0, 0, 0, 0, 0],
+    };
+
+    const toX = (ts: number) => ts - 1000;
+    const toY = (val: number) => 100 - val * 5;
+
+    drawSmokeScene({
+      ctx,
+      series,
+      box: { left: 0, top: 0, width: 3000, height: 100 },
+      toX,
+      toY,
+      yMax: 20,
+      gapThresholdSec: 75,
+    });
+
+    // Must NEVER draw a lineTo to x=1950 (ts=2950) from x=30 (ts=1030), nor from x=1950 to x=2550 (ts=3550)
+    const crossedGapLine = lineToCalls.some(([x]) => Math.abs(x - toX(2950)) < 0.01);
+    expect(crossedGapLine).toBe(false);
+
+    // Pre-gap segment (0..30) and post-gap segment (2550..2580) both start cleanly via moveTo
+    expect(moveToCalls.some(([x]) => Math.abs(x - toX(1000)) < 0.01)).toBe(true);
+    expect(moveToCalls.some(([x]) => Math.abs(x - toX(3550)) < 0.01)).toBe(true);
+
+    // Isolated single point at ts=2950 renders as a dot via arc()
+    expect(arcCalls).toHaveLength(1);
+    expect(arcCalls[0][0]).toBeCloseTo(toX(2950), 2);
+    expect(arcCalls[0][1]).toBeCloseTo(toY(8.0), 2);
+  });
 });

@@ -526,6 +526,7 @@ export default function SharedTargetGraphPage() {
                   }
                   rangeVersion={rangeVersion}
                   loading={rangeLoading}
+                  bucketSec={data.bucket_sec}
                   intervalSec={data.target.interval_sec}
                   baselineMs={s.baseline_ms ?? null}
                   warnMs={resolveEffectiveWarnMs({
