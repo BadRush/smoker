@@ -9,7 +9,9 @@ ROLE=""
 ACCESS_MODE=""
 BIND_ADDR=""
 APP_PORT="8080"
+LOCAL_GATEWAY_PORT="18080"
 DOMAIN=""
+ACME_EMAIL=""
 TUNNEL_TOKEN=""
 CENTRAL_URL=""
 PROBE_TOKEN=""
@@ -36,12 +38,15 @@ Roles:
   --role central|probe          Setup Central Server stack or standalone Remote Probe node
 
 Central Server options:
-  --access direct|nginx|tunnel  Access topology:
+  --access direct|domain|nginx|tunnel  Access topology:
                                   direct = Direct LAN / VPN / Routed IP (0.0.0.0:port)
-                                  nginx  = Behind external Nginx reverse proxy (SSL + WS)
+                                  domain = Embedded Caddy 2 Auto-TLS on ports 80/443 (Strict Domain-Only)
+                                  nginx  = Behind external Nginx / NPM / Traefik proxy
                                   tunnel = Built-in Cloudflare Zero Trust tunnel (--profile tunnel)
-  --domain DOMAIN               Public domain name (e.g. smoker.example.com)
+  --domain DOMAIN               Public or private domain name (e.g. smoker.example.com)
+  --email EMAIL                 ACME notification email (for --access domain Let's Encrypt)
   --port PORT                   Host HTTP gateway port (default: 8080)
+  --local-port PORT             Kernel-isolated loopback port for local probe & SSH recovery (default: 18080)
   --bind 127.0.0.1|0.0.0.0      Gateway bind IP (127.0.0.1 strict proxy/tunnel, 0.0.0.0 hybrid LAN/routed)
   --tunnel-token TOKEN          Cloudflare Zero Trust Tunnel token (for --access tunnel)
   --tv-unauth true|false        Allow unauthenticated read-only /tv wallboard (default: true)
@@ -72,7 +77,9 @@ while [[ $# -gt 0 ]]; do
     --access) ACCESS_MODE="${2:-}"; shift 2 ;;
     --bind) BIND_ADDR="${2:-}"; shift 2 ;;
     --port) APP_PORT="${2:-}"; shift 2 ;;
+    --local-port) LOCAL_GATEWAY_PORT="${2:-}"; shift 2 ;;
     --domain) DOMAIN="${2:-}"; shift 2 ;;
+    --email) ACME_EMAIL="${2:-}"; shift 2 ;;
     --tunnel-token) TUNNEL_TOKEN="${2:-}"; shift 2 ;;
     --central-url) CENTRAL_URL="${2:-}"; shift 2 ;;
     --probe-token) PROBE_TOKEN="${2:-}"; shift 2 ;;
@@ -164,32 +171,46 @@ setup_central() {
       echo ""
       echo "Select Central Server access scheme:"
       echo "  1) Direct / Routed LAN / VPN  (expose 0.0.0.0:${APP_PORT}, probes connect ws://<IP>:${APP_PORT}/ws/probe)"
-      echo "  2) External Nginx Proxy       (SSL domain -> external Nginx -> /ws/ & / on Smoker gateway)"
-      echo "  3) Cloudflared Tunnel         (Zero Trust outbound tunnel container --profile tunnel)"
+      echo "  2) Embedded Domain + Auto-TLS (built-in Caddy 2 on ports 80/443, Strict Domain-Only)"
+      echo "  3) External Reverse Proxy     (SSL domain -> external Nginx/NPM/Traefik -> Smoker gateway)"
+      echo "  4) Cloudflared Tunnel         (Zero Trust outbound tunnel container --profile tunnel)"
       local pick
-      pick="$(prompt_choice 'Enter choice (1/2/3)' '1')"
+      pick="$(prompt_choice 'Enter choice (1/2/3/4)' '1')"
       case "$pick" in
-        2|nginx) ACCESS_MODE="nginx" ;;
-        3|tunnel|cloudflared) ACCESS_MODE="tunnel" ;;
+        2|domain|embedded|embedded_tls|tls|caddy) ACCESS_MODE="domain" ;;
+        3|nginx|external_proxy|proxy) ACCESS_MODE="nginx" ;;
+        4|tunnel|cloudflared) ACCESS_MODE="tunnel" ;;
         *) ACCESS_MODE="direct" ;;
       esac
     fi
   fi
 
   case "$ACCESS_MODE" in
-    direct|nginx|tunnel) ;;
-    *) log_err "Invalid --access value: $ACCESS_MODE (expected direct|nginx|tunnel)"; exit 1 ;;
+    domain|embedded|embedded_tls|tls|caddy) ACCESS_MODE="domain" ;;
+    nginx|external_proxy|proxy) ACCESS_MODE="nginx" ;;
+    direct|tunnel) ;;
+    *) log_err "Invalid --access value: $ACCESS_MODE (expected direct|domain|nginx|tunnel)"; exit 1 ;;
   esac
 
+  local public_ports_enabled="false"
   if [[ "$ACCESS_MODE" == "direct" ]]; then
-    DOMAIN="${DOMAIN:-localhost}"
+    DOMAIN="${DOMAIN:-}"
     BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
   else
     if [[ -z "$DOMAIN" ]]; then
-      DOMAIN="$(prompt_choice 'Enter public domain (e.g. smoker.example.com)' 'smoker.example.com')"
+      DOMAIN="$(prompt_choice 'Enter domain (e.g. smoker.example.com)' 'smoker.example.com')"
+    fi
+    if [[ "$ACCESS_MODE" == "domain" ]]; then
+      public_ports_enabled="true"
+      if [[ -z "$ACME_EMAIL" ]]; then
+        ACME_EMAIL="$(read_env_var "${ROOT_DIR}/.env" "ACME_EMAIL")"
+      fi
+      if [[ -z "$ACME_EMAIL" && "$AUTO_YES" != "true" ]]; then
+        ACME_EMAIL="$(prompt_choice 'ACME email for Let'\''s Encrypt alerts (optional)' '')"
+      fi
     fi
     if [[ -z "$BIND_ADDR" ]]; then
-      if [[ "$AUTO_YES" == "true" ]]; then
+      if [[ "$AUTO_YES" == "true" || "$ACCESS_MODE" == "domain" ]]; then
         BIND_ADDR="127.0.0.1"
       else
         echo ""
@@ -253,7 +274,13 @@ setup_central() {
 EXTERNAL_ACCESS_MODE=${ACCESS_MODE}
 GATEWAY_BIND_ADDR=${BIND_ADDR}
 APP_PORT=${APP_PORT}
+LOCAL_GATEWAY_PORT=${LOCAL_GATEWAY_PORT}
 DOMAIN=${DOMAIN}
+ACME_EMAIL=${ACME_EMAIL}
+GATEWAY_PUBLIC_PORTS_ENABLED=${public_ports_enabled}
+PUBLIC_BIND_ADDR=0.0.0.0
+HTTP_PORT=80
+HTTPS_PORT=443
 
 CLOUDFLARE_TUNNEL_TOKEN=${TUNNEL_TOKEN}
 
@@ -279,7 +306,7 @@ COOKIE_SECURE=${cookie_mode}
 PUBLIC_BASE_URL=${public_base_url}
 EOF
   chmod 600 "${ROOT_DIR}/.env"
-  log_info "Wrote ${ROOT_DIR}/.env (mode=${ACCESS_MODE}, bind=${BIND_ADDR}:${APP_PORT})"
+  log_info "Wrote ${ROOT_DIR}/.env (mode=${ACCESS_MODE}, bind=${BIND_ADDR}:${APP_PORT}, loopback=127.0.0.1:${LOCAL_GATEWAY_PORT})"
 
   local nginx_conf=""
   if [[ "$ACCESS_MODE" == "nginx" ]]; then
@@ -292,17 +319,20 @@ EOF
   else
     check_docker
     export COMPOSE_BAKE=false
+    local -a compose_files=(-f "${ROOT_DIR}/docker-compose.yml")
     local -a profile_args=()
-    if [[ "$ACCESS_MODE" == "tunnel" ]]; then
+    if [[ "$ACCESS_MODE" == "domain" ]]; then
+      compose_files+=(-f "${ROOT_DIR}/docker-compose.domain.yml")
+    elif [[ "$ACCESS_MODE" == "tunnel" ]]; then
       profile_args=(--profile tunnel)
     fi
     local svc
-    for svc in central probe-local web; do
+    for svc in gateway central probe-local web; do
       log_info "Building service '${svc}'..."
-      docker compose ${profile_args[@]+"${profile_args[@]}"} build "$svc"
+      docker compose "${compose_files[@]}" ${profile_args[@]+"${profile_args[@]}"} build "$svc"
       docker image prune -f >/dev/null 2>&1 || true
     done
-    docker compose ${profile_args[@]+"${profile_args[@]}"} up -d --no-build
+    docker compose "${compose_files[@]}" ${profile_args[@]+"${profile_args[@]}"} up -d --no-build
 
     log_info "Waiting for Central readiness check..."
     local ready="false"
@@ -323,7 +353,12 @@ EOF
 
   echo ""
   echo "==================== SMOKER CENTRAL READY ===================="
-  if [[ "$ACCESS_MODE" == "tunnel" ]]; then
+  if [[ "$ACCESS_MODE" == "domain" ]]; then
+    echo "Access Mode       : Embedded Domain + Auto-TLS (Built-in Caddy 2)"
+    echo "Web & TV URL      : https://${DOMAIN}  (TV: https://${DOMAIN}/tv)"
+    echo "Probe WS (Public) : wss://${DOMAIN}/ws/probe"
+    echo "SSH Recovery      : ssh -L ${LOCAL_GATEWAY_PORT}:127.0.0.1:${LOCAL_GATEWAY_PORT} <user>@${routed_ip}"
+  elif [[ "$ACCESS_MODE" == "tunnel" ]]; then
     echo "Access Mode       : Cloudflared Zero Trust Tunnel"
     echo "Cloudflare Setup  : Zero Trust -> Tunnels -> Public Hostname:"
     echo "                    Domain: ${DOMAIN}  -->  Service: HTTP://gateway:80"

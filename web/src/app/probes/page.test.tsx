@@ -164,4 +164,57 @@ describe("ProbesPage", () => {
     await user.type(routedInput, "10.20.30.40:8080");
     expect(screen.getAllByText(/ws:\/\/10\.20\.30\.40:8080\/ws\/probe/).length).toBeGreaterThan(0);
   });
+
+  it("auto-populates canonical embedded domain WSS endpoint from /api/settings/domain", async () => {
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/probes" && method === "GET") {
+        return new Response(JSON.stringify(probeState), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/settings/domain" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            ingress_mode: "embedded_tls",
+            domain: "smoker.isp-noc.co.id",
+            effective_probe_ws_url: "wss://smoker.isp-noc.co.id/ws/probe",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/probes" && method === "POST") {
+        const created = makeProbe({
+          id: "00000000-0000-7000-8000-000000000009",
+          name: "Edge-JKT",
+          is_local: false,
+        });
+        return new Response(
+          JSON.stringify({ probe: created, token: "smk_live_domain_tok" }),
+          { status: 201, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(<ProbesPage />);
+    expect(await screen.findByText("Local Central Probe")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Add Probe" }));
+    await user.type(screen.getByLabelText("Probe Name *"), "Edge-JKT");
+    await user.click(screen.getByRole("button", { name: "Generate Token & Snippet" }));
+
+    expect(
+      await screen.findByRole("button", {
+        name: /Canonical Domain \(smoker\.isp-noc\.co\.id\)/i,
+      })
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/wss:\/\/smoker\.isp-noc\.co\.id\/ws\/probe/).length
+    ).toBeGreaterThan(0);
+  });
 });

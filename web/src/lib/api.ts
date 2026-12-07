@@ -30,6 +30,12 @@ export type ShareTarget = components["schemas"]["ShareTarget"];
 export type ShareDefaultWindow = components["schemas"]["ShareDefaultWindow"];
 export type ShareSeriesResponse = components["schemas"]["ShareSeriesResponse"];
 export type ShareLinkResponse = components["schemas"]["ShareLinkResponse"];
+export type CertInfo = components["schemas"]["CertInfo"];
+export type DomainSettings = components["schemas"]["DomainSettings"];
+export type DomainSettingsInput = components["schemas"]["DomainSettingsInput"];
+export type DomainPreflightRequest = components["schemas"]["DomainPreflightRequest"];
+export type DomainPreflightResponse = components["schemas"]["DomainPreflightResponse"];
+export type ProxySnippetResponse = components["schemas"]["ProxySnippetResponse"];
 
 export class ApiError extends Error {
   status: number;

@@ -66,7 +66,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   auth.ShouldUseSecureCookie(s.cfg.CookieSecure, r),
+		Secure:   auth.ShouldUseSecureCookieWithTrust(s.cfg.CookieSecure, r, s.trustedProxies),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(ttl.Seconds()),
 	})
@@ -79,7 +79,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   auth.ShouldUseSecureCookie(s.cfg.CookieSecure, r),
+		Secure:   auth.ShouldUseSecureCookieWithTrust(s.cfg.CookieSecure, r, s.trustedProxies),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -253,7 +253,7 @@ func (s *Server) authorizeTVRequest(w http.ResponseWriter, r *http.Request) bool
 					Value:    kioskToken,
 					Path:     "/",
 					HttpOnly: true,
-					Secure:   auth.ShouldUseSecureCookie(s.cfg.CookieSecure, r),
+					Secure:   auth.ShouldUseSecureCookieWithTrust(s.cfg.CookieSecure, r, s.trustedProxies),
 					SameSite: http.SameSiteLaxMode,
 					MaxAge:   365 * 24 * 3600,
 				})
@@ -1317,15 +1317,14 @@ func (s *Server) handleCreateTargetShareLink(w http.ResponseWriter, r *http.Requ
 	}
 
 	ttlHours := 168
-	effectiveBase := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
+	explicitBase := ""
 	if st, err := s.store.GetSettings(r.Context()); err == nil {
-		if b := strings.TrimRight(strings.TrimSpace(st.PublicBaseURL), "/"); b != "" {
-			effectiveBase = b
-		}
+		explicitBase = st.PublicBaseURL
 		if st.ShareLinkTTLHours > 0 || st.AlertLinkMode != "" || !st.UpdatedAt.IsZero() {
 			ttlHours = st.ShareLinkTTLHours
 		}
 	}
+	effectiveBase := s.effectivePublicBaseURL(explicitBase)
 	if body.TTLHours != nil {
 		if *body.TTLHours < 0 || *body.TTLHours > 8760 {
 			writeProblem(w, r, http.StatusBadRequest, "validation_error", "ttl_hours must be between 0 and 8760")
@@ -1897,19 +1896,18 @@ func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request) 
 	}
 
 	alertingState := "ON"
-	effectiveBaseURL := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
+	explicitBase := ""
 	effectiveTZ := ""
 	if st, err := s.store.GetSettings(r.Context()); err == nil {
 		if !st.AlertingEnabled {
 			alertingState = "OFF"
 		}
-		if b := strings.TrimRight(strings.TrimSpace(st.PublicBaseURL), "/"); b != "" {
-			effectiveBaseURL = b
-		}
+		explicitBase = st.PublicBaseURL
 		if tz := strings.TrimSpace(st.AlertTimezone); tz != "" {
 			effectiveTZ = tz
 		}
 	}
+	effectiveBaseURL := s.effectivePublicBaseURL(explicitBase)
 	probes, _ := s.store.ListProbes(r.Context())
 	onlineProbes := 0
 	for _, p := range probes {
@@ -2103,10 +2101,7 @@ type settingsResponse struct {
 }
 
 func (s *Server) buildSettingsResponse(st db.SystemSettings) settingsResponse {
-	effBase := strings.TrimRight(strings.TrimSpace(st.PublicBaseURL), "/")
-	if effBase == "" {
-		effBase = strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
-	}
+	effBase := s.effectivePublicBaseURL(st.PublicBaseURL)
 	effTZ := strings.TrimSpace(st.AlertTimezone)
 	if effTZ == "" {
 		effTZ = strings.TrimSpace(os.Getenv("ALERT_TIMEZONE"))

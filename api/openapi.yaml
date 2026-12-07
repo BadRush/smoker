@@ -1010,6 +1010,85 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SystemSettings'
+  /api/settings/domain:
+    get:
+      operationId: getDomainSettings
+      responses:
+        '200':
+          description: Embedded domain & reverse proxy settings with live edge/TLS status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainSettings'
+    put:
+      operationId: updateDomainSettings
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DomainSettingsInput'
+      responses:
+        '200':
+          description: Domain & reverse proxy settings applied live
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainSettings'
+  /api/settings/domain/preflight:
+    post:
+      operationId: runDomainPreflight
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DomainPreflightRequest'
+      responses:
+        '200':
+          description: DNS, gateway reachability, and certificate preflight diagnostics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainPreflightResponse'
+  /api/settings/domain/proxy-snippet:
+    get:
+      operationId: getDomainProxySnippet
+      parameters:
+        - name: engine
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [nginx, caddy, traefik]
+        - name: domain
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Hardened reverse proxy snippet
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProxySnippetResponse'
+  /api/settings/domain/internal-ca.crt:
+    get:
+      operationId: downloadInternalCA
+      responses:
+        '200':
+          description: Internal Root CA certificate PEM
+          content:
+            application/x-x509-ca-cert:
+              schema:
+                type: string
 
 components:
   schemas:
@@ -1494,3 +1573,153 @@ components:
         path: { type: string }
         url: { type: string }
         expires_at: { type: string, format: date-time, nullable: true }
+    CertInfo:
+      type: object
+      required: [subject, issuer, dns_names, not_before, not_after, days_until_expiry, expired, expiring_soon]
+      properties:
+        subject: { type: string }
+        issuer: { type: string }
+        dns_names:
+          type: array
+          items: { type: string }
+        not_before: { type: string, format: date-time }
+        not_after: { type: string, format: date-time }
+        days_until_expiry: { type: integer }
+        key_algorithm: { type: string }
+        expired: { type: boolean }
+        expiring_soon: { type: boolean }
+    DomainSettings:
+      type: object
+      required:
+        - ingress_mode
+        - domain
+        - alias_domains
+        - tls_mode
+        - acme_email
+        - acme_staging
+        - cloudflare_token_set
+        - cloudflare_token_hint
+        - custom_cert_set
+        - custom_key_set
+        - custom_cert_pem
+        - force_https
+        - hsts_enabled
+        - block_direct_ip
+        - trusted_proxy_cidrs
+        - sync_public_base_url
+        - last_apply_status
+        - last_apply_error
+        - updated_at
+        - edge_managed
+        - edge_reachable
+        - public_ports_enabled
+        - app_port
+        - local_gateway_port
+        - cert_status
+        - tv_public_warning
+        - effective_public_base_url
+        - effective_probe_ws_url
+      properties:
+        ingress_mode: { type: string, enum: [direct, embedded_tls, external_proxy, tunnel] }
+        domain: { type: string }
+        alias_domains:
+          type: array
+          items: { type: string }
+        tls_mode: { type: string, enum: [off, acme_http, acme_dns_cloudflare, custom_pem, internal_ca] }
+        acme_email: { type: string }
+        acme_staging: { type: boolean }
+        cloudflare_token_set: { type: boolean }
+        cloudflare_token_hint: { type: string }
+        custom_cert_set: { type: boolean }
+        custom_key_set: { type: boolean }
+        custom_cert_pem: { type: string }
+        force_https: { type: boolean }
+        hsts_enabled: { type: boolean }
+        block_direct_ip: { type: boolean }
+        trusted_proxy_cidrs:
+          type: array
+          items: { type: string }
+        sync_public_base_url: { type: boolean }
+        last_apply_status: { type: string, enum: [idle, applied, failed] }
+        last_apply_error: { type: string }
+        last_applied_at: { type: string, format: date-time, nullable: true }
+        updated_at: { type: string, format: date-time }
+        edge_managed: { type: boolean }
+        edge_reachable: { type: boolean }
+        public_ports_enabled: { type: boolean }
+        app_port: { type: integer }
+        local_gateway_port: { type: integer }
+        cert_status: { type: string, enum: [none, active, expiring, expired, provisioning, awaiting_ports, external] }
+        cert_info:
+          $ref: '#/components/schemas/CertInfo'
+        tv_public_warning: { type: boolean }
+        effective_public_base_url: { type: string }
+        effective_probe_ws_url: { type: string }
+    DomainSettingsInput:
+      type: object
+      required: [ingress_mode]
+      properties:
+        ingress_mode: { type: string, enum: [direct, embedded_tls, external_proxy, tunnel] }
+        domain: { type: string }
+        alias_domains:
+          type: array
+          items: { type: string }
+        tls_mode: { type: string, enum: [off, acme_http, acme_dns_cloudflare, custom_pem, internal_ca] }
+        acme_email: { type: string }
+        acme_staging: { type: boolean }
+        cloudflare_api_token: { type: string }
+        clear_cloudflare_token: { type: boolean }
+        custom_cert_pem: { type: string }
+        custom_key_pem: { type: string }
+        clear_custom_cert: { type: boolean }
+        force_https: { type: boolean }
+        hsts_enabled: { type: boolean }
+        block_direct_ip: { type: boolean }
+        trusted_proxy_cidrs:
+          type: array
+          items: { type: string }
+        sync_public_base_url: { type: boolean }
+    DomainPreflightRequest:
+      type: object
+      required: [domain]
+      properties:
+        ingress_mode: { type: string }
+        domain: { type: string }
+        alias_domains:
+          type: array
+          items: { type: string }
+        tls_mode: { type: string }
+        custom_cert_pem: { type: string }
+        custom_key_pem: { type: string }
+    DomainPreflightResponse:
+      type: object
+      required: [ok, domain, dns_a, dns_aaaa, dns_resolved, private_ip_detected, edge_reachable, public_ports_enabled, warnings, errors]
+      properties:
+        ok: { type: boolean }
+        domain: { type: string }
+        dns_a:
+          type: array
+          items: { type: string }
+        dns_aaaa:
+          type: array
+          items: { type: string }
+        dns_resolved: { type: boolean }
+        private_ip_detected: { type: boolean }
+        edge_reachable: { type: boolean }
+        public_ports_enabled: { type: boolean }
+        cert_valid: { type: boolean }
+        cert_info:
+          $ref: '#/components/schemas/CertInfo'
+        warnings:
+          type: array
+          items: { type: string }
+        errors:
+          type: array
+          items: { type: string }
+    ProxySnippetResponse:
+      type: object
+      required: [engine, domain, snippet]
+      properties:
+        engine: { type: string }
+        domain: { type: string }
+        snippet: { type: string }

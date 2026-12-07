@@ -52,6 +52,7 @@ type Hub struct {
 	jwtSecret        string
 	nocTVAllowUnauth bool
 	nocTVKioskToken  string
+	allowedOrigins   []string
 
 	mu         sync.RWMutex
 	probes     map[uuid.UUID]*probeConn
@@ -81,6 +82,30 @@ func (h *Hub) SetNocTVKioskToken(token string) {
 	h.mu.Lock()
 	h.nocTVKioskToken = strings.TrimSpace(token)
 	h.mu.Unlock()
+}
+
+func (h *Hub) SetAllowedOrigins(hosts []string) {
+	clean := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		trimmed := strings.ToLower(strings.TrimSpace(host))
+		if trimmed != "" {
+			clean = append(clean, trimmed)
+		}
+	}
+	h.mu.Lock()
+	h.allowedOrigins = clean
+	h.mu.Unlock()
+}
+
+func (h *Hub) allowedOriginsSnapshot() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if len(h.allowedOrigins) == 0 {
+		return nil
+	}
+	out := make([]string, len(h.allowedOrigins))
+	copy(out, h.allowedOrigins)
+	return out
 }
 
 func (h *Hub) tvSecuritySnapshot() (bool, string) {
@@ -562,8 +587,15 @@ func (h *Hub) HandleLiveWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !auth.IsAllowedOrigin(origin, r.Host, h.allowedOriginsSnapshot()) {
+			http.Error(w, "origin not allowed", http.StatusForbidden)
+			return
+		}
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: true, // Explicit same-origin + canonical domain validation enforced above
 	})
 	if err != nil {
 		return

@@ -285,7 +285,15 @@ func (e *Evaluator) SetSyncDispatch(sync bool) {
 }
 
 func (e *Evaluator) SetPublicBaseURL(baseURL string) {
+	e.mu.Lock()
 	e.publicBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	e.mu.Unlock()
+}
+
+func (e *Evaluator) getPublicBaseURL() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.publicBaseURL
 }
 
 func (e *Evaluator) SetShareSigningSecret(secret string) {
@@ -425,7 +433,7 @@ func (e *Evaluator) ClearIncidentState(ruleID uuid.UUID, targetID *uuid.UUID) {
 }
 
 func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
-	effectiveBaseURL := e.publicBaseURL
+	effectiveBaseURL := e.getPublicBaseURL()
 	effectiveTimezone := ""
 	effectiveAlertLinkMode := "share"
 	effectiveShareTTLHours := 168

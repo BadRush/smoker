@@ -138,8 +138,55 @@ func (s *Store) EnsureBootstrap(ctx context.Context, cfg config.CentralConfig) e
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_tv_presets_single_default
 			ON tv_presets (is_default)
 			WHERE is_default = TRUE;
+		CREATE TABLE IF NOT EXISTS ingress_settings (
+			id                        SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+			ingress_mode              TEXT        NOT NULL DEFAULT 'direct'
+			                          CHECK (ingress_mode IN ('direct', 'embedded_tls', 'external_proxy', 'tunnel')),
+			domain                    TEXT        NOT NULL DEFAULT '',
+			alias_domains             JSONB       NOT NULL DEFAULT '[]'::jsonb,
+			tls_mode                  TEXT        NOT NULL DEFAULT 'off'
+			                          CHECK (tls_mode IN ('off', 'acme_http', 'acme_dns_cloudflare', 'custom_pem', 'internal_ca')),
+			acme_email                TEXT        NOT NULL DEFAULT '',
+			acme_staging              BOOLEAN     NOT NULL DEFAULT FALSE,
+			cloudflare_api_token_enc  BYTEA,
+			custom_cert_pem           TEXT        NOT NULL DEFAULT '',
+			custom_key_pem_enc        BYTEA,
+			force_https               BOOLEAN     NOT NULL DEFAULT TRUE,
+			hsts_enabled              BOOLEAN     NOT NULL DEFAULT FALSE,
+			block_direct_ip           BOOLEAN     NOT NULL DEFAULT TRUE,
+			trusted_proxy_cidrs       JSONB       NOT NULL DEFAULT '["127.0.0.1/32","::1/128","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","fc00::/7"]'::jsonb,
+			sync_public_base_url      BOOLEAN     NOT NULL DEFAULT TRUE,
+			last_apply_status         TEXT        NOT NULL DEFAULT 'idle'
+			                          CHECK (last_apply_status IN ('idle', 'applied', 'failed')),
+			last_apply_error          TEXT        NOT NULL DEFAULT '',
+			last_applied_at           TIMESTAMPTZ,
+			updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		INSERT INTO ingress_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 	`); err != nil {
 		return fmt.Errorf("seed system_settings: %w", err)
+	}
+
+	// Seed initial ingress settings from ENV on fresh bootstrap only (never overwrite UI-managed config).
+	if cfg.Domain != "" || cfg.ExternalAccessMode != "direct" {
+		initTLS := "off"
+		if cfg.ExternalAccessMode == "embedded_tls" && cfg.Domain != "" {
+			initTLS = "acme_http"
+		}
+		if _, err := s.pool.Exec(ctx, `
+			UPDATE ingress_settings
+			SET ingress_mode = $1,
+			    domain = $2,
+			    tls_mode = $3,
+			    acme_email = $4,
+			    updated_at = NOW()
+			WHERE id = 1
+			  AND ingress_mode = 'direct'
+			  AND domain = ''
+			  AND last_apply_status = 'idle'
+		`, cfg.ExternalAccessMode, cfg.Domain, initTLS, cfg.ACMEEmail); err != nil {
+			return fmt.Errorf("seed ingress_settings from env: %w", err)
+		}
 	}
 
 	if cfg.LocalProbeAutoEnroll {
@@ -1715,6 +1762,152 @@ func (s *Store) UpdateSettingsAndRetention(ctx context.Context, rawDays, aggDays
 		BrandName:        &brandName,
 		AlertingEnabled:  alertingEnabled,
 	})
+}
+
+// --- Ingress / Domain Settings ---
+
+const ingressSelectCols = `
+	ingress_mode, domain, alias_domains, tls_mode, acme_email, acme_staging,
+	cloudflare_api_token_enc, custom_cert_pem, custom_key_pem_enc,
+	force_https, hsts_enabled, block_direct_ip, trusted_proxy_cidrs,
+	sync_public_base_url, last_apply_status, last_apply_error, last_applied_at, updated_at
+`
+
+func scanIngressSettings(row pgx.Row) (IngressSettings, error) {
+	var st IngressSettings
+	var aliasRaw, cidrRaw []byte
+	err := row.Scan(
+		&st.IngressMode,
+		&st.Domain,
+		&aliasRaw,
+		&st.TLSMode,
+		&st.ACMEEmail,
+		&st.ACMEStaging,
+		&st.CloudflareAPITokenEnc,
+		&st.CustomCertPEM,
+		&st.CustomKeyPEMEnc,
+		&st.ForceHTTPS,
+		&st.HSTSEnabled,
+		&st.BlockDirectIP,
+		&cidrRaw,
+		&st.SyncPublicBaseURL,
+		&st.LastApplyStatus,
+		&st.LastApplyError,
+		&st.LastAppliedAt,
+		&st.UpdatedAt,
+	)
+	if err != nil {
+		return st, err
+	}
+	if len(aliasRaw) > 0 {
+		_ = json.Unmarshal(aliasRaw, &st.AliasDomains)
+	}
+	if st.AliasDomains == nil {
+		st.AliasDomains = []string{}
+	}
+	if len(cidrRaw) > 0 {
+		_ = json.Unmarshal(cidrRaw, &st.TrustedProxyCIDRs)
+	}
+	if len(st.TrustedProxyCIDRs) == 0 {
+		st.TrustedProxyCIDRs = auth.DefaultTrustedProxyCIDRs()
+	}
+	return st, nil
+}
+
+func (s *Store) GetIngressSettings(ctx context.Context) (IngressSettings, error) {
+	st, err := scanIngressSettings(s.pool.QueryRow(ctx, `SELECT `+ingressSelectCols+` FROM ingress_settings WHERE id = 1`))
+	return st, mapPGError(err)
+}
+
+func (s *Store) UpdateIngressSettings(ctx context.Context, in IngressUpdateInput) (IngressSettings, error) {
+	prev, err := s.GetIngressSettings(ctx)
+	if err != nil {
+		return prev, err
+	}
+
+	cfTokEnc := prev.CloudflareAPITokenEnc
+	if in.UpdateCloudflareToken {
+		cfTokEnc = in.CloudflareAPITokenEnc
+	}
+	customCert := prev.CustomCertPEM
+	if in.UpdateCustomCert {
+		customCert = in.CustomCertPEM
+	}
+	customKeyEnc := prev.CustomKeyPEMEnc
+	if in.UpdateCustomKey {
+		customKeyEnc = in.CustomKeyPEMEnc
+	}
+
+	aliases := in.AliasDomains
+	if aliases == nil {
+		aliases = []string{}
+	}
+	aliasJSON, err := json.Marshal(aliases)
+	if err != nil {
+		return prev, fmt.Errorf("marshal alias_domains: %w", err)
+	}
+
+	cidrs := in.TrustedProxyCIDRs
+	if len(cidrs) == 0 {
+		cidrs = auth.DefaultTrustedProxyCIDRs()
+	}
+	cidrJSON, err := json.Marshal(cidrs)
+	if err != nil {
+		return prev, fmt.Errorf("marshal trusted_proxy_cidrs: %w", err)
+	}
+
+	applyStatus := in.LastApplyStatus
+	if applyStatus == "" {
+		applyStatus = prev.LastApplyStatus
+	}
+	if applyStatus == "" {
+		applyStatus = "idle"
+	}
+	lastAppliedAt := prev.LastAppliedAt
+	if in.LastAppliedAt != nil {
+		lastAppliedAt = in.LastAppliedAt
+	}
+
+	st, err := scanIngressSettings(s.pool.QueryRow(ctx, `
+		UPDATE ingress_settings
+		SET ingress_mode = $1,
+		    domain = $2,
+		    alias_domains = $3::jsonb,
+		    tls_mode = $4,
+		    acme_email = $5,
+		    acme_staging = $6,
+		    cloudflare_api_token_enc = $7,
+		    custom_cert_pem = $8,
+		    custom_key_pem_enc = $9,
+		    force_https = $10,
+		    hsts_enabled = $11,
+		    block_direct_ip = $12,
+		    trusted_proxy_cidrs = $13::jsonb,
+		    sync_public_base_url = $14,
+		    last_apply_status = $15,
+		    last_apply_error = $16,
+		    last_applied_at = $17,
+		    updated_at = NOW()
+		WHERE id = 1
+		RETURNING `+ingressSelectCols,
+		in.IngressMode, in.Domain, string(aliasJSON), in.TLSMode, in.ACMEEmail, in.ACMEStaging,
+		cfTokEnc, customCert, customKeyEnc,
+		in.ForceHTTPS, in.HSTSEnabled, in.BlockDirectIP, string(cidrJSON),
+		in.SyncPublicBaseURL, applyStatus, in.LastApplyError, lastAppliedAt,
+	))
+	return st, mapPGError(err)
+}
+
+func (s *Store) RecordIngressApplyResult(ctx context.Context, status, errMsg string, appliedAt *time.Time) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE ingress_settings
+		SET last_apply_status = $1,
+		    last_apply_error = $2,
+		    last_applied_at = COALESCE($3, last_applied_at),
+		    updated_at = NOW()
+		WHERE id = 1
+	`, status, errMsg, appliedAt)
+	return mapPGError(err)
 }
 
 // --- TV Display Presets ---

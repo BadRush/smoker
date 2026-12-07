@@ -18,6 +18,7 @@ import (
 	"smoker/internal/central/config"
 	"smoker/internal/central/db"
 	"smoker/internal/central/ingest"
+	"smoker/internal/central/ingress"
 	"smoker/internal/protocol"
 )
 
@@ -102,41 +103,60 @@ type IncidentStateClearer interface {
 }
 
 type Dependencies struct {
-	Config        config.CentralConfig
-	Store         Store
-	Cache         *ingest.RollingCache
-	Hub           HubController
-	Notifier      *alerts.Notifier
-	IncidentState IncidentStateClearer
-	AESKey        []byte
+	Config         config.CentralConfig
+	Store          Store
+	Cache          *ingest.RollingCache
+	Hub            HubController
+	Notifier       *alerts.Notifier
+	IncidentState  IncidentStateClearer
+	Ingress        *ingress.Manager
+	TrustedProxies *auth.TrustedProxyMatcher
+	AESKey         []byte
 }
 
 type Server struct {
-	cfg           config.CentralConfig
-	store         Store
-	cache         *ingest.RollingCache
-	hub           HubController
-	notifier      *alerts.Notifier
-	incidentState IncidentStateClearer
-	aesKey        []byte
-	limiter       *auth.LoginRateLimiter
-	tvMu          sync.RWMutex
-	tvAllowUnauth bool
-	tvKioskToken  string
+	cfg              config.CentralConfig
+	store            Store
+	cache            *ingest.RollingCache
+	hub              HubController
+	notifier         *alerts.Notifier
+	incidentState    IncidentStateClearer
+	ingress          *ingress.Manager
+	trustedProxies   *auth.TrustedProxyMatcher
+	aesKey           []byte
+	limiter          *auth.LoginRateLimiter
+	preflightLimiter *auth.LoginRateLimiter
+	domainIdem       *domainIdempotencyCache
+	tvMu             sync.RWMutex
+	tvAllowUnauth    bool
+	tvKioskToken     string
 }
 
 func NewRouter(deps Dependencies) http.Handler {
+	trusted := deps.TrustedProxies
+	if trusted == nil {
+		trusted = auth.DefaultTrustedProxyMatcher()
+	}
+	loginLimiter := auth.NewLoginRateLimiter(12, time.Minute)
+	loginLimiter.SetTrustedProxies(trusted)
+	preflightLimiter := auth.NewLoginRateLimiter(10, time.Minute)
+	preflightLimiter.SetTrustedProxies(trusted)
+
 	s := &Server{
-		cfg:           deps.Config,
-		store:         deps.Store,
-		cache:         deps.Cache,
-		hub:           deps.Hub,
-		notifier:      deps.Notifier,
-		incidentState: deps.IncidentState,
-		aesKey:        deps.AESKey,
-		limiter:       auth.NewLoginRateLimiter(12, time.Minute),
-		tvAllowUnauth: deps.Config.NocTVAllowUnauth,
-		tvKioskToken:  strings.TrimSpace(deps.Config.NocTVKioskToken),
+		cfg:              deps.Config,
+		store:            deps.Store,
+		cache:            deps.Cache,
+		hub:              deps.Hub,
+		notifier:         deps.Notifier,
+		incidentState:    deps.IncidentState,
+		ingress:          deps.Ingress,
+		trustedProxies:   trusted,
+		aesKey:           deps.AESKey,
+		limiter:          loginLimiter,
+		preflightLimiter: preflightLimiter,
+		domainIdem:       newDomainIdempotencyCache(),
+		tvAllowUnauth:    deps.Config.NocTVAllowUnauth,
+		tvKioskToken:     strings.TrimSpace(deps.Config.NocTVKioskToken),
 	}
 	if s.store != nil {
 		if st, err := s.store.GetSettings(context.Background()); err == nil {
@@ -241,6 +261,11 @@ func NewRouter(deps Dependencies) http.Handler {
 
 		pr.Get("/api/settings", s.handleGetSettings)
 		pr.Put("/api/settings", s.handleUpdateSettings)
+		pr.Get("/api/settings/domain", s.handleGetDomainSettings)
+		pr.Put("/api/settings/domain", s.handleUpdateDomainSettings)
+		pr.Post("/api/settings/domain/preflight", s.handleDomainPreflight)
+		pr.Get("/api/settings/domain/proxy-snippet", s.handleGetDomainProxySnippet)
+		pr.Get("/api/settings/domain/internal-ca.crt", s.handleDownloadInternalCA)
 	})
 
 	return r

@@ -121,6 +121,11 @@ Jalankan wizard interaktif untuk instalasi **Central Server** maupun **Remote Pr
 
 Atau jalankan langsung dalam mode non-interaktif sesuai topologi jaringan:
 
+- **Central — Mode Embedded Domain + Auto-TLS (Caddy 2 Bawaan)**:
+  ```bash
+  ./scripts/setup.sh --role central --access domain --domain smoker.example.com --email noc@example.com
+  ```
+  Otomatis mengaktifkan `docker-compose.domain.yml` (port `80`/`443` + HTTP/3), menerbitkan sertifikat TLS otomatis (ACME HTTP-01, Cloudflare DNS-01 di balik NAT, Custom PEM, atau Internal CA), **memblokir akses IP langsung** saat domain aktif, serta menjaga loopback terisolasi `127.0.0.1:18080` untuk `smoker-probe-local` & recovery SSH tunnel. Pengaturan domain dapat dikelola live lewat `/settings?tab=domain`.
 - **Central — Mode Direct / Routed LAN / VPN**:
   ```bash
   ./scripts/setup.sh --role central --access direct --port 8080
@@ -158,8 +163,9 @@ Seluruh template konfigurasi tersedia di [`.env.example`](.env.example). Variabe
 
 | Variabel | Default | Keterangan |
 | :--- | :--- | :--- |
-| `EXTERNAL_ACCESS_MODE` | `direct` | Topologi akses Central: `direct`, `nginx`, atau `tunnel` |
-| `APP_PORT` / `GATEWAY_BIND_ADDR` | `8080` / `0.0.0.0` | Port & bind address `smoker-gateway` |
+| `EXTERNAL_ACCESS_MODE` | `direct` | Topologi akses Central: `direct`, `domain` (`embedded_tls`), `nginx` (`external_proxy`), atau `tunnel` |
+| `APP_PORT` / `GATEWAY_BIND_ADDR` | `8080` / `0.0.0.0` | Port & bind address `smoker-gateway` (`LOCAL_GATEWAY_PORT=18080` khusus loopback local probe & recovery) |
+| `DOMAIN` / `ACME_EMAIL` | *(kosong)* | Domain kanonik & email ACME Let's Encrypt awal (dapat diubah live dari `/settings?tab=domain`) |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / *(dev default)* | Kredensial admin awal (segera ganti untuk produksi; password juga bisa diubah di `/settings`) |
 | `JWT_SECRET` / `APP_ENCRYPTION_KEY` | *(dev default)* | Kunci rahasia `>= 32` karakter untuk sesi JWT & enkripsi AES-256-GCM kredensial alert |
 | `NOC_TV_ALLOW_UNAUTH` | `true` | Izinkan akses read-only `/tv` tanpa login admin di jaringan internal |

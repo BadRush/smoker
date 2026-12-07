@@ -614,6 +614,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/settings/domain": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getDomainSettings"];
+        put: operations["updateDomainSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/domain/preflight": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["runDomainPreflight"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/domain/proxy-snippet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getDomainProxySnippet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/domain/internal-ca.crt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["downloadInternalCA"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1039,6 +1103,104 @@ export interface components {
             url: string;
             /** Format: date-time */
             expires_at?: string | null;
+        };
+        CertInfo: {
+            subject: string;
+            issuer: string;
+            dns_names: string[];
+            /** Format: date-time */
+            not_before: string;
+            /** Format: date-time */
+            not_after: string;
+            days_until_expiry: number;
+            key_algorithm?: string;
+            expired: boolean;
+            expiring_soon: boolean;
+        };
+        DomainSettings: {
+            /** @enum {string} */
+            ingress_mode: "direct" | "embedded_tls" | "external_proxy" | "tunnel";
+            domain: string;
+            alias_domains: string[];
+            /** @enum {string} */
+            tls_mode: "off" | "acme_http" | "acme_dns_cloudflare" | "custom_pem" | "internal_ca";
+            acme_email: string;
+            acme_staging: boolean;
+            cloudflare_token_set: boolean;
+            cloudflare_token_hint: string;
+            custom_cert_set: boolean;
+            custom_key_set: boolean;
+            custom_cert_pem: string;
+            force_https: boolean;
+            hsts_enabled: boolean;
+            block_direct_ip: boolean;
+            trusted_proxy_cidrs: string[];
+            sync_public_base_url: boolean;
+            /** @enum {string} */
+            last_apply_status: "idle" | "applied" | "failed";
+            last_apply_error: string;
+            /** Format: date-time */
+            last_applied_at?: string | null;
+            /** Format: date-time */
+            updated_at: string;
+            edge_managed: boolean;
+            edge_reachable: boolean;
+            public_ports_enabled: boolean;
+            app_port: number;
+            local_gateway_port: number;
+            /** @enum {string} */
+            cert_status: "none" | "active" | "expiring" | "expired" | "provisioning" | "awaiting_ports" | "external";
+            cert_info?: components["schemas"]["CertInfo"];
+            tv_public_warning: boolean;
+            effective_public_base_url: string;
+            effective_probe_ws_url: string;
+        };
+        DomainSettingsInput: {
+            /** @enum {string} */
+            ingress_mode: "direct" | "embedded_tls" | "external_proxy" | "tunnel";
+            domain?: string;
+            alias_domains?: string[];
+            /** @enum {string} */
+            tls_mode?: "off" | "acme_http" | "acme_dns_cloudflare" | "custom_pem" | "internal_ca";
+            acme_email?: string;
+            acme_staging?: boolean;
+            cloudflare_api_token?: string;
+            clear_cloudflare_token?: boolean;
+            custom_cert_pem?: string;
+            custom_key_pem?: string;
+            clear_custom_cert?: boolean;
+            force_https?: boolean;
+            hsts_enabled?: boolean;
+            block_direct_ip?: boolean;
+            trusted_proxy_cidrs?: string[];
+            sync_public_base_url?: boolean;
+        };
+        DomainPreflightRequest: {
+            ingress_mode?: string;
+            domain: string;
+            alias_domains?: string[];
+            tls_mode?: string;
+            custom_cert_pem?: string;
+            custom_key_pem?: string;
+        };
+        DomainPreflightResponse: {
+            ok: boolean;
+            domain: string;
+            dns_a: string[];
+            dns_aaaa: string[];
+            dns_resolved: boolean;
+            private_ip_detected: boolean;
+            edge_reachable: boolean;
+            public_ports_enabled: boolean;
+            cert_valid?: boolean;
+            cert_info?: components["schemas"]["CertInfo"];
+            warnings: string[];
+            errors: string[];
+        };
+        ProxySnippetResponse: {
+            engine: string;
+            domain: string;
+            snippet: string;
         };
     };
     responses: never;
@@ -2339,6 +2501,119 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemSettings"];
+                };
+            };
+        };
+    };
+    getDomainSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Embedded domain & reverse proxy settings with live edge/TLS status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainSettings"];
+                };
+            };
+        };
+    };
+    updateDomainSettings: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DomainSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description Domain & reverse proxy settings applied live */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainSettings"];
+                };
+            };
+        };
+    };
+    runDomainPreflight: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DomainPreflightRequest"];
+            };
+        };
+        responses: {
+            /** @description DNS, gateway reachability, and certificate preflight diagnostics */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainPreflightResponse"];
+                };
+            };
+        };
+    };
+    getDomainProxySnippet: {
+        parameters: {
+            query?: {
+                engine?: "nginx" | "caddy" | "traefik";
+                domain?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Hardened reverse proxy snippet */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxySnippetResponse"];
+                };
+            };
+        };
+    };
+    downloadInternalCA: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Internal Root CA certificate PEM */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-x509-ca-cert": string;
                 };
             };
         };

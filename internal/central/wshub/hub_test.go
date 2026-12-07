@@ -242,3 +242,45 @@ func TestHandleLiveWSShareScopeIsolation(t *testing.T) {
 		t.Fatalf("share WS received unexpected or leaked event: %s", string(raw))
 	}
 }
+
+func TestHandleLiveWSOriginGuard(t *testing.T) {
+	t.Parallel()
+
+	h := NewHub(nil, nil, "test-jwt-secret")
+	h.SetNocTVAllowUnauth(true)
+	h.SetAllowedOrigins([]string{"smoker.isp.co.id"})
+
+	// Cross-origin request MUST be rejected with 403 Forbidden
+	reqEvil := httptest.NewRequest(http.MethodGet, "http://smoker.isp.co.id/ws/live?scope=tv", nil)
+	reqEvil.Header.Set("Origin", "https://evil.example.com")
+	recEvil := httptest.NewRecorder()
+	h.HandleLiveWS(recEvil, reqEvil)
+	if recEvil.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed WebSocket Origin, got %d", recEvil.Code)
+	}
+
+	// Valid configured canonical domain origin passes Origin check and upgrades WS
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleLiveWS))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/live?scope=tv"
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Cross-origin dial fails handshake with 403
+	_, respEvil, errEvil := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"https://attacker.tld"}},
+	})
+	if errEvil == nil || respEvil == nil || respEvil.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin WS dial, got err=%v resp=%v", errEvil, respEvil)
+	}
+
+	// Allowed canonical domain origin succeeds
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"https://smoker.isp.co.id"}},
+	})
+	if err != nil {
+		t.Fatalf("expected allowed canonical domain WS dial to succeed, got %v", err)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "ok")
+}

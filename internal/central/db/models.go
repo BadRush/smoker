@@ -179,6 +179,50 @@ type SettingsUpdateInput struct {
 	NocTVKioskTokenEnc []byte
 }
 
+type IngressSettings struct {
+	IngressMode           string     `json:"ingress_mode"`
+	Domain                string     `json:"domain"`
+	AliasDomains          []string   `json:"alias_domains"`
+	TLSMode               string     `json:"tls_mode"`
+	ACMEEmail             string     `json:"acme_email"`
+	ACMEStaging           bool       `json:"acme_staging"`
+	CloudflareAPITokenEnc []byte     `json:"-"`
+	CustomCertPEM         string     `json:"-"`
+	CustomKeyPEMEnc       []byte     `json:"-"`
+	ForceHTTPS            bool       `json:"force_https"`
+	HSTSEnabled           bool       `json:"hsts_enabled"`
+	BlockDirectIP         bool       `json:"block_direct_ip"`
+	TrustedProxyCIDRs     []string   `json:"trusted_proxy_cidrs"`
+	SyncPublicBaseURL     bool       `json:"sync_public_base_url"`
+	LastApplyStatus       string     `json:"last_apply_status"`
+	LastApplyError        string     `json:"last_apply_error"`
+	LastAppliedAt         *time.Time `json:"last_applied_at,omitempty"`
+	UpdatedAt             time.Time  `json:"updated_at"`
+}
+
+type IngressUpdateInput struct {
+	IngressMode             string
+	Domain                  string
+	AliasDomains            []string
+	TLSMode                 string
+	ACMEEmail               string
+	ACMEStaging             bool
+	UpdateCloudflareToken   bool
+	CloudflareAPITokenEnc   []byte
+	UpdateCustomCert        bool
+	CustomCertPEM           string
+	UpdateCustomKey         bool
+	CustomKeyPEMEnc         []byte
+	ForceHTTPS              bool
+	HSTSEnabled             bool
+	BlockDirectIP           bool
+	TrustedProxyCIDRs       []string
+	SyncPublicBaseURL       bool
+	LastApplyStatus         string
+	LastApplyError          string
+	LastAppliedAt           *time.Time
+}
+
 type DeleteChannelResult struct {
 	Deleted           bool     `json:"deleted"`
 	UpdatedGroupCount int      `json:"updated_group_count"`

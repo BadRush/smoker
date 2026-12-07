@@ -16,6 +16,7 @@ import (
 	"smoker/internal/central/db"
 	"smoker/internal/central/httpapi"
 	"smoker/internal/central/ingest"
+	"smoker/internal/central/ingress"
 	"smoker/internal/central/wshub"
 )
 
@@ -66,17 +67,36 @@ func main() {
 	evaluator.SetPublicBaseURL(cfg.PublicBaseURL)
 	evaluator.SetShareSigningSecret(cfg.JWTSecret)
 
+	trustedProxies := auth.DefaultTrustedProxyMatcher()
+	edgeClient := ingress.NewCaddyClient(cfg.GatewayAdminURL)
+	ingressMgr := ingress.NewManager(store, edgeClient, aesKey, cfg.GatewayPublicPortsEnabled, cfg.AppPort, cfg.LocalGatewayPort)
+	ingressMgr.OnSync(func(st db.IngressSettings) {
+		if len(st.TrustedProxyCIDRs) > 0 {
+			_ = trustedProxies.SetCIDRs(st.TrustedProxyCIDRs)
+		}
+		var allowedHosts []string
+		if st.Domain != "" {
+			allowedHosts = append(allowedHosts, st.Domain)
+		}
+		allowedHosts = append(allowedHosts, st.AliasDomains...)
+		hub.SetAllowedOrigins(allowedHosts)
+		evaluator.SetPublicBaseURL(ingress.EffectivePublicBaseURL(st, "", cfg.PublicBaseURL))
+	})
+	ingressMgr.StartStartupReconciler(ctx)
+
 	go hub.RunStalenessMonitor(ctx)
 	go evaluator.Run(ctx)
 
 	router := httpapi.NewRouter(httpapi.Dependencies{
-		Config:        cfg,
-		Store:         store,
-		Cache:         cache,
-		Hub:           hub,
-		Notifier:      notifier,
-		IncidentState: evaluator,
-		AESKey:        aesKey,
+		Config:         cfg,
+		Store:          store,
+		Cache:          cache,
+		Hub:            hub,
+		Notifier:       notifier,
+		IncidentState:  evaluator,
+		Ingress:        ingressMgr,
+		TrustedProxies: trustedProxies,
+		AESKey:         aesKey,
 	})
 
 	srv := &http.Server{

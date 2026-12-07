@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import {
   Bell,
   FolderKanban,
+  Globe,
   Monitor,
   Settings,
   ShieldAlert,
@@ -27,10 +28,14 @@ import {
   SettingsTvSecurityTab,
 } from "@/components/settings/SettingsTvSecurityTab";
 import {
+  SettingsDomainTab,
+} from "@/components/settings/SettingsDomainTab";
+import {
   ApiError,
   apiRequest,
   type AlertChannel,
   type AlertRule,
+  type DomainSettings,
   type MatrixCell,
   type MatrixSnapshot,
   type Probe,
@@ -41,7 +46,13 @@ import {
 } from "@/lib/api";
 import { saveEvidenceBrandName } from "@/lib/export-chart-png";
 
-type SettingsTabKey = "general" | "notifications" | "rules" | "groups" | "tv";
+type SettingsTabKey =
+  | "general"
+  | "notifications"
+  | "rules"
+  | "groups"
+  | "tv"
+  | "domain";
 
 const VALID_TABS = new Set<SettingsTabKey>([
   "general",
@@ -49,6 +60,7 @@ const VALID_TABS = new Set<SettingsTabKey>([
   "rules",
   "groups",
   "tv",
+  "domain",
 ]);
 
 function parseInitialTabAndPrefill(): {
@@ -81,6 +93,9 @@ export default function SettingsPage() {
   const [rulePrefill, setRulePrefill] = useState<AlertRulePrefill | null>(null);
 
   const [settings, setSettings] = useState<SystemSettings | null>(null);
+  const [domainSettings, setDomainSettings] = useState<DomainSettings | null>(
+    null
+  );
   const [channels, setChannels] = useState<AlertChannel[]>([]);
   const [rules, setRules] = useState<AlertRule[]>([]);
   const [groups, setGroups] = useState<TargetGroup[]>([]);
@@ -115,15 +130,29 @@ export default function SettingsPage() {
       setSettings(s);
       saveEvidenceBrandName((s.brand_name ?? "").trim());
 
-      const [chRes, rRes, gRes, tRes, pRes, mRes, tvRes] = await Promise.all([
-        apiRequest<AlertChannel[]>("/api/alerts/channels").catch(() => [] as AlertChannel[]),
-        apiRequest<AlertRule[]>("/api/alerts/rules").catch(() => [] as AlertRule[]),
-        apiRequest<TargetGroup[]>("/api/groups").catch(() => [] as TargetGroup[]),
-        apiRequest<Target[]>("/api/targets").catch(() => [] as Target[]),
-        apiRequest<Probe[]>("/api/probes").catch(() => [] as Probe[]),
-        apiRequest<MatrixSnapshot>("/api/matrix").catch(() => null as MatrixSnapshot | null),
-        apiRequest<TVPreset[]>("/api/tv/presets").catch(() => [] as TVPreset[]),
-      ]);
+      const [chRes, rRes, gRes, tRes, pRes, mRes, tvRes, domRes] =
+        await Promise.all([
+          apiRequest<AlertChannel[]>("/api/alerts/channels").catch(
+            () => [] as AlertChannel[]
+          ),
+          apiRequest<AlertRule[]>("/api/alerts/rules").catch(
+            () => [] as AlertRule[]
+          ),
+          apiRequest<TargetGroup[]>("/api/groups").catch(
+            () => [] as TargetGroup[]
+          ),
+          apiRequest<Target[]>("/api/targets").catch(() => [] as Target[]),
+          apiRequest<Probe[]>("/api/probes").catch(() => [] as Probe[]),
+          apiRequest<MatrixSnapshot>("/api/matrix").catch(
+            () => null as MatrixSnapshot | null
+          ),
+          apiRequest<TVPreset[]>("/api/tv/presets").catch(
+            () => [] as TVPreset[]
+          ),
+          apiRequest<DomainSettings>("/api/settings/domain").catch(
+            () => null as DomainSettings | null
+          ),
+        ]);
 
       setChannels(Array.isArray(chRes) ? chRes : []);
       setRules(Array.isArray(rRes) ? rRes : []);
@@ -132,6 +161,7 @@ export default function SettingsPage() {
       setProbes(Array.isArray(pRes) ? pRes : []);
       setMatrixCells(Array.isArray(mRes?.cells) ? mRes.cells : []);
       setTvPresets(Array.isArray(tvRes) ? tvRes : []);
+      setDomainSettings(domRes);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login");
@@ -153,6 +183,15 @@ export default function SettingsPage() {
   }, []);
 
   const alertingPaused = settings?.alerting_enabled === false;
+
+  const domainBadge =
+    domainSettings?.ingress_mode === "embedded_tls"
+      ? "TLS"
+      : domainSettings?.ingress_mode === "external_proxy"
+      ? "PROXY"
+      : domainSettings?.ingress_mode === "tunnel"
+      ? "TUNNEL"
+      : "IP";
 
   const tabs: Array<{
     key: SettingsTabKey;
@@ -187,6 +226,13 @@ export default function SettingsPage() {
       icon: Monitor,
       badge: String(tvPresets.length),
     },
+    {
+      key: "domain",
+      label: "Domain & Proxy",
+      icon: Globe,
+      badge: domainBadge,
+      badgeTone: domainSettings?.tv_public_warning ? "warn" : "default",
+    },
   ];
 
   return (
@@ -212,6 +258,11 @@ export default function SettingsPage() {
               >
                 Alerting: {alertingPaused ? "PAUSED" : "ON"}
               </span>
+              {domainSettings?.domain && domainSettings.ingress_mode !== "direct" && (
+                <span className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-0.5 text-cyan-300">
+                  {domainSettings.domain}
+                </span>
+              )}
               <span className="rounded-full border border-border bg-surface px-2.5 py-0.5 text-zinc-300">
                 TZ: {settings.effective_alert_timezone || "Asia/Jakarta"}
               </span>
@@ -339,6 +390,16 @@ export default function SettingsPage() {
               <SettingsTvSecurityTab
                 settings={settings}
                 presets={tvPresets}
+                onSettingsUpdated={handleSettingsUpdated}
+                onReloadAll={loadAll}
+                onStatus={setStatusMsg}
+                onError={setErrMsg}
+              />
+            )}
+            {activeTab === "domain" && (
+              <SettingsDomainTab
+                domainSettings={domainSettings}
+                onDomainUpdated={setDomainSettings}
                 onSettingsUpdated={handleSettingsUpdated}
                 onReloadAll={loadAll}
                 onStatus={setStatusMsg}

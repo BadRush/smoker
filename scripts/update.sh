@@ -375,14 +375,22 @@ wait_central_healthy() {
 
 update_central() {
   local ts="$1"
-  local access_mode
+  local access_mode public_ports
   access_mode="$(read_env_var "${ROOT_DIR}/.env" "EXTERNAL_ACCESS_MODE")"
+  public_ports="$(read_env_var "${ROOT_DIR}/.env" "GATEWAY_PUBLIC_PORTS_ENABLED")"
 
+  local -a compose_files=(-f "${ROOT_DIR}/docker-compose.yml")
   local -a profile_args=()
+  local had_legacy_caddy="false"
+  if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-caddy'; then
+    had_legacy_caddy="true"
+  fi
+
   if [[ "$access_mode" == "tunnel" ]] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-cloudflared'; then
     profile_args=(--profile tunnel)
-  elif [[ "$access_mode" == "tls" ]] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-caddy'; then
-    profile_args=(--profile tls)
+  fi
+  if [[ "$access_mode" == "domain" || "$access_mode" == "embedded_tls" || "$access_mode" == "tls" || "$public_ports" == "true" || "$had_legacy_caddy" == "true" ]]; then
+    compose_files+=(-f "${ROOT_DIR}/docker-compose.domain.yml")
   fi
 
   local -a build_flags=()
@@ -403,27 +411,32 @@ update_central() {
   if [[ ${#target_services[@]} -gt 0 ]]; then
     build_order=("${target_services[@]}")
   else
-    build_order=(central probe-local web)
+    build_order=(gateway central probe-local web)
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
     log_info "[dry-run] Would build sequentially (COMPOSE_BAKE=false): ${build_order[*]}"
-    log_info "[dry-run] Would run: docker compose ${profile_args[*]:-} up -d --no-build ${target_services[*]:-}"
+    log_info "[dry-run] Would run: docker compose ${compose_files[*]} ${profile_args[*]:-} up -d --no-build ${target_services[*]:-}"
     return
+  fi
+
+  if [[ "$had_legacy_caddy" == "true" ]]; then
+    log_info "Removing legacy smoker-caddy container (replaced by unified Caddy smoker-gateway)..."
+    docker rm -f smoker-caddy >/dev/null 2>&1 || true
   fi
 
   export COMPOSE_BAKE=false
   local svc
   for svc in "${build_order[@]}"; do
     log_info "Building service '${svc}' sequentially..."
-    docker compose ${profile_args[@]+"${profile_args[@]}"} build ${build_flags[@]+"${build_flags[@]}"} "$svc"
+    docker compose "${compose_files[@]}" ${profile_args[@]+"${profile_args[@]}"} build ${build_flags[@]+"${build_flags[@]}"} "$svc"
     if [[ "$DO_PRUNE" == "true" ]]; then
       docker image prune -f >/dev/null 2>&1 || true
     fi
   done
 
   log_info "Updating and starting Central containers..."
-  docker compose ${profile_args[@]+"${profile_args[@]}"} up -d --no-build ${target_services[@]+"${target_services[@]}"}
+  docker compose "${compose_files[@]}" ${profile_args[@]+"${profile_args[@]}"} up -d --no-build ${target_services[@]+"${target_services[@]}"}
 
   wait_central_healthy
 }

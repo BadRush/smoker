@@ -17,6 +17,7 @@ logs:
 
 build:
 	docker compose config -q
+	docker compose -f docker-compose.yml -f docker-compose.domain.yml config -q
 	docker compose build
 
 test-go:

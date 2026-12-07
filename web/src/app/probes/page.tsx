@@ -20,6 +20,7 @@ import {
   ApiError,
   apiRequest,
   type CreateProbeResponse,
+  type DomainSettings,
   type Probe,
 } from "@/lib/api";
 
@@ -41,6 +42,8 @@ export default function ProbesPage() {
   const [provisioned, setProvisioned] = useState<CreateProbeResponse | null>(
     null
   );
+  const [canonicalProbeWsUrl, setCanonicalProbeWsUrl] = useState("");
+  const [canonicalDomain, setCanonicalDomain] = useState("");
   const [uplinkMode, setUplinkMode] = useState<"public" | "routed">("public");
   const [routedAddr, setRoutedAddr] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -63,6 +66,16 @@ export default function ProbesPage() {
 
   useEffect(() => {
     void loadProbes();
+    void apiRequest<DomainSettings>("/api/settings/domain")
+      .then((dom) => {
+        if (dom?.effective_probe_ws_url) {
+          setCanonicalProbeWsUrl(dom.effective_probe_ws_url);
+          setCanonicalDomain(dom.domain ?? "");
+        }
+      })
+      .catch(() => {
+        // Optional sync: fall back to current browser host when unconfigured
+      });
     const t = setInterval(() => void loadProbes(), 5000);
     return () => clearInterval(t);
   }, [loadProbes]);
@@ -205,6 +218,9 @@ export default function ProbesPage() {
       const clean = routedAddr.trim().replace(/^wss?:\/\//i, "").replace(/\/ws\/probe\/?$/i, "").replace(/\/+$/, "");
       return `ws://${clean || fallbackHost}/ws/probe`;
     }
+    if (canonicalProbeWsUrl) {
+      return canonicalProbeWsUrl;
+    }
     if (typeof window === "undefined") return "wss://your-smoker-domain/ws/probe";
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     return `${proto}//${window.location.host}/ws/probe`;
@@ -328,7 +344,9 @@ MAX_BUFFER_HOURS=168`
                     : "border-border bg-elevated text-zinc-300"
                 }`}
               >
-                Cloudflared / Nginx (WSS / Current Host)
+                {canonicalDomain
+                  ? `Canonical Domain (${canonicalDomain})`
+                  : "Cloudflared / Nginx (WSS / Current Host)"}
               </button>
               <button
                 type="button"
