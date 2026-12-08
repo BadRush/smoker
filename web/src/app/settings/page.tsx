@@ -9,6 +9,7 @@ import {
   Monitor,
   Settings,
   ShieldAlert,
+  ShieldCheck,
 } from "lucide-react";
 import { NocShell } from "@/components/layout/NocShell";
 import {
@@ -31,6 +32,9 @@ import {
   SettingsDomainTab,
 } from "@/components/settings/SettingsDomainTab";
 import {
+  SettingsAclTab,
+} from "@/components/settings/SettingsAclTab";
+import {
   ApiError,
   apiRequest,
   type AlertChannel,
@@ -39,6 +43,7 @@ import {
   type MatrixCell,
   type MatrixSnapshot,
   type Probe,
+  type SecurityACLSettings,
   type SystemSettings,
   type Target,
   type TargetGroup,
@@ -52,7 +57,8 @@ type SettingsTabKey =
   | "rules"
   | "groups"
   | "tv"
-  | "domain";
+  | "domain"
+  | "acl";
 
 const VALID_TABS = new Set<SettingsTabKey>([
   "general",
@@ -61,6 +67,7 @@ const VALID_TABS = new Set<SettingsTabKey>([
   "groups",
   "tv",
   "domain",
+  "acl",
 ]);
 
 function parseInitialTabAndPrefill(): {
@@ -94,6 +101,9 @@ export default function SettingsPage() {
 
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [domainSettings, setDomainSettings] = useState<DomainSettings | null>(
+    null
+  );
+  const [aclSettings, setAclSettings] = useState<SecurityACLSettings | null>(
     null
   );
   const [channels, setChannels] = useState<AlertChannel[]>([]);
@@ -130,7 +140,7 @@ export default function SettingsPage() {
       setSettings(s);
       saveEvidenceBrandName((s.brand_name ?? "").trim());
 
-      const [chRes, rRes, gRes, tRes, pRes, mRes, tvRes, domRes] =
+      const [chRes, rRes, gRes, tRes, pRes, mRes, tvRes, domRes, aclRes] =
         await Promise.all([
           apiRequest<AlertChannel[]>("/api/alerts/channels").catch(
             () => [] as AlertChannel[]
@@ -152,6 +162,9 @@ export default function SettingsPage() {
           apiRequest<DomainSettings>("/api/settings/domain").catch(
             () => null as DomainSettings | null
           ),
+          apiRequest<SecurityACLSettings>("/api/settings/acl").catch(
+            () => null as SecurityACLSettings | null
+          ),
         ]);
 
       setChannels(Array.isArray(chRes) ? chRes : []);
@@ -162,6 +175,7 @@ export default function SettingsPage() {
       setMatrixCells(Array.isArray(mRes?.cells) ? mRes.cells : []);
       setTvPresets(Array.isArray(tvRes) ? tvRes : []);
       setDomainSettings(domRes);
+      setAclSettings(aclRes);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login");
@@ -232,6 +246,12 @@ export default function SettingsPage() {
       icon: Globe,
       badge: domainBadge,
       badgeTone: domainSettings?.tv_public_warning ? "warn" : "default",
+    },
+    {
+      key: "acl",
+      label: "ACL",
+      icon: ShieldCheck,
+      badge: aclSettings?.ip_acl_enabled ? "ON" : "OFF",
     },
   ];
 
@@ -402,6 +422,14 @@ export default function SettingsPage() {
                 onDomainUpdated={setDomainSettings}
                 onSettingsUpdated={handleSettingsUpdated}
                 onReloadAll={loadAll}
+                onStatus={setStatusMsg}
+                onError={setErrMsg}
+              />
+            )}
+            {activeTab === "acl" && (
+              <SettingsAclTab
+                aclSettings={aclSettings}
+                onAclUpdated={setAclSettings}
                 onStatus={setStatusMsg}
                 onError={setErrMsg}
               />

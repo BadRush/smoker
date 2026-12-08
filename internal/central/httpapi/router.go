@@ -98,6 +98,17 @@ type TVSecurityUpdater interface {
 	SetNocTVKioskToken(token string)
 }
 
+type HubSessionUpdater interface {
+	SetSessionValidator(fn func(auth.Claims) bool)
+}
+
+// SecurityACLStore is implemented by *db.Store for network IP ACL persistence and secondary user sessions.
+type SecurityACLStore interface {
+	GetAdminConfig(ctx context.Context) (db.AdminUser, error)
+	GetSecurityACLSettings(ctx context.Context) (db.SecurityACLSettings, error)
+	UpdateSecurityACLSettings(ctx context.Context, in db.SecurityACLUpdateInput) (db.SecurityACLSettings, error)
+}
+
 type IncidentStateClearer interface {
 	ClearIncidentState(ruleID uuid.UUID, targetID *uuid.UUID)
 }
@@ -111,7 +122,17 @@ type Dependencies struct {
 	IncidentState  IncidentStateClearer
 	Ingress        *ingress.Manager
 	TrustedProxies *auth.TrustedProxyMatcher
+	ACLEvaluator   *auth.ACLEvaluator
 	AESKey         []byte
+}
+
+type runtimeSessionState struct {
+	adminUsername string
+	adminVersion  int
+	subEnabled    bool
+	subUsername   string
+	subRole       string
+	subVersion    int
 }
 
 type Server struct {
@@ -123,6 +144,7 @@ type Server struct {
 	incidentState    IncidentStateClearer
 	ingress          *ingress.Manager
 	trustedProxies   *auth.TrustedProxyMatcher
+	acl              *auth.ACLEvaluator
 	aesKey           []byte
 	limiter          *auth.LoginRateLimiter
 	preflightLimiter *auth.LoginRateLimiter
@@ -130,12 +152,18 @@ type Server struct {
 	tvMu             sync.RWMutex
 	tvAllowUnauth    bool
 	tvKioskToken     string
+	sessionMu        sync.RWMutex
+	sessionState     runtimeSessionState
 }
 
 func NewRouter(deps Dependencies) http.Handler {
 	trusted := deps.TrustedProxies
 	if trusted == nil {
 		trusted = auth.DefaultTrustedProxyMatcher()
+	}
+	aclEval := deps.ACLEvaluator
+	if aclEval == nil {
+		aclEval = auth.NewACLEvaluator()
 	}
 	loginLimiter := auth.NewLoginRateLimiter(12, time.Minute)
 	loginLimiter.SetTrustedProxies(trusted)
@@ -151,23 +179,42 @@ func NewRouter(deps Dependencies) http.Handler {
 		incidentState:    deps.IncidentState,
 		ingress:          deps.Ingress,
 		trustedProxies:   trusted,
+		acl:              aclEval,
 		aesKey:           deps.AESKey,
 		limiter:          loginLimiter,
 		preflightLimiter: preflightLimiter,
 		domainIdem:       newDomainIdempotencyCache(),
 		tvAllowUnauth:    deps.Config.NocTVAllowUnauth,
 		tvKioskToken:     strings.TrimSpace(deps.Config.NocTVKioskToken),
+		sessionState: runtimeSessionState{
+			adminVersion: 1,
+			subRole:      auth.RoleReadOnly,
+			subVersion:   1,
+		},
 	}
 	if s.store != nil {
 		if st, err := s.store.GetSettings(context.Background()); err == nil {
 			s.syncRuntimeTVSecurityFromSettings(st)
 		}
+		if aclStore, ok := s.store.(SecurityACLStore); ok {
+			if adminCfg, err := aclStore.GetAdminConfig(context.Background()); err == nil {
+				s.syncRuntimeAdminSession(adminCfg)
+			}
+			if aclSt, err := aclStore.GetSecurityACLSettings(context.Background()); err == nil {
+				s.syncRuntimeACLAndSession(aclSt)
+			}
+		}
+	}
+	if u, ok := s.hub.(HubSessionUpdater); ok && u != nil {
+		u.SetSessionValidator(s.ValidateSessionClaims)
 	}
 
 	r := chi.NewRouter()
 	r.Use(requestIDMiddleware)
 	r.Use(structuredLogMiddleware)
 	r.Use(middleware.Recoverer)
+	r.Use(s.ipACLMiddleware)
+	r.Use(s.csrfMutationMiddleware)
 
 	// Health & Readiness
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -200,72 +247,88 @@ func NewRouter(deps Dependencies) http.Handler {
 	r.Get("/api/share/series", s.handleGetShareSeries)
 	r.Get("/api/share/mtr", s.handleListShareMTR)
 
-	// Protected API Routes (Admin-only)
+	// Protected API Routes (Authenticated Sessions with Role-Based Access Control)
 	r.Group(func(pr chi.Router) {
 		pr.Use(s.requireAuth)
 
+		// All authenticated roles (admin, operator, readonly)
 		pr.Get("/api/auth/me", s.handleMe)
-		pr.Put("/api/auth/password", s.handleUpdatePassword)
-
 		pr.Get("/api/matrix", s.handleGetMatrix)
-
-		pr.Post("/api/tv/presets", s.handleCreateTVPreset)
-		pr.Put("/api/tv/presets/{id}", s.handleUpdateTVPreset)
-		pr.Delete("/api/tv/presets/{id}", s.handleDeleteTVPreset)
-
 		pr.Get("/api/probes", s.handleListProbes)
-		pr.Post("/api/probes", s.handleCreateProbe)
-		pr.Put("/api/probes/{id}", s.handleUpdateProbe)
-		pr.Delete("/api/probes/{id}", s.handleDeleteProbe)
-		pr.Post("/api/probes/{id}/rotate-token", s.handleRotateProbeToken)
-
 		pr.Get("/api/groups", s.handleListGroups)
-		pr.Post("/api/groups", s.handleCreateGroup)
-		pr.Put("/api/groups/{id}", s.handleUpdateGroup)
-		pr.Delete("/api/groups/{id}", s.handleDeleteGroup)
-		pr.Put("/api/groups/{id}/targets", s.handleSetGroupTargets)
-		pr.Post("/api/groups/{id}/mute", s.handleMuteGroup)
-		pr.Put("/api/groups/{id}/alerting", s.handleSetGroupAlerting)
-
 		pr.Get("/api/targets", s.handleListTargets)
-		pr.Post("/api/targets", s.handleCreateTarget)
-		pr.Post("/api/targets/presets", s.handleSeedPresets)
 		pr.Get("/api/targets/{id}", s.handleGetTarget)
-		pr.Put("/api/targets/{id}", s.handleUpdateTarget)
-		pr.Post("/api/targets/{id}/mute", s.handleMuteTarget)
-		pr.Post("/api/targets/{id}/simulate", s.handleSimulateTarget)
-		pr.Delete("/api/targets/{id}", s.handleDeleteTarget)
 		pr.Get("/api/targets/{id}/series", s.handleGetTargetSeries)
 		pr.Get("/api/targets/{id}/mtr", s.handleListTargetMTR)
-		pr.Post("/api/targets/{id}/mtr/run", s.handleTriggerTargetMTR)
-		pr.Post("/api/targets/{id}/share-link", s.handleCreateTargetShareLink)
-
 		pr.Get("/api/alerts/rules", s.handleListAlertRules)
-		pr.Post("/api/alerts/rules", s.handleCreateAlertRule)
-		pr.Put("/api/alerts/rules/{id}", s.handleUpdateAlertRule)
-		pr.Delete("/api/alerts/rules/{id}", s.handleDeleteAlertRule)
-
 		pr.Get("/api/alerts/channels", s.handleListAlertChannels)
-		pr.Post("/api/alerts/channels", s.handleCreateAlertChannel)
-		pr.Put("/api/alerts/channels/{id}", s.handleUpdateAlertChannel)
-		pr.Delete("/api/alerts/channels/{id}", s.handleDeleteAlertChannel)
-		pr.Post("/api/alerts/channels/{id}/test", s.handleTestAlertChannel)
-
-		pr.Put("/api/alerts/status", s.handleSetAlertingStatus)
 		pr.Get("/api/alerts/incidents", s.handleListIncidents)
-		pr.Delete("/api/alerts/incidents", s.handleClearIncidents)
-		pr.Post("/api/alerts/incidents/{id}/ack", s.handleAcknowledgeIncident)
-		pr.Post("/api/alerts/incidents/{id}/acknowledge", s.handleAcknowledgeIncident)
-		pr.Post("/api/alerts/incidents/{id}/close", s.handleCloseIncident)
-		pr.Post("/api/alerts/incidents/{id}/resolve", s.handleCloseIncident)
 
-		pr.Get("/api/settings", s.handleGetSettings)
-		pr.Put("/api/settings", s.handleUpdateSettings)
-		pr.Get("/api/settings/domain", s.handleGetDomainSettings)
-		pr.Put("/api/settings/domain", s.handleUpdateDomainSettings)
-		pr.Post("/api/settings/domain/preflight", s.handleDomainPreflight)
-		pr.Get("/api/settings/domain/proxy-snippet", s.handleGetDomainProxySnippet)
-		pr.Get("/api/settings/domain/internal-ca.crt", s.handleDownloadInternalCA)
+		// Operational Target & Alert Management (admin + operator; 403 for readonly)
+		pr.Group(func(or chi.Router) {
+			or.Use(s.requireOperatorOrAdmin)
+
+			or.Post("/api/targets", s.handleCreateTarget)
+			or.Put("/api/targets/{id}", s.handleUpdateTarget)
+			or.Delete("/api/targets/{id}", s.handleDeleteTarget)
+			or.Post("/api/targets/{id}/mute", s.handleMuteTarget)
+			or.Post("/api/targets/{id}/mtr/run", s.handleTriggerTargetMTR)
+			or.Post("/api/targets/{id}/share-link", s.handleCreateTargetShareLink)
+
+			or.Post("/api/groups/{id}/mute", s.handleMuteGroup)
+
+			or.Post("/api/alerts/rules", s.handleCreateAlertRule)
+			or.Put("/api/alerts/rules/{id}", s.handleUpdateAlertRule)
+			or.Delete("/api/alerts/rules/{id}", s.handleDeleteAlertRule)
+
+			or.Post("/api/alerts/incidents/{id}/ack", s.handleAcknowledgeIncident)
+			or.Post("/api/alerts/incidents/{id}/acknowledge", s.handleAcknowledgeIncident)
+			or.Post("/api/alerts/incidents/{id}/close", s.handleCloseIncident)
+			or.Post("/api/alerts/incidents/{id}/resolve", s.handleCloseIncident)
+		})
+
+		// System Administration, Probes, Channels & Security Settings (admin only)
+		pr.Group(func(ar chi.Router) {
+			ar.Use(s.requireAdmin)
+
+			ar.Put("/api/auth/password", s.handleUpdatePassword)
+
+			ar.Post("/api/tv/presets", s.handleCreateTVPreset)
+			ar.Put("/api/tv/presets/{id}", s.handleUpdateTVPreset)
+			ar.Delete("/api/tv/presets/{id}", s.handleDeleteTVPreset)
+
+			ar.Post("/api/probes", s.handleCreateProbe)
+			ar.Put("/api/probes/{id}", s.handleUpdateProbe)
+			ar.Delete("/api/probes/{id}", s.handleDeleteProbe)
+			ar.Post("/api/probes/{id}/rotate-token", s.handleRotateProbeToken)
+
+			ar.Post("/api/groups", s.handleCreateGroup)
+			ar.Put("/api/groups/{id}", s.handleUpdateGroup)
+			ar.Delete("/api/groups/{id}", s.handleDeleteGroup)
+			ar.Put("/api/groups/{id}/targets", s.handleSetGroupTargets)
+			ar.Put("/api/groups/{id}/alerting", s.handleSetGroupAlerting)
+
+			ar.Post("/api/targets/presets", s.handleSeedPresets)
+			ar.Post("/api/targets/{id}/simulate", s.handleSimulateTarget)
+
+			ar.Post("/api/alerts/channels", s.handleCreateAlertChannel)
+			ar.Put("/api/alerts/channels/{id}", s.handleUpdateAlertChannel)
+			ar.Delete("/api/alerts/channels/{id}", s.handleDeleteAlertChannel)
+			ar.Post("/api/alerts/channels/{id}/test", s.handleTestAlertChannel)
+
+			ar.Put("/api/alerts/status", s.handleSetAlertingStatus)
+			ar.Delete("/api/alerts/incidents", s.handleClearIncidents)
+
+			ar.Get("/api/settings", s.handleGetSettings)
+			ar.Put("/api/settings", s.handleUpdateSettings)
+			ar.Get("/api/settings/domain", s.handleGetDomainSettings)
+			ar.Put("/api/settings/domain", s.handleUpdateDomainSettings)
+			ar.Post("/api/settings/domain/preflight", s.handleDomainPreflight)
+			ar.Get("/api/settings/domain/proxy-snippet", s.handleGetDomainProxySnippet)
+			ar.Get("/api/settings/domain/internal-ca.crt", s.handleDownloadInternalCA)
+			ar.Get("/api/settings/acl", s.handleGetACLSettings)
+			ar.Put("/api/settings/acl", s.handleUpdateACLSettings)
+		})
 	})
 
 	return r
@@ -311,20 +374,152 @@ func structuredLogMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) syncRuntimeAdminSession(adminCfg db.AdminUser) {
+	ver := adminCfg.SessionVersion
+	if ver < 1 {
+		ver = 1
+	}
+	s.sessionMu.Lock()
+	s.sessionState.adminUsername = strings.TrimSpace(adminCfg.Username)
+	s.sessionState.adminVersion = ver
+	s.sessionMu.Unlock()
+}
+
+func (s *Server) bumpRuntimeAdminSession() int {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if s.sessionState.adminVersion < 1 {
+		s.sessionState.adminVersion = 1
+	}
+	s.sessionState.adminVersion++
+	return s.sessionState.adminVersion
+}
+
+func (s *Server) syncRuntimeACLAndSession(st db.SecurityACLSettings) {
+	if s.acl != nil {
+		if err := s.acl.SetPolicy(ingress.ACLPolicyFromSettings(st)); err != nil {
+			slog.Warn("invalid persisted ACL policy ignored", "err", err)
+		}
+	}
+	role := auth.NormalizeRole(st.SubRole)
+	if role == "" || role == auth.RoleAdmin {
+		role = auth.RoleReadOnly
+	}
+	ver := st.SubSessionVersion
+	if ver < 1 {
+		ver = 1
+	}
+	s.sessionMu.Lock()
+	s.sessionState.subEnabled = st.SubUserEnabled
+	s.sessionState.subUsername = strings.TrimSpace(st.SubUsername)
+	s.sessionState.subRole = role
+	s.sessionState.subVersion = ver
+	s.sessionMu.Unlock()
+}
+
+// ValidateSessionClaims verifies live account status, role binding, and session_version
+// so password/username/role changes or disabling an account immediately revokes active JWT cookies.
+func (s *Server) ValidateSessionClaims(claims auth.Claims) bool {
+	role := auth.NormalizeRole(claims.Role)
+	if role == "" {
+		return false
+	}
+	ver := claims.SessionVersion
+	if ver < 1 {
+		ver = 1
+	}
+
+	s.sessionMu.RLock()
+	st := s.sessionState
+	s.sessionMu.RUnlock()
+
+	switch role {
+	case auth.RoleAdmin:
+		if st.adminUsername != "" && claims.Username != st.adminUsername {
+			return false
+		}
+		return ver == st.adminVersion
+	case auth.RoleOperator, auth.RoleReadOnly:
+		if !st.subEnabled || st.subUsername == "" {
+			return false
+		}
+		return claims.Username == st.subUsername && role == st.subRole && ver == st.subVersion
+	default:
+		return false
+	}
+}
+
+func (s *Server) authenticatedClaims(r *http.Request) (auth.Claims, bool) {
+	c, err := r.Cookie(auth.SessionCookieName)
+	if err != nil || c.Value == "" {
+		return auth.Claims{}, false
+	}
+	claims, err := auth.VerifyRoleSessionToken(s.cfg.JWTSecret, c.Value)
+	if err != nil || !s.ValidateSessionClaims(claims) {
+		return auth.Claims{}, false
+	}
+	return claims, true
+}
+
+func (s *Server) ipACLMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.acl != nil && !s.acl.AllowRequest(r, s.trustedProxies) {
+			writeProblem(w, r, http.StatusForbidden, "ip_acl_denied", "Client IP is not permitted by network ACL policy")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) csrfMutationMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			if !auth.IsAllowedMutationOrigin(r, s.allowedOriginHosts()) {
+				writeProblem(w, r, http.StatusForbidden, "origin_forbidden", "Cross-origin state-changing request is not allowed")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie(auth.SessionCookieName)
-		if err != nil || c.Value == "" {
-			writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "Authentication required")
+		claims, ok := s.authenticatedClaims(r)
+		if !ok {
+			writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "Authentication required or session expired")
 			return
 		}
-		username, err := auth.VerifySessionToken(s.cfg.JWTSecret, c.Value)
-		if err != nil {
-			writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "Invalid or expired session")
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(auth.WithUsername(r.Context(), username)))
+		ctx := auth.WithUsername(r.Context(), claims.Username)
+		ctx = auth.WithRole(ctx, claims.Role)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func (s *Server) requireRoles(allowed ...string) func(http.Handler) http.Handler {
+	allowedSet := make(map[string]bool, len(allowed))
+	for _, rl := range allowed {
+		allowedSet[rl] = true
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			role := auth.RoleFromCtx(r.Context())
+			if !allowedSet[role] {
+				writeProblem(w, r, http.StatusForbidden, "insufficient_role", "Your account role does not have permission for this action")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func (s *Server) requireAdmin(next http.Handler) http.Handler {
+	return s.requireRoles(auth.RoleAdmin)(next)
+}
+
+func (s *Server) requireOperatorOrAdmin(next http.Handler) http.Handler {
+	return s.requireRoles(auth.RoleAdmin, auth.RoleOperator)(next)
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {

@@ -1459,6 +1459,9 @@ export default function NocTvWallboardPage() {
   }, [data, partitioned]);
 
   const isAdmin = Boolean(data?.is_admin);
+  const canRunMtr = Boolean(data?.can_run_mtr ?? data?.is_admin);
+  const isRestrictedUser =
+    data?.role === "readonly" || data?.role === "operator";
 
   async function handleSaveNewPreset(e: React.FormEvent) {
     e.preventDefault();
@@ -1935,12 +1938,29 @@ export default function NocTvWallboardPage() {
             </button>
           </div>
 
-          <Link
-            href="/"
-            className="inline-flex h-7 items-center rounded-md px-1.5 sm:px-2 text-xs font-medium text-zinc-400 hover:bg-elevated hover:text-zinc-100 whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-          >
-            Dashboard
-          </Link>
+          {isRestrictedUser ? (
+            <div className="inline-flex items-center gap-1">
+              <Link
+                href="/targets"
+                className="inline-flex h-7 items-center rounded-md px-1.5 sm:px-2 text-xs font-medium text-zinc-300 hover:bg-elevated hover:text-zinc-100 whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              >
+                Targets
+              </Link>
+              <Link
+                href="/alerts"
+                className="inline-flex h-7 items-center rounded-md px-1.5 sm:px-2 text-xs font-medium text-zinc-300 hover:bg-elevated hover:text-zinc-100 whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              >
+                Alerts
+              </Link>
+            </div>
+          ) : (
+            <Link
+              href="/"
+              className="inline-flex h-7 items-center rounded-md px-1.5 sm:px-2 text-xs font-medium text-zinc-400 hover:bg-elevated hover:text-zinc-100 whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
+              Dashboard
+            </Link>
+          )}
 
           {clockText && (
             <div
@@ -2562,6 +2582,7 @@ export default function NocTvWallboardPage() {
           <TargetZoomModal
             mode="tv"
             isAdmin={isAdmin}
+            canRunMtr={canRunMtr}
             target={zTarget}
             groupName={zTarget.group_id ? groupMap.get(zTarget.group_id) : null}
             cells={data.cells}

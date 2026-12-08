@@ -35,9 +35,10 @@
                   "headers": {
                     "request": {
                       "set": {
-                        "Host": ["{http.request.host}"],
+                        "Host": ["{http.request.hostport}"],
                         "X-Real-IP": ["{http.request.remote.host}"],
-                        "X-Forwarded-Proto": ["{http.request.scheme}"]
+                        "X-Forwarded-Proto": ["{http.request.scheme}"],
+                        "X-Smoker-Loopback": ["1"]
                       }
                     }
                   }
@@ -62,9 +63,10 @@
                   "headers": {
                     "request": {
                       "set": {
-                        "Host": ["{http.request.host}"],
+                        "Host": ["{http.request.hostport}"],
                         "X-Real-IP": ["{http.request.remote.host}"],
-                        "X-Forwarded-Proto": ["{http.request.scheme}"]
+                        "X-Forwarded-Proto": ["{http.request.scheme}"],
+                        "X-Smoker-Loopback": ["1"]
                       }
                     }
                   }
@@ -84,9 +86,10 @@
                   "headers": {
                     "request": {
                       "set": {
-                        "Host": ["{http.request.host}"],
+                        "Host": ["{http.request.hostport}"],
                         "X-Real-IP": ["{http.request.remote.host}"],
-                        "X-Forwarded-Proto": ["{http.request.scheme}"]
+                        "X-Forwarded-Proto": ["{http.request.scheme}"],
+                        "X-Smoker-Loopback": ["1"]
                       }
                     }
                   }
@@ -148,8 +151,9 @@
                   ],
                   "headers": {
                     "request": {
+                      "delete": ["CF-Connecting-IP", "X-Smoker-Loopback"],
                       "set": {
-                        "Host": ["{http.request.host}"],
+                        "Host": ["{http.request.hostport}"],
                         "X-Real-IP": ["{http.request.remote.host}"]
                       }
                     }
@@ -174,8 +178,9 @@
                   ],
                   "headers": {
                     "request": {
+                      "delete": ["CF-Connecting-IP", "X-Smoker-Loopback"],
                       "set": {
-                        "Host": ["{http.request.host}"],
+                        "Host": ["{http.request.hostport}"],
                         "X-Real-IP": ["{http.request.remote.host}"]
                       }
                     }
@@ -195,8 +200,9 @@
                   ],
                   "headers": {
                     "request": {
+                      "delete": ["CF-Connecting-IP", "X-Smoker-Loopback"],
                       "set": {
-                        "Host": ["{http.request.host}"],
+                        "Host": ["{http.request.hostport}"],
                         "X-Real-IP": ["{http.request.remote.host}"]
                       }
                     }

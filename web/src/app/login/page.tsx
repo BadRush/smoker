@@ -3,7 +3,8 @@
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Activity, AlertCircle, Lock } from "lucide-react";
-import { ApiError, apiRequest } from "@/lib/api";
+import { ApiError, apiRequest, type SessionInfo } from "@/lib/api";
+import { clearSessionCache, primeSessionCache, resolvePostLoginRoute } from "@/lib/useSession";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -22,18 +23,17 @@ export default function LoginPage() {
 
     setSubmitting(true);
     try {
-      await apiRequest("/api/auth/login", {
+      const session = await apiRequest<SessionInfo>("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({ username: username.trim(), password }),
       });
-      let dest = "/";
-      if (typeof window !== "undefined") {
-        const nextParam = new URLSearchParams(window.location.search).get("next");
-        if (nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//")) {
-          dest = nextParam;
-        }
-      }
-      router.replace(dest);
+      clearSessionCache();
+      if (session) primeSessionCache(session);
+      const nextParam =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("next")
+          : null;
+      router.replace(resolvePostLoginRoute(session?.role, session?.default_route, nextParam));
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.detail);

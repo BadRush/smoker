@@ -2,6 +2,7 @@ package auth
 
 import (
 	"crypto/tls"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -62,9 +63,17 @@ func TestClientIPPrecedenceAndAntiSpoofing(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "198.51.100.4, 10.0.0.2")
 	req.Header.Set("CF-Connecting-IP", "2001:db8::42")
 
-	if got := ClientIP(req, trusted); got != "2001:db8::42" {
-		t.Fatalf("ClientIP with CF-Connecting-IP from trusted proxy = %q, want 2001:db8::42", got)
+	// By default (non-tunnel mode), CF-Connecting-IP MUST NOT be trusted even through local gateway!
+	if got := ClientIP(req, trusted); got != "198.51.100.4" {
+		t.Fatalf("ClientIP with untrusted CF-Connecting-IP = %q, want 198.51.100.4", got)
 	}
+
+	// Only when Cloudflare Tunnel mode is active does ClientIP honor CF-Connecting-IP
+	trusted.SetTrustCloudflare(true)
+	if got := ClientIP(req, trusted); got != "2001:db8::42" {
+		t.Fatalf("ClientIP with TrustCloudflare=true = %q, want 2001:db8::42", got)
+	}
+	trusted.SetTrustCloudflare(false)
 
 	req.Header.Del("CF-Connecting-IP")
 	if got := ClientIP(req, trusted); got != "198.51.100.4" {
@@ -142,5 +151,73 @@ func TestIsAllowedOriginAndMutationOrigin(t *testing.T) {
 	reqGood.Header.Set("Origin", "https://smoker.isp.co.id")
 	if !IsAllowedMutationOrigin(reqGood, allowed) {
 		t.Fatalf("same-origin mutation must be allowed")
+	}
+}
+
+func TestRoleSessionTokenAndACLEvaluator(t *testing.T) {
+	t.Parallel()
+
+	secret := "test-role-jwt-secret-minimum-32-chars"
+	now := time.Now().UTC()
+	tok, err := SignRoleSessionToken(secret, "noc-viewer", RoleReadOnly, 3, time.Hour, now)
+	if err != nil {
+		t.Fatalf("SignRoleSessionToken: %v", err)
+	}
+	claims, err := VerifyRoleSessionToken(secret, tok)
+	if err != nil {
+		t.Fatalf("VerifyRoleSessionToken: %v", err)
+	}
+	if claims.Username != "noc-viewer" || claims.Role != RoleReadOnly || claims.SessionVersion != 3 {
+		t.Fatalf("unexpected claims: %+v", claims)
+	}
+	if DefaultRouteForRole(RoleReadOnly) != "/tv" || DefaultRouteForRole(RoleOperator) != "/tv" || DefaultRouteForRole(RoleAdmin) != "/" {
+		t.Fatalf("unexpected DefaultRouteForRole mapping")
+	}
+
+	trusted := DefaultTrustedProxyMatcher()
+	acl := NewACLEvaluator()
+	if err := acl.SetPolicy(ACLPolicy{
+		IPACLEnabled:     true,
+		WebAllowCIDRs:    []string{"203.0.113.0/24", "10.10.0.5"},
+		TVACLMode:        "custom",
+		TVAllowCIDRs:     []string{"198.51.100.10"},
+		ProbeACLMode:     "custom",
+		ProbeAllowCIDRs:  []string{"192.0.2.88"},
+		AllowPublicShare: true,
+	}); err != nil {
+		t.Fatalf("SetPolicy failed: %v", err)
+	}
+
+	mkReq := func(path, clientIP string) *http.Request {
+		r := httptest.NewRequest("GET", path, nil)
+		r.RemoteAddr = "172.18.0.5:12345"
+		r.Header.Set("X-Forwarded-For", clientIP)
+		return r
+	}
+
+	if !acl.AllowRequest(mkReq("/api/settings", "203.0.113.42"), trusted) {
+		t.Fatalf("expected office CIDR to access Web/API")
+	}
+	if acl.AllowRequest(mkReq("/api/settings", "198.51.100.10"), trusted) {
+		t.Fatalf("expected TV-only IP to be blocked from /api/settings")
+	}
+	if !acl.AllowRequest(mkReq("/api/tv/matrix", "198.51.100.10"), trusted) {
+		t.Fatalf("expected TV CIDR to access /api/tv/matrix")
+	}
+	if acl.AllowRequest(mkReq("/ws/probe", "203.0.113.42"), trusted) {
+		t.Fatalf("expected non-probe IP to be blocked from /ws/probe in custom mode")
+	}
+	if !acl.AllowRequest(mkReq("/ws/probe", "192.0.2.88"), trusted) {
+		t.Fatalf("expected allowed probe IP on /ws/probe")
+	}
+	if !acl.AllowRequest(mkReq("/share/tok123", "8.8.8.8"), trusted) || !acl.AllowRequest(mkReq("/_next/static/chunk.js", "8.8.8.8"), trusted) {
+		t.Fatalf("expected public share link and Next.js static bundles to pass ACL")
+	}
+
+	// Loopback escape hatch always bypasses ACL
+	loopReq := mkReq("/api/settings", "8.8.8.8")
+	loopReq.Header.Set(LoopbackBypassHeader, "1")
+	if !acl.AllowRequest(loopReq, trusted) {
+		t.Fatalf("expected trusted loopback bypass header to pass ACL")
 	}
 }

@@ -36,6 +36,9 @@ export type DomainSettingsInput = components["schemas"]["DomainSettingsInput"];
 export type DomainPreflightRequest = components["schemas"]["DomainPreflightRequest"];
 export type DomainPreflightResponse = components["schemas"]["DomainPreflightResponse"];
 export type ProxySnippetResponse = components["schemas"]["ProxySnippetResponse"];
+export type UserRole = components["schemas"]["UserRole"];
+export type SecurityACLSettings = components["schemas"]["SecurityACLSettings"];
+export type SecurityACLSettingsInput = components["schemas"]["SecurityACLSettingsInput"];
 
 export class ApiError extends Error {
   status: number;

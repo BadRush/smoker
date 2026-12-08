@@ -27,6 +27,7 @@ import {
   type Target,
   type TargetGroup,
 } from "@/lib/api";
+import { useSession } from "@/lib/useSession";
 
 function formatDurationSeconds(startIso: string, endIso?: string | null): string {
   if (!endIso) return "Ongoing";
@@ -43,6 +44,9 @@ function formatDurationSeconds(startIso: string, endIso?: string | null): string
 
 export default function AlertsPage() {
   const router = useRouter();
+  const session = useSession();
+  const isAdmin = session.role === "admin";
+  const canOperate = isAdmin || session.role === "operator";
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [rules, setRules] = useState<AlertRule[]>([]);
   const [channels, setChannels] = useState<AlertChannel[]>([]);
@@ -62,14 +66,14 @@ export default function AlertsPage() {
 
   // Backward-compat redirect for legacy deep links (/alerts?target_id=... -> /settings?tab=rules&...)
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !isAdmin) return;
     const params = new URLSearchParams(window.location.search);
     if (params.has("target_id") || params.has("metric") || params.has("threshold")) {
       const next = new URLSearchParams(params);
       next.set("tab", "rules");
       router.replace(`/settings?${next.toString()}`);
     }
-  }, [router]);
+  }, [router, isAdmin]);
 
   const loadAlerts = useCallback(async () => {
     try {
@@ -77,7 +81,9 @@ export default function AlertsPage() {
         apiRequest<Incident[]>("/api/alerts/incidents"),
         apiRequest<Target[]>("/api/targets"),
         apiRequest<TargetGroup[]>("/api/groups").catch(() => [] as TargetGroup[]),
-        apiRequest<SystemSettings>("/api/settings").catch(() => null as SystemSettings | null),
+        session.loaded && !isAdmin
+          ? Promise.resolve(null as SystemSettings | null)
+          : apiRequest<SystemSettings>("/api/settings").catch(() => null as SystemSettings | null),
         apiRequest<AlertRule[]>("/api/alerts/rules").catch(() => [] as AlertRule[]),
         apiRequest<AlertChannel[]>("/api/alerts/channels").catch(() => [] as AlertChannel[]),
       ]);
@@ -94,7 +100,7 @@ export default function AlertsPage() {
     } finally {
       setLoading(false);
     }
-  }, [router]);
+  }, [router, session.loaded, isAdmin]);
 
   useEffect(() => {
     void loadAlerts();
@@ -263,32 +269,34 @@ export default function AlertsPage() {
               Acknowledge, close, or clear quorum incidents and silence maintenance windows by target or group.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Link
-              href="/settings?tab=rules"
-              data-testid="alerts-link-rules"
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-emerald-500/50 hover:text-emerald-200"
-            >
-              <ShieldAlert className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-              <span>Alert Rules ({enabledRulesCount}/{rules.length})</span>
-            </Link>
-            <Link
-              href="/settings?tab=notifications"
-              data-testid="alerts-link-notifications"
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-cyan-500/50 hover:text-cyan-200"
-            >
-              <Settings className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-              <span>Channels ({enabledChannelsCount}/{channels.length})</span>
-            </Link>
-            <Link
-              href="/settings?tab=groups"
-              data-testid="alerts-link-groups"
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
-            >
-              <FolderKanban className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
-              <span>Groups ({groups.length})</span>
-            </Link>
-          </div>
+          {isAdmin && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Link
+                href="/settings?tab=rules"
+                data-testid="alerts-link-rules"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-emerald-500/50 hover:text-emerald-200"
+              >
+                <ShieldAlert className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                <span>Alert Rules ({enabledRulesCount}/{rules.length})</span>
+              </Link>
+              <Link
+                href="/settings?tab=notifications"
+                data-testid="alerts-link-notifications"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-cyan-500/50 hover:text-cyan-200"
+              >
+                <Settings className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                <span>Channels ({enabledChannelsCount}/{channels.length})</span>
+              </Link>
+              <Link
+                href="/settings?tab=groups"
+                data-testid="alerts-link-groups"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
+              >
+                <FolderKanban className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
+                <span>Groups ({groups.length})</span>
+              </Link>
+            </div>
+          )}
         </div>
 
         {feedback && (
@@ -306,27 +314,29 @@ export default function AlertsPage() {
             <div className="flex flex-wrap items-center gap-2.5">
               <Bell className="h-4 w-4 text-rose-400" aria-hidden="true" />
               <h2 className="text-sm font-semibold text-zinc-100">Incident History</h2>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={alertingEnabled}
-                aria-label="Toggle alerting and incident history"
-                data-testid="alerting-master-toggle"
-                disabled={togglingAlerting}
-                onClick={() => void handleToggleAlertingMaster()}
-                className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-0.5 text-[11px] font-mono font-semibold transition-colors disabled:opacity-50 ${
-                  alertingEnabled
-                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                    : "border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-                }`}
-              >
-                <span
-                  className={`inline-block h-2 w-2 rounded-full ${
-                    alertingEnabled ? "bg-emerald-400" : "bg-amber-400"
+              {isAdmin && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={alertingEnabled}
+                  aria-label="Toggle alerting and incident history"
+                  data-testid="alerting-master-toggle"
+                  disabled={togglingAlerting}
+                  onClick={() => void handleToggleAlertingMaster()}
+                  className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-0.5 text-[11px] font-mono font-semibold transition-colors disabled:opacity-50 ${
+                    alertingEnabled
+                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                      : "border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
                   }`}
-                />
-                <span>{alertingEnabled ? "Alerting: ON" : "Alerting: OFF"}</span>
-              </button>
+                >
+                  <span
+                    className={`inline-block h-2 w-2 rounded-full ${
+                      alertingEnabled ? "bg-emerald-400" : "bg-amber-400"
+                    }`}
+                  />
+                  <span>{alertingEnabled ? "Alerting: ON" : "Alerting: OFF"}</span>
+                </button>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -353,7 +363,7 @@ export default function AlertsPage() {
                 ))}
               </div>
 
-              {incidents.length > 0 && (
+              {isAdmin && incidents.length > 0 && (
                 <div className="flex items-center gap-1.5">
                   {resolvedCount > 0 && (
                     <button
@@ -397,7 +407,7 @@ export default function AlertsPage() {
           )}
 
           {/* Unified Target / Group Maintenance Mute Controls */}
-          {(targets.length > 0 || groups.length > 0) && (
+          {canOperate && (targets.length > 0 || groups.length > 0) && (
             <div className="flex flex-wrap items-center gap-2 rounded border border-border/80 bg-canvas/60 px-3 py-2.5 text-xs">
               <BellOff className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
               <span className="font-medium text-zinc-300">Maintenance Mute:</span>
@@ -483,14 +493,16 @@ export default function AlertsPage() {
                       : ""}{" "}
                     (until {formatDateTime24(t.muted_until!)})
                   </span>
-                  <button
-                    type="button"
-                    aria-label={`Unmute target ${t.name}`}
-                    onClick={() => void handleMuteTarget(t.id, "off")}
-                    className="text-amber-300 hover:text-white"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
+                  {canOperate && (
+                    <button
+                      type="button"
+                      aria-label={`Unmute target ${t.name}`}
+                      onClick={() => void handleMuteTarget(t.id, "off")}
+                      className="text-amber-300 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
                 </span>
               ))}
             </div>
@@ -560,7 +572,7 @@ export default function AlertsPage() {
                         {formatDurationSeconds(inc.started_at, inc.resolved_at)}
                       </td>
                       <td className="py-2 text-right">
-                        {inc.status === "open" && (
+                        {canOperate && inc.status === "open" && (
                           <div className="inline-flex items-center justify-end gap-1.5">
                             {!inc.acknowledged_at && (
                               <button

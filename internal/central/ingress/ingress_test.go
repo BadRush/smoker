@@ -402,3 +402,61 @@ func TestManagerApplyAndPersistAtomicRollbackOnEdgeFailure(t *testing.T) {
 		t.Fatalf("expected applied + OnSync fired, got saved=%+v synced=%q", saved, syncedDomain)
 	}
 }
+
+func TestBuildCaddyConfigWithIPACLAndApplyACL(t *testing.T) {
+	t.Parallel()
+
+	acl := auth.ACLPolicy{
+		IPACLEnabled:     true,
+		WebAllowCIDRs:    []string{"203.0.113.10/32", "10.0.0.0/8"},
+		TVACLMode:        "custom",
+		TVAllowCIDRs:     []string{"192.168.50.0/24"},
+		ProbeACLMode:     "custom",
+		ProbeAllowCIDRs:  []string{"198.51.100.20/32"},
+		AllowPublicShare: false,
+	}
+
+	cfg, err := BuildCaddyConfig(ApplyPayload{
+		Settings: db.IngressSettings{
+			IngressMode:   "embedded_tls",
+			Domain:        "smoker.isp.co.id",
+			TLSMode:       "acme_http",
+			ForceHTTPS:    true,
+			BlockDirectIP: true,
+		},
+		ACL: acl,
+	})
+	if err != nil {
+		t.Fatalf("BuildCaddyConfig with ACL failed: %v", err)
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal caddy json: %v", err)
+	}
+	jsonStr := string(raw)
+
+	for _, needle := range []string{
+		`"client_ip"`,
+		`"203.0.113.10/32"`,
+		`"192.168.50.0/24"`,
+		`"198.51.100.20/32"`,
+		`"X-Smoker-Loopback"`,
+		`"CF-Connecting-IP"`,
+		`"{http.request.hostport}"`,
+	} {
+		if !strings.Contains(jsonStr, needle) {
+			t.Fatalf("expected Caddy JSON with ACL to contain %s", needle)
+		}
+	}
+
+	store := &fakeIngressStore{cur: db.IngressSettings{IngressMode: "direct"}}
+	edge := &fakeEdge{healthy: true}
+	mgr := NewManager(store, edge, auth.DeriveAESKey("0123456789abcdef0123456789abcdef"), true, 8080, 18080)
+
+	if err := mgr.ApplyACL(context.Background(), acl); err != nil {
+		t.Fatalf("ApplyACL failed: %v", err)
+	}
+	if !mgr.CachedACL().IPACLEnabled || edge.applied != 1 {
+		t.Fatalf("expected cachedACL enabled and edge applied=1, got cached=%+v applied=%d", mgr.CachedACL(), edge.applied)
+	}
+}

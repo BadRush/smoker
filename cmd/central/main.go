@@ -68,12 +68,23 @@ func main() {
 	evaluator.SetShareSigningSecret(cfg.JWTSecret)
 
 	trustedProxies := auth.DefaultTrustedProxyMatcher()
+	aclEval := auth.NewACLEvaluator()
+	if aclSt, err := store.GetSecurityACLSettings(ctx); err == nil {
+		if err := aclEval.SetPolicy(ingress.ACLPolicyFromSettings(aclSt)); err != nil {
+			slog.Warn("invalid persisted IP ACL policy ignored", "err", err)
+		}
+	} else {
+		slog.Warn("load security ACL settings failed", "err", err)
+	}
 	edgeClient := ingress.NewCaddyClient(cfg.GatewayAdminURL)
 	ingressMgr := ingress.NewManager(store, edgeClient, aesKey, cfg.GatewayPublicPortsEnabled, cfg.AppPort, cfg.LocalGatewayPort)
+	ingressMgr.SetCachedACL(aclEval.Policy())
 	ingressMgr.OnSync(func(st db.IngressSettings) {
 		if len(st.TrustedProxyCIDRs) > 0 {
 			_ = trustedProxies.SetCIDRs(st.TrustedProxyCIDRs)
 		}
+		// CF-Connecting-IP is only trustworthy behind Cloudflare Tunnel; strip trust in every other mode.
+		trustedProxies.SetTrustCloudflare(st.IngressMode == "tunnel")
 		var allowedHosts []string
 		if st.Domain != "" {
 			allowedHosts = append(allowedHosts, st.Domain)
@@ -96,6 +107,7 @@ func main() {
 		IncidentState:  evaluator,
 		Ingress:        ingressMgr,
 		TrustedProxies: trustedProxies,
+		ACLEvaluator:   aclEval,
 		AESKey:         aesKey,
 	})
 

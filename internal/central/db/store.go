@@ -163,6 +163,27 @@ func (s *Store) EnsureBootstrap(ctx context.Context, cfg config.CentralConfig) e
 			updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
 		INSERT INTO ingress_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+		ALTER TABLE admin_config ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
+		CREATE TABLE IF NOT EXISTS security_acl_settings (
+			id                    SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+			ip_acl_enabled        BOOLEAN     NOT NULL DEFAULT FALSE,
+			web_allow_cidrs       JSONB       NOT NULL DEFAULT '[]'::jsonb,
+			tv_acl_mode           TEXT        NOT NULL DEFAULT 'follow_web'
+			                      CHECK (tv_acl_mode IN ('follow_web', 'custom', 'open')),
+			tv_allow_cidrs        JSONB       NOT NULL DEFAULT '[]'::jsonb,
+			probe_acl_mode        TEXT        NOT NULL DEFAULT 'any'
+			                      CHECK (probe_acl_mode IN ('any', 'custom')),
+			probe_allow_cidrs     JSONB       NOT NULL DEFAULT '[]'::jsonb,
+			allow_public_share    BOOLEAN     NOT NULL DEFAULT TRUE,
+			sub_user_enabled      BOOLEAN     NOT NULL DEFAULT FALSE,
+			sub_username          TEXT        NOT NULL DEFAULT '',
+			sub_password_hash     TEXT        NOT NULL DEFAULT '',
+			sub_role              TEXT        NOT NULL DEFAULT 'readonly'
+			                      CHECK (sub_role IN ('readonly', 'operator')),
+			sub_session_version   INTEGER     NOT NULL DEFAULT 1,
+			updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		INSERT INTO security_acl_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 	`); err != nil {
 		return fmt.Errorf("seed system_settings: %w", err)
 	}
@@ -229,20 +250,41 @@ func (s *Store) EnsureBootstrap(ctx context.Context, cfg config.CentralConfig) e
 	return nil
 }
 
+func (s *Store) GetAdminConfig(ctx context.Context) (AdminUser, error) {
+	var u AdminUser
+	err := s.pool.QueryRow(ctx, `
+		SELECT username, password_hash, COALESCE(session_version, 1), updated_at FROM admin_config WHERE id = 1
+	`).Scan(&u.Username, &u.PasswordHash, &u.SessionVersion, &u.UpdatedAt)
+	if err != nil {
+		return u, mapPGError(err)
+	}
+	if u.SessionVersion < 1 {
+		u.SessionVersion = 1
+	}
+	return u, nil
+}
+
 func (s *Store) GetAdminByUsername(ctx context.Context, username string) (AdminUser, error) {
 	var u AdminUser
 	err := s.pool.QueryRow(ctx, `
-		SELECT username, password_hash, updated_at FROM admin_config WHERE id = 1 AND username = $1
-	`, username).Scan(&u.Username, &u.PasswordHash, &u.UpdatedAt)
+		SELECT username, password_hash, COALESCE(session_version, 1), updated_at FROM admin_config WHERE id = 1 AND username = $1
+	`, username).Scan(&u.Username, &u.PasswordHash, &u.SessionVersion, &u.UpdatedAt)
 	if err != nil {
 		return u, mapPGError(err)
+	}
+	if u.SessionVersion < 1 {
+		u.SessionVersion = 1
 	}
 	return u, nil
 }
 
 func (s *Store) UpdateAdminPassword(ctx context.Context, username, newHash string) error {
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE admin_config SET password_hash = $1, updated_at = NOW() WHERE id = 1 AND username = $2
+		UPDATE admin_config
+		SET password_hash = $1,
+		    session_version = COALESCE(session_version, 1) + 1,
+		    updated_at = NOW()
+		WHERE id = 1 AND username = $2
 	`, newHash, username)
 	if err != nil {
 		return mapPGError(err)
@@ -1908,6 +1950,142 @@ func (s *Store) RecordIngressApplyResult(ctx context.Context, status, errMsg str
 		WHERE id = 1
 	`, status, errMsg, appliedAt)
 	return mapPGError(err)
+}
+
+// --- Security ACL & Restricted User Settings ---
+
+const securityACLSelectCols = `
+	ip_acl_enabled, web_allow_cidrs, tv_acl_mode, tv_allow_cidrs,
+	probe_acl_mode, probe_allow_cidrs, allow_public_share,
+	sub_user_enabled, sub_username, sub_password_hash, sub_role, sub_session_version, updated_at
+`
+
+func scanSecurityACLSettings(row pgx.Row) (SecurityACLSettings, error) {
+	var st SecurityACLSettings
+	var webRaw, tvRaw, probeRaw []byte
+	err := row.Scan(
+		&st.IPACLEnabled,
+		&webRaw,
+		&st.TVACLMode,
+		&tvRaw,
+		&st.ProbeACLMode,
+		&probeRaw,
+		&st.AllowPublicShare,
+		&st.SubUserEnabled,
+		&st.SubUsername,
+		&st.SubPasswordHash,
+		&st.SubRole,
+		&st.SubSessionVersion,
+		&st.UpdatedAt,
+	)
+	if err != nil {
+		return st, err
+	}
+	if len(webRaw) > 0 {
+		_ = json.Unmarshal(webRaw, &st.WebAllowCIDRs)
+	}
+	if st.WebAllowCIDRs == nil {
+		st.WebAllowCIDRs = []string{}
+	}
+	if len(tvRaw) > 0 {
+		_ = json.Unmarshal(tvRaw, &st.TVAllowCIDRs)
+	}
+	if st.TVAllowCIDRs == nil {
+		st.TVAllowCIDRs = []string{}
+	}
+	if len(probeRaw) > 0 {
+		_ = json.Unmarshal(probeRaw, &st.ProbeAllowCIDRs)
+	}
+	if st.ProbeAllowCIDRs == nil {
+		st.ProbeAllowCIDRs = []string{}
+	}
+	if st.SubRole == "" {
+		st.SubRole = auth.RoleReadOnly
+	}
+	if st.SubSessionVersion < 1 {
+		st.SubSessionVersion = 1
+	}
+	return st, nil
+}
+
+func (s *Store) GetSecurityACLSettings(ctx context.Context) (SecurityACLSettings, error) {
+	st, err := scanSecurityACLSettings(s.pool.QueryRow(ctx, `SELECT `+securityACLSelectCols+` FROM security_acl_settings WHERE id = 1`))
+	return st, mapPGError(err)
+}
+
+func (s *Store) UpdateSecurityACLSettings(ctx context.Context, in SecurityACLUpdateInput) (SecurityACLSettings, error) {
+	prev, err := s.GetSecurityACLSettings(ctx)
+	if err != nil {
+		return prev, err
+	}
+
+	pwHash := prev.SubPasswordHash
+	if in.UpdateSubPassword {
+		pwHash = in.SubPasswordHash
+	}
+
+	subVer := prev.SubSessionVersion
+	if subVer < 1 {
+		subVer = 1
+	}
+	if in.UpdateSubPassword ||
+		in.SubUserEnabled != prev.SubUserEnabled ||
+		in.SubUsername != prev.SubUsername ||
+		in.SubRole != prev.SubRole {
+		subVer++
+	}
+
+	webJSON, err := json.Marshal(nonNilStrings(in.WebAllowCIDRs))
+	if err != nil {
+		return prev, err
+	}
+	tvJSON, err := json.Marshal(nonNilStrings(in.TVAllowCIDRs))
+	if err != nil {
+		return prev, err
+	}
+	probeJSON, err := json.Marshal(nonNilStrings(in.ProbeAllowCIDRs))
+	if err != nil {
+		return prev, err
+	}
+
+	st, err := scanSecurityACLSettings(s.pool.QueryRow(ctx, `
+		UPDATE security_acl_settings
+		SET ip_acl_enabled = $1,
+		    web_allow_cidrs = $2::jsonb,
+		    tv_acl_mode = $3,
+		    tv_allow_cidrs = $4::jsonb,
+		    probe_acl_mode = $5,
+		    probe_allow_cidrs = $6::jsonb,
+		    allow_public_share = $7,
+		    sub_user_enabled = $8,
+		    sub_username = $9,
+		    sub_password_hash = $10,
+		    sub_role = $11,
+		    sub_session_version = $12,
+		    updated_at = NOW()
+		WHERE id = 1
+		RETURNING `+securityACLSelectCols,
+		in.IPACLEnabled,
+		string(webJSON),
+		in.TVACLMode,
+		string(tvJSON),
+		in.ProbeACLMode,
+		string(probeJSON),
+		in.AllowPublicShare,
+		in.SubUserEnabled,
+		in.SubUsername,
+		pwHash,
+		in.SubRole,
+		subVer,
+	))
+	return st, mapPGError(err)
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 // --- TV Display Presets ---

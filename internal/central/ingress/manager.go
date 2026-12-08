@@ -20,6 +20,25 @@ type Store interface {
 	RecordIngressApplyResult(ctx context.Context, status, errMsg string, appliedAt *time.Time) error
 }
 
+// ACLStore is an optional persistence extension implemented by *db.Store so startup reconciliation
+// also loads persisted network IP ACL rules into Caddy.
+type ACLStore interface {
+	GetSecurityACLSettings(ctx context.Context) (db.SecurityACLSettings, error)
+}
+
+// ACLPolicyFromSettings converts persisted DB ACL settings into a runtime auth.ACLPolicy.
+func ACLPolicyFromSettings(st db.SecurityACLSettings) auth.ACLPolicy {
+	return auth.ACLPolicy{
+		IPACLEnabled:     st.IPACLEnabled,
+		WebAllowCIDRs:    append([]string(nil), st.WebAllowCIDRs...),
+		TVACLMode:        st.TVACLMode,
+		TVAllowCIDRs:     append([]string(nil), st.TVAllowCIDRs...),
+		ProbeACLMode:     st.ProbeACLMode,
+		ProbeAllowCIDRs:  append([]string(nil), st.ProbeAllowCIDRs...),
+		AllowPublicShare: st.AllowPublicShare,
+	}
+}
+
 // Manager coordinates DB ingress settings, Caddy 2 live reconciliation, and runtime security sync.
 type Manager struct {
 	store              Store
@@ -31,6 +50,7 @@ type Manager struct {
 
 	mu          sync.RWMutex
 	cached      db.IngressSettings
+	cachedACL   auth.ACLPolicy
 	onSyncHooks []func(db.IngressSettings)
 }
 
@@ -58,6 +78,7 @@ func NewManager(store Store, edge EdgeClient, aesKey []byte, publicPortsEnabled 
 			AliasDomains:      []string{},
 			LastApplyStatus:   "idle",
 		},
+		cachedACL: auth.DefaultACLPolicy(),
 	}
 }
 
@@ -79,6 +100,18 @@ func (m *Manager) Cached() db.IngressSettings {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.cached
+}
+
+func (m *Manager) CachedACL() auth.ACLPolicy {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cachedACL
+}
+
+func (m *Manager) SetCachedACL(acl auth.ACLPolicy) {
+	m.mu.Lock()
+	m.cachedACL = acl
+	m.mu.Unlock()
 }
 
 func (m *Manager) setCachedAndNotify(st db.IngressSettings) {
@@ -123,7 +156,10 @@ func EffectiveProbeWSURL(st db.IngressSettings) string {
 
 // DecryptApplyPayload resolves encrypted credentials needed to build the live Caddy JSON configuration.
 func (m *Manager) DecryptApplyPayload(st db.IngressSettings) (ApplyPayload, error) {
-	payload := ApplyPayload{Settings: st}
+	payload := ApplyPayload{
+		Settings: st,
+		ACL:      m.CachedACL(),
+	}
 	if len(st.CloudflareAPITokenEnc) > 0 {
 		if len(m.aesKey) == 0 {
 			return payload, fmt.Errorf("encryption key unavailable for Cloudflare API token")
@@ -151,6 +187,11 @@ func (m *Manager) DecryptApplyPayload(st db.IngressSettings) (ApplyPayload, erro
 func (m *Manager) ReconcileOnce(ctx context.Context) error {
 	if m.store == nil {
 		return nil
+	}
+	if aclStore, ok := m.store.(ACLStore); ok {
+		if aclSt, err := aclStore.GetSecurityACLSettings(ctx); err == nil {
+			m.SetCachedACL(ACLPolicyFromSettings(aclSt))
+		}
 	}
 	st, err := m.store.GetIngressSettings(ctx)
 	if err != nil {
@@ -190,6 +231,11 @@ func (m *Manager) StartStartupReconciler(ctx context.Context) {
 	if m.store == nil {
 		return
 	}
+	if aclStore, ok := m.store.(ACLStore); ok {
+		if aclSt, err := aclStore.GetSecurityACLSettings(ctx); err == nil {
+			m.SetCachedACL(ACLPolicyFromSettings(aclSt))
+		}
+	}
 	// Immediately load runtime guards (trusted CIDRs, WS allowed origins, effective URL) before gateway boots.
 	if st, err := m.store.GetIngressSettings(ctx); err == nil {
 		m.setCachedAndNotify(st)
@@ -223,6 +269,33 @@ func (m *Manager) StartStartupReconciler(ctx context.Context) {
 			delay = min(delay*2, 20*time.Second)
 		}
 	}()
+}
+
+// ApplyACL atomically pushes updated L7 IP ACL rules to Caddy (preserving active domain/TLS settings)
+// before updating cachedACL.
+func (m *Manager) ApplyACL(ctx context.Context, nextACL auth.ACLPolicy) error {
+	if m.edge != nil {
+		st := m.Cached()
+		if m.store != nil {
+			if loaded, err := m.store.GetIngressSettings(ctx); err == nil {
+				st = loaded
+			}
+		}
+		payload, err := m.DecryptApplyPayload(st)
+		if err != nil {
+			return err
+		}
+		payload.ACL = nextACL
+		cfg, err := BuildCaddyConfig(payload)
+		if err != nil {
+			return err
+		}
+		if err := m.edge.Apply(ctx, cfg); err != nil {
+			return err
+		}
+	}
+	m.SetCachedACL(nextACL)
+	return nil
 }
 
 // ApplyAndPersist validates, atomically applies config to Caddy first (zero-downtime rollback if rejected),

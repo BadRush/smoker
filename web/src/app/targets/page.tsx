@@ -63,9 +63,13 @@ import {
   type TargetStatusFilter,
   type TargetTableFilters,
 } from "@/lib/target-table";
+import { useSession } from "@/lib/useSession";
 
 export default function TargetsPage() {
   const router = useRouter();
+  const session = useSession();
+  const isAdmin = session.role === "admin";
+  const canManage = isAdmin || session.role === "operator";
   const [targets, setTargets] = useState<Target[]>([]);
   const [groups, setGroups] = useState<TargetGroup[]>([]);
   const [probes, setProbes] = useState<Probe[]>([]);
@@ -346,7 +350,7 @@ export default function TargetsPage() {
   }, []);
 
   useEffect(() => {
-    if (loading || handledQueryEditRef.current || targets.length === 0) return;
+    if (!canManage || loading || handledQueryEditRef.current || targets.length === 0) return;
     if (typeof window === "undefined") return;
     const editId = new URLSearchParams(window.location.search).get("edit");
     if (!editId) return;
@@ -355,7 +359,7 @@ export default function TargetsPage() {
     if (matched) {
       populateTargetForm(matched, false);
     }
-  }, [loading, targets, populateTargetForm]);
+  }, [canManage, loading, targets, populateTargetForm]);
 
   const openCreateTarget = useCallback(() => {
     setFormErr(null);
@@ -418,6 +422,7 @@ export default function TargetsPage() {
       }
 
       if (
+        canManage &&
         !inInput &&
         !e.ctrlKey &&
         !e.metaKey &&
@@ -430,7 +435,7 @@ export default function TargetsPage() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showTargetModal, filters.q, updateFilters, openCreateTarget]);
+  }, [canManage, showTargetModal, filters.q, updateFilters, openCreateTarget]);
 
   function buildTargetPayload(t: {
     name: string;
@@ -731,31 +736,41 @@ export default function TargetsPage() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => void handleQuickPresets()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/25"
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Add Public Presets</span>
-            </button>
-            <Link
-              href="/settings?tab=groups"
-              data-testid="targets-manage-groups-link"
-              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-600"
-            >
-              <FolderKanban className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Manage Groups</span>
-            </Link>
-            <button
-              type="button"
-              onClick={openCreateTarget}
-              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>Add Target</span>
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleQuickPresets()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/25"
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add Public Presets</span>
+              </button>
+            )}
+            {isAdmin && (
+              <Link
+                href="/settings?tab=groups"
+                data-testid="targets-manage-groups-link"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-600"
+              >
+                <FolderKanban className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Manage Groups</span>
+              </Link>
+            )}
+            {canManage ? (
+              <button
+                type="button"
+                onClick={openCreateTarget}
+                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                <span>Add Target</span>
+              </button>
+            ) : (
+              <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 font-mono text-xs text-cyan-300">
+                READ-ONLY VIEW
+              </span>
+            )}
           </div>
         </div>
 
@@ -1161,91 +1176,102 @@ export default function TargetsPage() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleTogglePinTv(t)}
-                          aria-label={`${t.pinned_on_tv ? "Unpin" : "Pin"} target ${t.name} on TV`}
-                          className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs ${
-                            t.pinned_on_tv
-                              ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                              : "border-border bg-elevated text-zinc-200 hover:border-amber-500/50"
-                          }`}
+                      {!canManage ? (
+                        <Link
+                          href={`/targets/${t.id}`}
+                          className="inline-flex items-center rounded border border-border bg-elevated px-2.5 py-1 font-mono text-xs text-zinc-200 hover:border-emerald-500/50 hover:text-emerald-300"
                         >
-                          <Pin className="h-3 w-3" aria-hidden="true" />
-                          <span>{t.pinned_on_tv ? "Pinned" : "Pin TV"}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleSimulateSpike(t)}
-                          aria-label={`Simulate high latency on ${t.name}`}
-                          className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-xs text-zinc-200 hover:border-amber-500/50 hover:text-amber-300"
-                        >
-                          <Flame className="h-3 w-3" aria-hidden="true" />
-                          <span>Test Spike</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleMute(t)}
-                          aria-label={`${isTargetMuted(t) ? "Unmute" : "Mute"} target ${t.name}`}
-                          className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs ${
-                            isTargetMuted(t)
-                              ? "border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
-                              : "border-border bg-elevated text-zinc-200 hover:border-amber-500/50 hover:text-amber-300"
-                          }`}
-                        >
-                          {isTargetMuted(t) ? (
-                            <Bell className="h-3 w-3" aria-hidden="true" />
-                          ) : (
-                            <BellOff className="h-3 w-3" aria-hidden="true" />
+                          View Graph
+                        </Link>
+                      ) : (
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleTogglePinTv(t)}
+                            aria-label={`${t.pinned_on_tv ? "Unpin" : "Pin"} target ${t.name} on TV`}
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs ${
+                              t.pinned_on_tv
+                                ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                                : "border-border bg-elevated text-zinc-200 hover:border-amber-500/50"
+                            }`}
+                          >
+                            <Pin className="h-3 w-3" aria-hidden="true" />
+                            <span>{t.pinned_on_tv ? "Pinned" : "Pin TV"}</span>
+                          </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSimulateSpike(t)}
+                              aria-label={`Simulate high latency on ${t.name}`}
+                              className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-xs text-zinc-200 hover:border-amber-500/50 hover:text-amber-300"
+                            >
+                              <Flame className="h-3 w-3" aria-hidden="true" />
+                              <span>Test Spike</span>
+                            </button>
                           )}
-                          <span>{isTargetMuted(t) ? "Unmute" : "Mute 1h"}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleEnabled(t)}
-                          aria-label={`${t.enabled ? "Pause" : "Resume"} target ${t.name}`}
-                          className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs ${
-                            t.enabled
-                              ? "border-border bg-elevated text-zinc-200 hover:border-amber-500/50 hover:text-amber-300"
-                              : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                          }`}
-                        >
-                          {t.enabled ? (
-                            <Pause className="h-3 w-3" aria-hidden="true" />
-                          ) : (
-                            <Play className="h-3 w-3" aria-hidden="true" />
-                          )}
-                          <span>{t.enabled ? "Pause" : "Resume"}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => populateTargetForm(t, false)}
-                          aria-label={`Edit target ${t.name}`}
-                          className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-zinc-200 hover:border-emerald-500/50 hover:text-emerald-300"
-                        >
-                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Edit</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => populateTargetForm(t, true)}
-                          aria-label={`Duplicate target ${t.name}`}
-                          className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-zinc-200 hover:border-cyan-500/50 hover:text-cyan-300"
-                        >
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Copy</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteTarget(t.id)}
-                          aria-label={`Delete target ${t.name}`}
-                          className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-rose-300 hover:bg-rose-500/20"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Delete</span>
-                        </button>
-                      </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleMute(t)}
+                            aria-label={`${isTargetMuted(t) ? "Unmute" : "Mute"} target ${t.name}`}
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs ${
+                              isTargetMuted(t)
+                                ? "border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                                : "border-border bg-elevated text-zinc-200 hover:border-amber-500/50 hover:text-amber-300"
+                            }`}
+                          >
+                            {isTargetMuted(t) ? (
+                              <Bell className="h-3 w-3" aria-hidden="true" />
+                            ) : (
+                              <BellOff className="h-3 w-3" aria-hidden="true" />
+                            )}
+                            <span>{isTargetMuted(t) ? "Unmute" : "Mute 1h"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleEnabled(t)}
+                            aria-label={`${t.enabled ? "Pause" : "Resume"} target ${t.name}`}
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs ${
+                              t.enabled
+                                ? "border-border bg-elevated text-zinc-200 hover:border-amber-500/50 hover:text-amber-300"
+                                : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                            }`}
+                          >
+                            {t.enabled ? (
+                              <Pause className="h-3 w-3" aria-hidden="true" />
+                            ) : (
+                              <Play className="h-3 w-3" aria-hidden="true" />
+                            )}
+                            <span>{t.enabled ? "Pause" : "Resume"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => populateTargetForm(t, false)}
+                            aria-label={`Edit target ${t.name}`}
+                            className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-zinc-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => populateTargetForm(t, true)}
+                            aria-label={`Duplicate target ${t.name}`}
+                            className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-2 py-1 text-zinc-200 hover:border-cyan-500/50 hover:text-cyan-300"
+                          >
+                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Copy</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteTarget(t.id)}
+                            aria-label={`Delete target ${t.name}`}
+                            className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-rose-300 hover:bg-rose-500/20"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                     ))}
@@ -1859,18 +1885,20 @@ export default function TargetsPage() {
                                 }`
                               : "Adjust Confirm/Recover/Channels in Alerts:"}
                           </span>
-                          <Link
-                            href={`/settings?tab=rules&target_id=${encodeURIComponent(
-                              editingTarget.id
-                            )}&metric=latency_p95${
-                              Number(tLatencyWarnMs) > 0
-                                ? `&threshold=${encodeURIComponent(String(Number(tLatencyWarnMs)))}`
-                                : ""
-                            }`}
-                            className="font-mono font-semibold text-emerald-400 hover:underline"
-                          >
-                            Customize in Settings &rarr;
-                          </Link>
+                          {isAdmin && (
+                            <Link
+                              href={`/settings?tab=rules&target_id=${encodeURIComponent(
+                                editingTarget.id
+                              )}&metric=latency_p95${
+                                Number(tLatencyWarnMs) > 0
+                                  ? `&threshold=${encodeURIComponent(String(Number(tLatencyWarnMs)))}`
+                                  : ""
+                              }`}
+                              className="font-mono font-semibold text-emerald-400 hover:underline"
+                            >
+                              Customize in Settings &rarr;
+                            </Link>
+                          )}
                         </div>
                       )}
                     </div>

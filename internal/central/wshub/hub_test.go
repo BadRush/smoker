@@ -284,3 +284,44 @@ func TestHandleLiveWSOriginGuard(t *testing.T) {
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "ok")
 }
+
+func TestHandleLiveWSSessionRevocation(t *testing.T) {
+	t.Parallel()
+
+	secret := "test-jwt-secret-session-revocation"
+	h := NewHub(nil, nil, secret)
+	h.SetNocTVAllowUnauth(false)
+	h.SetSessionValidator(func(c auth.Claims) bool {
+		return c.Subject == "ops-noc" && c.Role == auth.RoleOperator && c.SessionVersion == 2
+	})
+
+	// Revoked session version (1 != 2) must be rejected with 401
+	staleTok, err := auth.SignRoleSessionToken(secret, "ops-noc", auth.RoleOperator, 1, time.Hour, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqStale := httptest.NewRequest(http.MethodGet, "/ws/live?scope=tv", nil)
+	reqStale.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: staleTok})
+	recStale := httptest.NewRecorder()
+	h.HandleLiveWS(recStale, reqStale)
+	if recStale.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked session_version WS cookie, got %d", recStale.Code)
+	}
+
+	// Current session version (2) connects cleanly
+	freshTok, _ := auth.SignRoleSessionToken(secret, "ops-noc", auth.RoleOperator, 2, time.Hour, time.Now().UTC())
+	srv := httptest.NewServer(http.HandlerFunc(h.HandleLiveWS))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/live?scope=tv"
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Cookie": []string{auth.SessionCookieName + "=" + freshTok}},
+	})
+	if err != nil {
+		t.Fatalf("expected valid operator WS dial to succeed, got %v", err)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "ok")
+}

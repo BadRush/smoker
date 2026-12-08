@@ -678,6 +678,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/settings/acl": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getSecurityACLSettings"];
+        put: operations["updateSecurityACLSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -692,6 +708,50 @@ export interface components {
         };
         SessionInfo: {
             username: string;
+            role?: components["schemas"]["UserRole"];
+            /** @description Landing route for this role ("/" for admin, "/tv" for operator/readonly) */
+            default_route?: string;
+        };
+        /** @enum {string} */
+        UserRole: "admin" | "operator" | "readonly";
+        SecurityACLSettings: {
+            ip_acl_enabled: boolean;
+            web_allow_cidrs: string[];
+            /** @enum {string} */
+            tv_acl_mode: "follow_web" | "custom" | "open";
+            tv_allow_cidrs: string[];
+            /** @enum {string} */
+            probe_acl_mode: "any" | "custom";
+            probe_allow_cidrs: string[];
+            allow_public_share: boolean;
+            detected_client_ip: string;
+            sub_user_enabled: boolean;
+            sub_username: string;
+            /** @enum {string} */
+            sub_role: "operator" | "readonly";
+            sub_password_set: boolean;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        SecurityACLSettingsInput: {
+            ip_acl_enabled: boolean;
+            web_allow_cidrs?: string[];
+            /** @enum {string} */
+            tv_acl_mode?: "follow_web" | "custom" | "open";
+            tv_allow_cidrs?: string[];
+            /** @enum {string} */
+            probe_acl_mode?: "any" | "custom";
+            probe_allow_cidrs?: string[];
+            allow_public_share?: boolean;
+            /** @description Skip anti-lockout check (admin IP not covered by web_allow_cidrs) */
+            allow_self_lockout?: boolean;
+            sub_user_enabled?: boolean;
+            sub_username?: string;
+            /** @enum {string} */
+            sub_role?: "operator" | "readonly";
+            /** @description New password (8..72 chars); omit to keep existing */
+            sub_password?: string;
+            clear_sub_user?: boolean;
         };
         Probe: {
             /** Format: uuid */
@@ -829,6 +889,12 @@ export interface components {
             active_incidents: number;
             brand_name?: string;
             is_admin?: boolean;
+            /**
+             * @description Current session role; empty string for unauthenticated kiosk viewers
+             * @enum {string}
+             */
+            role?: "" | "admin" | "operator" | "readonly";
+            can_run_mtr?: boolean;
             /** Format: date-time */
             generated_at: string;
         };
@@ -2615,6 +2681,57 @@ export interface operations {
                 content: {
                     "application/x-x509-ca-cert": string;
                 };
+            };
+        };
+    };
+    getSecurityACLSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Network IP ACL zones and restricted secondary user account (admin only) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecurityACLSettings"];
+                };
+            };
+        };
+    };
+    updateSecurityACLSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SecurityACLSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description ACL applied live to gateway + central; secondary user sessions revoked on credential/role change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecurityACLSettings"];
+                };
+            };
+            /** @description Validation error or self_lockout_prevented */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

@@ -13,9 +13,10 @@ const (
 	DefaultCSPHeader     = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
 )
 
-// ApplyPayload carries persisted ingress settings plus decrypted ephemeral credentials for Caddy JSON generation.
+// ApplyPayload carries persisted ingress settings, network IP ACL policy, and decrypted credentials for Caddy JSON generation.
 type ApplyPayload struct {
 	Settings           db.IngressSettings
+	ACL                auth.ACLPolicy
 	CloudflareAPIToken string
 	CustomKeyPEM       string
 }
@@ -42,21 +43,22 @@ func BuildCaddyConfig(p ApplyPayload) (map[string]any, error) {
 	}
 
 	strictDomainActive := mode != "direct" && domain != "" && st.BlockDirectIP
+	trustCloudflare := mode == "tunnel"
 
 	servers := map[string]any{
 		// Kernel-isolated loopback listener (127.0.0.1:18080 -> :8081) for smoker-probe-local & SSH recovery.
-		// Never redirects or blocks Host so local telemetry and admin recovery are always immune to DNS/TLS faults.
+		// Never redirects, blocks Host, or enforces IP ACL so local telemetry and admin recovery stay immune to faults.
 		"loopback": map[string]any{
 			"listen": []string{":8081"},
 			"automatic_https": map[string]any{
 				"disable": true,
 			},
-			"routes": proxyRoutes(false, false, true),
+			"routes": proxyRoutes(false, false, true, false, auth.ACLPolicy{}),
 		},
 	}
 
 	// Internal/LAN application port (:8080)
-	appHTTPRoutes := buildHTTPGuardRoutes(domain, aliases, strictDomainActive, false, false, false)
+	appHTTPRoutes := buildHTTPGuardRoutes(domain, aliases, strictDomainActive, false, false, false, trustCloudflare, p.ACL)
 	servers["app_http"] = map[string]any{
 		"listen": []string{":8080"},
 		"automatic_https": map[string]any{
@@ -90,11 +92,11 @@ func BuildCaddyConfig(p ApplyPayload) (map[string]any, error) {
 				"ranges": trustedCIDRs,
 			},
 			"trusted_proxies_strict": 1,
-			"routes":                 buildHTTPGuardRoutes(domain, aliases, strictDomainActive, st.ForceHTTPS, false, true),
+			"routes":                 buildHTTPGuardRoutes(domain, aliases, strictDomainActive, st.ForceHTTPS, false, true, false, p.ACL),
 		}
 
-		// Public HTTPS (:443): TLS 1.3 / Modern TLS 1.2 + strict_sni_host + OWASP security headers.
-		httpsRoutes := buildHTTPSRoutes(domain, aliases, st.HSTSEnabled, strictDomainActive)
+		// Public HTTPS (:443): TLS 1.3 / Modern TLS 1.2 + strict_sni_host + OWASP security headers + L7 IP ACL.
+		httpsRoutes := buildHTTPSRoutes(domain, aliases, st.HSTSEnabled, strictDomainActive, p.ACL)
 		autoHTTPS := map[string]any{
 			"disable_redirects": true,
 		}
@@ -145,7 +147,7 @@ func BuildCaddyConfig(p ApplyPayload) (map[string]any, error) {
 				"ranges": trustedCIDRs,
 			},
 			"trusted_proxies_strict": 1,
-			"routes":                 buildHTTPGuardRoutes(domain, aliases, strictDomainActive, false, st.HSTSEnabled, false),
+			"routes":                 buildHTTPGuardRoutes(domain, aliases, strictDomainActive, false, st.HSTSEnabled, false, trustCloudflare, p.ACL),
 		}
 	}
 
@@ -275,7 +277,12 @@ func buildTLSAndPKIApps(tlsMode string, subjects []string, st db.IngressSettings
 	}
 }
 
-func buildHTTPGuardRoutes(domain string, aliases []string, strictDomainOnly, forceHTTPS, hstsEnabled, allowACME bool) []map[string]any {
+func buildHTTPGuardRoutes(
+	domain string,
+	aliases []string,
+	strictDomainOnly, forceHTTPS, hstsEnabled, allowACME, trustCloudflare bool,
+	acl auth.ACLPolicy,
+) []map[string]any {
 	var routes []map[string]any
 
 	if domain != "" && len(aliases) > 0 {
@@ -298,9 +305,6 @@ func buildHTTPGuardRoutes(domain string, aliases []string, strictDomainOnly, for
 	}
 
 	if domain != "" && forceHTTPS {
-		// When running public HTTP (:80) with forceHTTPS, redirect canonical domain requests to HTTPS (308).
-		// Note: Caddy's HTTP-01 challenge handler intercepts /.well-known/acme-challenge/* automatically
-		// when tls.automation is configured; we avoid matching it explicitly here when allowACME is true.
 		match := map[string]any{"host": []string{domain}}
 		if allowACME {
 			match["not"] = []map[string]any{
@@ -324,7 +328,6 @@ func buildHTTPGuardRoutes(domain string, aliases []string, strictDomainOnly, for
 	}
 
 	if strictDomainOnly && domain != "" {
-		// Allow only the canonical domain (unless forceHTTPS already redirected it above); block all raw IP / foreign Hosts.
 		if !forceHTTPS {
 			routes = append(routes, map[string]any{
 				"match": []map[string]any{
@@ -333,7 +336,7 @@ func buildHTTPGuardRoutes(domain string, aliases []string, strictDomainOnly, for
 				"handle": []map[string]any{
 					{
 						"handler": "subroute",
-						"routes":  proxyRoutes(true, hstsEnabled, false),
+						"routes":  proxyRoutes(true, hstsEnabled, false, trustCloudflare, acl),
 					},
 				},
 				"terminal": true,
@@ -343,11 +346,11 @@ func buildHTTPGuardRoutes(domain string, aliases []string, strictDomainOnly, for
 		return routes
 	}
 
-	routes = append(routes, proxyRoutes(true, hstsEnabled, false)...)
+	routes = append(routes, proxyRoutes(true, hstsEnabled, false, trustCloudflare, acl)...)
 	return routes
 }
 
-func buildHTTPSRoutes(domain string, aliases []string, hstsEnabled, strictDomainOnly bool) []map[string]any {
+func buildHTTPSRoutes(domain string, aliases []string, hstsEnabled, strictDomainOnly bool, acl auth.ACLPolicy) []map[string]any {
 	var routes []map[string]any
 
 	if len(aliases) > 0 {
@@ -376,7 +379,7 @@ func buildHTTPSRoutes(domain string, aliases []string, hstsEnabled, strictDomain
 		"handle": []map[string]any{
 			{
 				"handler": "subroute",
-				"routes":  proxyRoutes(true, hstsEnabled, false),
+				"routes":  proxyRoutes(true, hstsEnabled, false, false, acl),
 			},
 		},
 		"terminal": true,
@@ -385,7 +388,7 @@ func buildHTTPSRoutes(domain string, aliases []string, hstsEnabled, strictDomain
 	if strictDomainOnly {
 		routes = append(routes, rejectUnknownHostRoute())
 	} else {
-		routes = append(routes, proxyRoutes(true, hstsEnabled, false)...)
+		routes = append(routes, proxyRoutes(true, hstsEnabled, false, false, acl)...)
 	}
 	return routes
 }
@@ -413,17 +416,17 @@ func stripServerHeaderHandler() map[string]any {
 	}
 }
 
-func proxyRoutes(withSecurityHeaders, hstsEnabled, loopback bool) []map[string]any {
+func proxyRoutes(withSecurityHeaders, hstsEnabled, loopback, trustCloudflare bool, acl auth.ACLPolicy) []map[string]any {
 	var routes []map[string]any
 
 	if withSecurityHeaders {
 		setHeaders := map[string][]string{
-			"X-Content-Type-Options":    {"nosniff"},
-			"X-Frame-Options":           {"SAMEORIGIN"},
-			"Referrer-Policy":           {"strict-origin-when-cross-origin"},
-			"Permissions-Policy":        {"camera=(), microphone=(), geolocation=(), payment=(), usb=()"},
+			"X-Content-Type-Options":     {"nosniff"},
+			"X-Frame-Options":            {"SAMEORIGIN"},
+			"Referrer-Policy":            {"strict-origin-when-cross-origin"},
+			"Permissions-Policy":         {"camera=(), microphone=(), geolocation=(), payment=(), usb=()"},
 			"Cross-Origin-Opener-Policy": {"same-origin"},
-			"Content-Security-Policy":   {DefaultCSPHeader},
+			"Content-Security-Policy":    {DefaultCSPHeader},
 		}
 		if hstsEnabled {
 			setHeaders["Strict-Transport-Security"] = []string{"max-age=31536000; includeSubDomains"}
@@ -458,71 +461,143 @@ func proxyRoutes(withSecurityHeaders, hstsEnabled, loopback bool) []map[string]a
 		})
 	}
 
-	reqHeaders := map[string][]string{
-		"Host":      {"{http.request.host}"},
-		"X-Real-IP": {"{http.request.remote.host}"},
-	}
-	if loopback {
-		reqHeaders["X-Forwarded-Proto"] = []string{"{http.request.scheme}"}
+	reqHeaderSpec := buildUpstreamRequestHeaders(loopback, trustCloudflare)
+
+	if !loopback && acl.IPACLEnabled && len(acl.WebAllowCIDRs) > 0 {
+		routes = append(routes, buildCaddyIPACLRoutes(acl, reqHeaderSpec)...)
 	}
 
 	routes = append(routes,
-		map[string]any{
-			"match": []map[string]any{
-				{"path": []string{"/ws/*"}},
-			},
-			"handle": []map[string]any{
-				{
-					"handler":        "reverse_proxy",
-					"flush_interval": -1,
-					"upstreams": []map[string]any{
-						{"dial": "central:8080"},
-					},
-					"headers": map[string]any{
-						"request": map[string]any{
-							"set": reqHeaders,
-						},
-					},
-				},
-			},
-			"terminal": true,
-		},
-		map[string]any{
-			"match": []map[string]any{
-				{"path": []string{"/api/*", "/healthz", "/readyz"}},
-			},
-			"handle": []map[string]any{
-				{
-					"handler": "reverse_proxy",
-					"upstreams": []map[string]any{
-						{"dial": "central:8080"},
-					},
-					"headers": map[string]any{
-						"request": map[string]any{
-							"set": reqHeaders,
-						},
-					},
-				},
-			},
-			"terminal": true,
-		},
-		map[string]any{
-			"handle": []map[string]any{
-				{
-					"handler": "reverse_proxy",
-					"upstreams": []map[string]any{
-						{"dial": "web:3000"},
-					},
-					"headers": map[string]any{
-						"request": map[string]any{
-							"set": reqHeaders,
-						},
-					},
-				},
-			},
-			"terminal": true,
-		},
+		reverseProxyRoute(map[string]any{"path": []string{"/ws/*"}}, "central:8080", true, reqHeaderSpec),
+		reverseProxyRoute(map[string]any{"path": []string{"/api/*", "/healthz", "/readyz"}}, "central:8080", false, reqHeaderSpec),
+		reverseProxyRoute(nil, "web:3000", false, reqHeaderSpec),
 	)
+
+	return routes
+}
+
+func buildUpstreamRequestHeaders(loopback, trustCloudflare bool) map[string]any {
+	setHeaders := map[string][]string{
+		"Host":      {"{http.request.hostport}"},
+		"X-Real-IP": {"{http.request.remote.host}"},
+	}
+	if loopback {
+		setHeaders["X-Forwarded-Proto"] = []string{"{http.request.scheme}"}
+		setHeaders[auth.LoopbackBypassHeader] = []string{"1"}
+		return map[string]any{"set": setHeaders}
+	}
+
+	deleteHeaders := []string{auth.LoopbackBypassHeader}
+	if !trustCloudflare {
+		deleteHeaders = append(deleteHeaders, "CF-Connecting-IP")
+	}
+	return map[string]any{
+		"delete": deleteHeaders,
+		"set":    setHeaders,
+	}
+}
+
+func reverseProxyRoute(matcher map[string]any, upstream string, streaming bool, reqHeaderSpec map[string]any) map[string]any {
+	proxyHandler := map[string]any{
+		"handler": "reverse_proxy",
+		"upstreams": []map[string]any{
+			{"dial": upstream},
+		},
+		"headers": map[string]any{
+			"request": reqHeaderSpec,
+		},
+	}
+	if streaming {
+		proxyHandler["flush_interval"] = -1
+	}
+	route := map[string]any{
+		"handle":   []map[string]any{proxyHandler},
+		"terminal": true,
+	}
+	if matcher != nil {
+		route["match"] = []map[string]any{matcher}
+	}
+	return route
+}
+
+func denyNotInCIDRsRoute(baseMatch map[string]any, cidrs []string) map[string]any {
+	m := make(map[string]any, len(baseMatch)+1)
+	for k, v := range baseMatch {
+		m[k] = v
+	}
+	m["not"] = []map[string]any{
+		{
+			"client_ip": map[string]any{
+				"ranges": cidrs,
+			},
+		},
+	}
+	return map[string]any{
+		"match": []map[string]any{m},
+		"handle": []map[string]any{
+			stripServerHeaderHandler(),
+			{
+				"handler":     "static_response",
+				"status_code": 403,
+				"close":       true,
+			},
+		},
+		"terminal": true,
+	}
+}
+
+func buildCaddyIPACLRoutes(acl auth.ACLPolicy, reqHeaderSpec map[string]any) []map[string]any {
+	var routes []map[string]any
+
+	// 0. Always-allowed non-sensitive public infrastructure & Next.js static bundles (required so /share/* & open /tv load JS/CSS).
+	routes = append(routes,
+		reverseProxyRoute(map[string]any{"path": []string{"/healthz", "/readyz"}}, "central:8080", false, reqHeaderSpec),
+		reverseProxyRoute(map[string]any{"path": []string{"/_next/*", "/api/healthz", "/favicon.ico", "/icon.svg", "/manifest.webmanifest"}}, "web:3000", false, reqHeaderSpec),
+	)
+
+	// 1. Remote Probe WebSocket Uplink (/ws/probe)
+	if acl.ProbeACLMode == "custom" && len(acl.ProbeAllowCIDRs) > 0 {
+		routes = append(routes, denyNotInCIDRsRoute(map[string]any{"path": []string{"/ws/probe"}}, acl.ProbeAllowCIDRs))
+	}
+	routes = append(routes, reverseProxyRoute(map[string]any{"path": []string{"/ws/probe"}}, "central:8080", true, reqHeaderSpec))
+
+	// 2. Isolated Share Graph Links (/share/*, /api/share/*, /ws/live?scope=share)
+	if !acl.AllowPublicShare {
+		routes = append(routes,
+			denyNotInCIDRsRoute(map[string]any{"path": []string{"/share", "/share/*", "/api/share/*"}}, acl.WebAllowCIDRs),
+			denyNotInCIDRsRoute(map[string]any{"path": []string{"/ws/live"}, "query": map[string][]string{"scope": {"share"}}}, acl.WebAllowCIDRs),
+		)
+	}
+	routes = append(routes,
+		reverseProxyRoute(map[string]any{"path": []string{"/ws/live"}, "query": map[string][]string{"scope": {"share"}}}, "central:8080", true, reqHeaderSpec),
+		reverseProxyRoute(map[string]any{"path": []string{"/api/share/*"}}, "central:8080", false, reqHeaderSpec),
+		reverseProxyRoute(map[string]any{"path": []string{"/share", "/share/*"}}, "web:3000", false, reqHeaderSpec),
+	)
+
+	// 3. NOC TV Wallboard (/tv, /display, /api/tv/*, /ws/live?scope=tv)
+	var tvRanges []string
+	switch acl.TVACLMode {
+	case "open":
+		tvRanges = nil
+	case "custom":
+		tvRanges = acl.TVAllowCIDRs
+	default:
+		tvRanges = acl.WebAllowCIDRs
+	}
+	if len(tvRanges) > 0 {
+		routes = append(routes,
+			denyNotInCIDRsRoute(map[string]any{"path": []string{"/tv", "/tv/*", "/display", "/api/tv/*"}}, tvRanges),
+			denyNotInCIDRsRoute(map[string]any{"path": []string{"/ws/live"}, "query": map[string][]string{"scope": {"tv"}}}, tvRanges),
+		)
+	}
+	routes = append(routes,
+		reverseProxyRoute(map[string]any{"path": []string{"/ws/live"}, "query": map[string][]string{"scope": {"tv"}}}, "central:8080", true, reqHeaderSpec),
+		reverseProxyRoute(map[string]any{"path": []string{"/api/tv/*"}}, "central:8080", false, reqHeaderSpec),
+		reverseProxyRoute(map[string]any{"path": []string{"/tv", "/tv/*", "/display"}}, "web:3000", false, reqHeaderSpec),
+	)
+
+	// 4. Catch-All Web UI, Login, Targets, Alerts, Settings & Protected API Allowlist
+	routes = append(routes, denyNotInCIDRsRoute(nil, acl.WebAllowCIDRs))
 
 	return routes
 }

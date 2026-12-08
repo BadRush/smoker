@@ -32,6 +32,7 @@ import { useViewport } from "@/lib/useViewport";
 interface TargetZoomModalProps {
   mode: "tv" | "dashboard";
   isAdmin?: boolean;
+  canRunMtr?: boolean;
   target: Target;
   groupName?: string | null;
   cells: MatrixCell[];
@@ -48,6 +49,7 @@ interface TargetZoomModalProps {
 export function TargetZoomModal({
   mode,
   isAdmin = false,
+  canRunMtr: canRunMtrProp,
   target,
   groupName,
   cells,
@@ -58,8 +60,14 @@ export function TargetZoomModal({
   onClose,
 }: TargetZoomModalProps) {
   const { isMobile } = useViewport();
-  const canRunMtr = mode === "dashboard" || Boolean(isAdmin);
-  const canShareLink = mode === "dashboard" || Boolean(isAdmin);
+  const canRunMtr =
+    canRunMtrProp !== undefined
+      ? canRunMtrProp
+      : mode === "dashboard" || Boolean(isAdmin);
+  const canShareLink =
+    canRunMtrProp !== undefined
+      ? canRunMtrProp
+      : mode === "dashboard" || Boolean(isAdmin);
   const [zoomRange, setZoomRange] = useState<TvRange>(initialRange);
   const [customWindow, setCustomWindow] = useState<CustomTimeWindow | null>(
     initialCustomWindow

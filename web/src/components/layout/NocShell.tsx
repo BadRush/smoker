@@ -22,6 +22,7 @@ import {
 } from "@/components/layout/KeyboardShortcutsModal";
 import { apiRequest } from "@/lib/api";
 import type { WsState } from "@/lib/useLiveSocket";
+import { clearSessionCache, isAdminOnlyRoute, useSession } from "@/lib/useSession";
 
 interface NocShellProps {
   children: React.ReactNode;
@@ -46,8 +47,30 @@ export function NocShell({
 }: NocShellProps) {
   const pathname = usePathname();
   const router = useRouter();
+  const session = useSession();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
+
+  const isAdmin = session.role === "admin";
+  const homeHref = isAdmin ? "/" : "/tv";
+  const visibleNavItems = isAdmin
+    ? NAV_ITEMS
+    : NAV_ITEMS.filter(
+        (item) =>
+          item.href === "/targets" ||
+          item.href === "/alerts" ||
+          item.href === "/tv"
+      );
+
+  useEffect(() => {
+    if (
+      session.loaded &&
+      session.role !== "admin" &&
+      isAdminOnlyRoute(pathname)
+    ) {
+      router.replace("/tv");
+    }
+  }, [session.loaded, session.role, pathname, router]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -74,6 +97,7 @@ export function NocShell({
     try {
       await apiRequest("/api/auth/logout", { method: "POST" });
     } finally {
+      clearSessionCache();
       router.replace("/login");
     }
   }
@@ -87,7 +111,7 @@ export function NocShell({
         <div className="mx-auto flex h-14 max-w-[1600px] items-center justify-between px-4 sm:px-6">
           <div className="flex items-center gap-6 min-w-0">
             <Link
-              href="/"
+              href={homeHref}
               className="flex shrink-0 items-center gap-2.5 font-semibold tracking-tight text-zinc-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-md px-1"
             >
               <span className="flex h-7 w-7 items-center justify-center rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-400">
@@ -99,7 +123,7 @@ export function NocShell({
             </Link>
 
             <nav aria-label="Main navigation" className="hidden md:flex items-center gap-1">
-              {NAV_ITEMS.map((item) => {
+              {visibleNavItems.map((item) => {
                 const active =
                   item.href === "/"
                     ? pathname === "/"
@@ -132,6 +156,19 @@ export function NocShell({
           </div>
 
           <div className="flex shrink-0 items-center gap-2.5">
+            {session.loaded && !isAdmin && (
+              <span
+                data-testid="noc-role-badge"
+                className={`hidden md:inline-flex items-center rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide ${
+                  session.role === "operator"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : "border-cyan-500/40 bg-cyan-500/10 text-cyan-300"
+                }`}
+              >
+                {session.username ? `${session.username} · ` : ""}
+                {session.role === "operator" ? "OPERATOR" : "READ-ONLY"}
+              </span>
+            )}
             <button
               type="button"
               data-testid="noc-shortcuts-btn"
@@ -176,7 +213,7 @@ export function NocShell({
 
         {mobileOpen && (
           <div className="md:hidden border-t border-border bg-surface px-4 py-3 space-y-1">
-            {NAV_ITEMS.map((item) => {
+            {visibleNavItems.map((item) => {
               const active =
                 item.href === "/"
                   ? pathname === "/"

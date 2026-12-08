@@ -53,6 +53,7 @@ type Hub struct {
 	nocTVAllowUnauth bool
 	nocTVKioskToken  string
 	allowedOrigins   []string
+	sessionValidator func(auth.Claims) bool
 
 	mu         sync.RWMutex
 	probes     map[uuid.UUID]*probeConn
@@ -95,6 +96,22 @@ func (h *Hub) SetAllowedOrigins(hosts []string) {
 	h.mu.Lock()
 	h.allowedOrigins = clean
 	h.mu.Unlock()
+}
+
+func (h *Hub) SetSessionValidator(fn func(auth.Claims) bool) {
+	h.mu.Lock()
+	h.sessionValidator = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) validateSessionClaims(claims auth.Claims) bool {
+	h.mu.RLock()
+	fn := h.sessionValidator
+	h.mu.RUnlock()
+	if fn == nil {
+		return true
+	}
+	return fn(claims)
 }
 
 func (h *Hub) allowedOriginsSnapshot() []string {
@@ -555,8 +572,10 @@ func (h *Hub) HandleLiveWS(w http.ResponseWriter, r *http.Request) {
 		shareTargetChannel = "target:" + claims.TargetID.String()
 	} else {
 		if cookie, err := r.Cookie(auth.SessionCookieName); err == nil {
-			if _, err := auth.VerifySessionToken(h.jwtSecret, cookie.Value); err == nil {
-				authenticated = true
+			if claims, err := auth.VerifyRoleSessionToken(h.jwtSecret, cookie.Value); err == nil {
+				if h.validateSessionClaims(claims) {
+					authenticated = true
+				}
 			}
 		}
 		if !authenticated {

@@ -44,18 +44,56 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.store.GetAdminByUsername(r.Context(), req.Username)
-	if err != nil {
-		writeProblem(w, r, http.StatusUnauthorized, "invalid_credentials", "Invalid username or password")
-		return
-	}
-	if err := auth.CheckPassword(user.PasswordHash, req.Password); err != nil {
-		writeProblem(w, r, http.StatusUnauthorized, "invalid_credentials", "Invalid username or password")
-		return
+	var (
+		matchedUsername string
+		matchedRole     string
+		matchedVersion  int
+	)
+
+	if user, err := s.store.GetAdminByUsername(r.Context(), req.Username); err == nil {
+		if err := auth.CheckPassword(user.PasswordHash, req.Password); err != nil {
+			writeProblem(w, r, http.StatusUnauthorized, "invalid_credentials", "Invalid username or password")
+			return
+		}
+		matchedUsername = user.Username
+		matchedRole = auth.RoleAdmin
+		matchedVersion = user.SessionVersion
+		if matchedVersion < 1 {
+			matchedVersion = 1
+		}
+		s.syncRuntimeAdminSession(user)
+	} else {
+		matchedSub := false
+		if aclStore, ok := s.store.(SecurityACLStore); ok {
+			if aclSt, aclErr := aclStore.GetSecurityACLSettings(r.Context()); aclErr == nil {
+				s.syncRuntimeACLAndSession(aclSt)
+				if aclSt.SubUserEnabled && aclSt.SubUsername != "" && aclSt.SubUsername == req.Username && aclSt.SubPasswordHash != "" {
+					matchedSub = true
+					if err := auth.CheckPassword(aclSt.SubPasswordHash, req.Password); err != nil {
+						writeProblem(w, r, http.StatusUnauthorized, "invalid_credentials", "Invalid username or password")
+						return
+					}
+					matchedUsername = aclSt.SubUsername
+					matchedRole = auth.NormalizeRole(aclSt.SubRole)
+					if matchedRole == "" || matchedRole == auth.RoleAdmin {
+						matchedRole = auth.RoleReadOnly
+					}
+					matchedVersion = aclSt.SubSessionVersion
+					if matchedVersion < 1 {
+						matchedVersion = 1
+					}
+				}
+			}
+		}
+		if !matchedSub {
+			auth.CheckDummyPassword(req.Password)
+			writeProblem(w, r, http.StatusUnauthorized, "invalid_credentials", "Invalid username or password")
+			return
+		}
 	}
 
 	ttl := 7 * 24 * time.Hour
-	token, err := auth.SignSessionToken(s.cfg.JWTSecret, user.Username, ttl, now)
+	token, err := auth.SignRoleSessionToken(s.cfg.JWTSecret, matchedUsername, matchedRole, matchedVersion, ttl, now)
 	if err != nil {
 		writeProblem(w, r, http.StatusInternalServerError, "token_error", "Failed to issue session token")
 		return
@@ -70,7 +108,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(ttl.Seconds()),
 	})
-	writeJSON(w, http.StatusOK, map[string]string{"username": user.Username})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"username":      matchedUsername,
+		"role":          matchedRole,
+		"default_route": auth.DefaultRouteForRole(matchedRole),
+	})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -87,8 +129,11 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	role := auth.RoleFromCtx(r.Context())
 	writeJSON(w, http.StatusOK, map[string]string{
-		"username": auth.UsernameFromCtx(r.Context()),
+		"username":      auth.UsernameFromCtx(r.Context()),
+		"role":          role,
+		"default_route": auth.DefaultRouteForRole(role),
 	})
 }
 
@@ -125,6 +170,31 @@ func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, r, err)
 		return
 	}
+
+	var nextVer int
+	if aclStore, ok := s.store.(SecurityACLStore); ok {
+		if updatedAdmin, err := aclStore.GetAdminConfig(r.Context()); err == nil {
+			s.syncRuntimeAdminSession(updatedAdmin)
+			nextVer = updatedAdmin.SessionVersion
+		}
+	}
+	if nextVer < 1 {
+		nextVer = s.bumpRuntimeAdminSession()
+	}
+
+	ttl := 7 * 24 * time.Hour
+	if tok, err := auth.SignRoleSessionToken(s.cfg.JWTSecret, username, auth.RoleAdmin, nextVer, ttl, time.Now().UTC()); err == nil {
+		http.SetCookie(w, &http.Cookie{
+			Name:     auth.SessionCookieName,
+			Value:    tok,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   auth.ShouldUseSecureCookieWithTrust(s.cfg.CookieSecure, r, s.trustedProxies),
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   int(ttl.Seconds()),
+		})
+	}
+
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -169,17 +239,28 @@ func (s *Server) handleGetMatrix(w http.ResponseWriter, r *http.Request) {
 		"active_incidents": activeIncidents,
 		"brand_name":       st.BrandName,
 		"is_admin":         s.isAdminAuthenticated(r),
+		"role":             s.currentRoleOrEmpty(r),
+		"can_run_mtr":      s.canRunManualMTR(r),
 		"generated_at":     time.Now().UTC(),
 	})
 }
 
-func (s *Server) isAdminAuthenticated(r *http.Request) bool {
-	cookie, err := r.Cookie(auth.SessionCookieName)
-	if err != nil {
-		return false
+func (s *Server) currentRoleOrEmpty(r *http.Request) string {
+	claims, ok := s.authenticatedClaims(r)
+	if !ok {
+		return ""
 	}
-	_, err = auth.VerifySessionToken(s.cfg.JWTSecret, cookie.Value)
-	return err == nil
+	return claims.Role
+}
+
+func (s *Server) isAdminAuthenticated(r *http.Request) bool {
+	claims, ok := s.authenticatedClaims(r)
+	return ok && claims.Role == auth.RoleAdmin
+}
+
+func (s *Server) canRunManualMTR(r *http.Request) bool {
+	claims, ok := s.authenticatedClaims(r)
+	return ok && (claims.Role == auth.RoleAdmin || claims.Role == auth.RoleOperator)
 }
 
 func (s *Server) syncRuntimeTVSecurityFromSettings(st db.SystemSettings) {
@@ -228,7 +309,7 @@ func maskSecretHint(tok string) string {
 }
 
 func (s *Server) authorizeTVRequest(w http.ResponseWriter, r *http.Request) bool {
-	if s.isAdminAuthenticated(r) {
+	if _, ok := s.authenticatedClaims(r); ok {
 		return true
 	}
 	allowUnauth, kioskToken := s.effectiveTVSecurity()
@@ -318,6 +399,8 @@ func (s *Server) handleGetTVMatrix(w http.ResponseWriter, r *http.Request) {
 		"active_incidents": activeIncidents,
 		"brand_name":       st.BrandName,
 		"is_admin":         s.isAdminAuthenticated(r),
+		"role":             s.currentRoleOrEmpty(r),
+		"can_run_mtr":      s.canRunManualMTR(r),
 		"generated_at":     time.Now().UTC(),
 	})
 }
@@ -1125,8 +1208,13 @@ func (s *Server) handleListTVTargetMTR(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTriggerTVTargetMTR(w http.ResponseWriter, r *http.Request) {
-	if !s.isAdminAuthenticated(r) {
-		writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "Admin login required to trigger manual MTR")
+	claims, ok := s.authenticatedClaims(r)
+	if !ok {
+		writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "Login required to trigger manual MTR")
+		return
+	}
+	if claims.Role != auth.RoleAdmin && claims.Role != auth.RoleOperator {
+		writeProblem(w, r, http.StatusForbidden, "insufficient_role", "Read-only accounts cannot trigger manual MTR")
 		return
 	}
 	s.handleTriggerTargetMTR(w, r)

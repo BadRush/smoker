@@ -24,13 +24,37 @@ import (
 const (
 	SessionCookieName = "smoker_session"
 	TVKioskCookieName = "smoker_tv_kiosk"
+
+	RoleAdmin    = "admin"
+	RoleOperator = "operator"
+	RoleReadOnly = "readonly"
 )
 
 type ctxKey string
 
-const usernameCtxKey ctxKey = "smoker_username"
+const (
+	usernameCtxKey ctxKey = "smoker_username"
+	roleCtxKey     ctxKey = "smoker_role"
+)
 
-var ErrUnauthorized = errors.New("unauthorized")
+var (
+	ErrUnauthorized   = errors.New("unauthorized")
+	dummyPasswordHash []byte
+)
+
+func init() {
+	h, err := bcrypt.GenerateFromPassword([]byte("smoker_dummy_constant_time_pw"), 12)
+	if err == nil {
+		dummyPasswordHash = h
+	}
+}
+
+// CheckDummyPassword performs a constant-time bcrypt work factor check to prevent username timing enumeration.
+func CheckDummyPassword(password string) {
+	if len(dummyPasswordHash) > 0 {
+		_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
+	}
+}
 
 func HashPassword(password string) (string, error) {
 	if len(password) < 8 {
@@ -78,13 +102,48 @@ func VerifyTVKioskToken(expected, candidate string) bool {
 }
 
 type Claims struct {
-	Username string `json:"username"`
+	Username       string `json:"username"`
+	Role           string `json:"role,omitempty"`
+	SessionVersion int    `json:"ver,omitempty"`
 	jwt.RegisteredClaims
 }
 
+func NormalizeRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case RoleAdmin:
+		return RoleAdmin
+	case RoleOperator:
+		return RoleOperator
+	case RoleReadOnly:
+		return RoleReadOnly
+	default:
+		return ""
+	}
+}
+
+func DefaultRouteForRole(role string) string {
+	if NormalizeRole(role) == RoleAdmin {
+		return "/"
+	}
+	return "/tv"
+}
+
 func SignSessionToken(secret, username string, ttl time.Duration, now time.Time) (string, error) {
+	return SignRoleSessionToken(secret, username, RoleAdmin, 1, ttl, now)
+}
+
+func SignRoleSessionToken(secret, username, role string, sessionVersion int, ttl time.Duration, now time.Time) (string, error) {
+	normRole := NormalizeRole(role)
+	if normRole == "" {
+		normRole = RoleAdmin
+	}
+	if sessionVersion < 1 {
+		sessionVersion = 1
+	}
 	claims := Claims{
-		Username: username,
+		Username:       username,
+		Role:           normRole,
+		SessionVersion: sessionVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   username,
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -97,6 +156,15 @@ func SignSessionToken(secret, username string, ttl time.Duration, now time.Time)
 }
 
 func VerifySessionToken(secret, tokenStr string) (string, error) {
+	claims, err := VerifyRoleSessionToken(secret, tokenStr)
+	if err != nil {
+		return "", err
+	}
+	return claims.Username, nil
+}
+
+func VerifyRoleSessionToken(secret, tokenStr string) (Claims, error) {
+	var zero Claims
 	tok, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
@@ -104,13 +172,23 @@ func VerifySessionToken(secret, tokenStr string) (string, error) {
 		return []byte(secret), nil
 	})
 	if err != nil || !tok.Valid {
-		return "", ErrUnauthorized
+		return zero, ErrUnauthorized
 	}
 	claims, ok := tok.Claims.(*Claims)
-	if !ok || claims.Username == "" {
-		return "", ErrUnauthorized
+	if !ok || strings.TrimSpace(claims.Username) == "" {
+		return zero, ErrUnauthorized
 	}
-	return claims.Username, nil
+	if claims.Role == "" {
+		claims.Role = RoleAdmin
+	} else if NormalizeRole(claims.Role) == "" {
+		return zero, ErrUnauthorized
+	} else {
+		claims.Role = NormalizeRole(claims.Role)
+	}
+	if claims.SessionVersion < 1 {
+		claims.SessionVersion = 1
+	}
+	return *claims, nil
 }
 
 func WithUsername(ctx context.Context, username string) context.Context {
@@ -119,6 +197,22 @@ func WithUsername(ctx context.Context, username string) context.Context {
 
 func UsernameFromCtx(ctx context.Context) string {
 	v, _ := ctx.Value(usernameCtxKey).(string)
+	return v
+}
+
+func WithRole(ctx context.Context, role string) context.Context {
+	norm := NormalizeRole(role)
+	if norm == "" {
+		norm = RoleAdmin
+	}
+	return context.WithValue(ctx, roleCtxKey, norm)
+}
+
+func RoleFromCtx(ctx context.Context) string {
+	v, _ := ctx.Value(roleCtxKey).(string)
+	if v == "" {
+		return RoleAdmin
+	}
 	return v
 }
 
@@ -136,9 +230,10 @@ func DefaultTrustedProxyCIDRs() []string {
 
 // TrustedProxyMatcher evaluates whether an HTTP connection originates from a trusted reverse proxy CIDR.
 type TrustedProxyMatcher struct {
-	mu       sync.RWMutex
-	raw      []string
-	prefixes []netip.Prefix
+	mu              sync.RWMutex
+	raw             []string
+	prefixes        []netip.Prefix
+	trustCloudflare bool
 }
 
 func DefaultTrustedProxyMatcher() *TrustedProxyMatcher {
@@ -201,6 +296,24 @@ func (m *TrustedProxyMatcher) CIDRs() []string {
 	out := make([]string, len(m.raw))
 	copy(out, m.raw)
 	return out
+}
+
+func (m *TrustedProxyMatcher) SetTrustCloudflare(allow bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.trustCloudflare = allow
+	m.mu.Unlock()
+}
+
+func (m *TrustedProxyMatcher) TrustCloudflare() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.trustCloudflare
 }
 
 func (m *TrustedProxyMatcher) IsTrustedIP(addr netip.Addr) bool {
@@ -312,6 +425,9 @@ func IsAllowedOrigin(originHeader, reqHost string, allowedHosts []string) bool {
 // IsAllowedMutationOrigin enforces same-origin validation on state-changing HTTP requests
 // as defense-in-depth alongside SameSite=Lax HttpOnly session cookies.
 func IsAllowedMutationOrigin(r *http.Request, allowedHosts []string) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+		return false
+	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		return IsAllowedOrigin(origin, r.Host, allowedHosts)
 	}
@@ -355,6 +471,22 @@ func (l *LoginRateLimiter) Allow(r *http.Request, now time.Time) bool {
 	defer l.mu.Unlock()
 
 	cutoff := now.Add(-l.window)
+	if len(l.attempts) > 4096 {
+		for k, timestamps := range l.attempts {
+			alive := timestamps[:0]
+			for _, ts := range timestamps {
+				if ts.After(cutoff) {
+					alive = append(alive, ts)
+				}
+			}
+			if len(alive) == 0 {
+				delete(l.attempts, k)
+			} else {
+				l.attempts[k] = alive
+			}
+		}
+	}
+
 	prev := l.attempts[ip]
 	kept := prev[:0]
 	for _, ts := range prev {
@@ -376,7 +508,8 @@ func clientIP(r *http.Request) string {
 }
 
 // ClientIP extracts the real client IP using CIDR-verified right-to-left X-Forwarded-For parsing.
-// Forwarded headers are ignored unless r.RemoteAddr belongs to the trusted proxy set.
+// Forwarded headers are ignored unless r.RemoteAddr belongs to the trusted proxy set,
+// and CF-Connecting-IP is only trusted when Cloudflare Tunnel mode is explicitly active.
 func ClientIP(r *http.Request, trusted *TrustedProxyMatcher) string {
 	remoteAddr, hasRemote := parseRemoteAddrIP(r.RemoteAddr)
 	if trusted != nil {
@@ -388,9 +521,11 @@ func ClientIP(r *http.Request, trusted *TrustedProxyMatcher) string {
 		}
 	}
 
-	if cfip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfip != "" {
-		if addr, err := netip.ParseAddr(cfip); err == nil {
-			return addr.Unmap().String()
+	if trusted != nil && trusted.TrustCloudflare() {
+		if cfip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfip != "" {
+			if addr, err := netip.ParseAddr(cfip); err == nil {
+				return addr.Unmap().String()
+			}
 		}
 	}
 

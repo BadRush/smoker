@@ -30,9 +30,10 @@ func (e *ProbeInUseError) Unwrap() error {
 }
 
 type AdminUser struct {
-	Username     string
-	PasswordHash string
-	UpdatedAt    time.Time
+	Username       string
+	PasswordHash   string
+	SessionVersion int
+	UpdatedAt      time.Time
 }
 
 type Probe struct {
@@ -221,6 +222,37 @@ type IngressUpdateInput struct {
 	LastApplyStatus         string
 	LastApplyError          string
 	LastAppliedAt           *time.Time
+}
+
+type SecurityACLSettings struct {
+	IPACLEnabled      bool      `json:"ip_acl_enabled"`
+	WebAllowCIDRs     []string  `json:"web_allow_cidrs"`
+	TVACLMode         string    `json:"tv_acl_mode"`
+	TVAllowCIDRs      []string  `json:"tv_allow_cidrs"`
+	ProbeACLMode      string    `json:"probe_acl_mode"`
+	ProbeAllowCIDRs   []string  `json:"probe_allow_cidrs"`
+	AllowPublicShare  bool      `json:"allow_public_share"`
+	SubUserEnabled    bool      `json:"sub_user_enabled"`
+	SubUsername       string    `json:"sub_username"`
+	SubPasswordHash   string    `json:"-"`
+	SubRole           string    `json:"sub_role"`
+	SubSessionVersion int       `json:"-"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+type SecurityACLUpdateInput struct {
+	IPACLEnabled      bool
+	WebAllowCIDRs     []string
+	TVACLMode         string
+	TVAllowCIDRs      []string
+	ProbeACLMode      string
+	ProbeAllowCIDRs   []string
+	AllowPublicShare  bool
+	SubUserEnabled    bool
+	SubUsername       string
+	SubRole           string
+	UpdateSubPassword bool
+	SubPasswordHash   string
 }
 
 type DeleteChannelResult struct {

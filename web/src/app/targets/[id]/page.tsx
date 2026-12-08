@@ -25,6 +25,7 @@ import {
   type CustomTimeWindow,
 } from "@/lib/tv-config";
 import { useLiveSocket, type LiveEventMessage } from "@/lib/useLiveSocket";
+import { useSession } from "@/lib/useSession";
 
 const RANGES = [
   "5m",
@@ -46,6 +47,9 @@ export default function TargetDetailPage() {
   const params = useParams<{ id: string }>();
   const targetId = params.id;
   const router = useRouter();
+  const session = useSession();
+  const isAdmin = session.role === "admin";
+  const canManage = isAdmin || session.role === "operator";
 
   const [rangeKey, setRangeKey] = useState<string>("5m");
   const [customWindow, setCustomWindow] = useState<CustomTimeWindow | null>(null);
@@ -322,9 +326,9 @@ export default function TargetDetailPage() {
         <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <Link
-              href="/"
+              href={isAdmin ? "/" : "/targets"}
               className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-elevated text-zinc-300 hover:text-white"
-              aria-label="Back to Dashboard"
+              aria-label={isAdmin ? "Back to Dashboard" : "Back to Targets"}
             >
               <ArrowLeft className="h-4 w-4" aria-hidden="true" />
             </Link>
@@ -369,38 +373,42 @@ export default function TargetDetailPage() {
               testId="target-detail-range-selector"
             />
 
-            <button
-              type="button"
-              data-testid="target-detail-share-link-btn"
-              disabled={shareState === "copying"}
-              onClick={() => void handleCopyShareLink()}
-              title="Generate and copy an isolated read-only share link for this target"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-emerald-500/45 bg-emerald-500/10 px-2.5 sm:px-3 py-1.5 text-xs font-mono font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-60 whitespace-nowrap"
-            >
-              {shareState === "copied" ? (
-                <Check className="h-3.5 w-3.5" aria-hidden="true" />
-              ) : (
-                <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              <span>
-                {shareState === "copied"
-                  ? "Link Copied"
-                  : shareState === "error"
-                  ? "Share Failed"
-                  : shareState === "copying"
-                  ? "Sharing..."
-                  : "Share Link"}
-              </span>
-            </button>
+            {canManage && (
+              <button
+                type="button"
+                data-testid="target-detail-share-link-btn"
+                disabled={shareState === "copying"}
+                onClick={() => void handleCopyShareLink()}
+                title="Generate and copy an isolated read-only share link for this target"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-emerald-500/45 bg-emerald-500/10 px-2.5 sm:px-3 py-1.5 text-xs font-mono font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-60 whitespace-nowrap"
+              >
+                {shareState === "copied" ? (
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {shareState === "copied"
+                    ? "Link Copied"
+                    : shareState === "error"
+                    ? "Share Failed"
+                    : shareState === "copying"
+                    ? "Sharing..."
+                    : "Share Link"}
+                </span>
+              </button>
+            )}
 
-            <Link
-              href={`/targets?edit=${targetId}`}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-elevated px-2.5 sm:px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600 whitespace-nowrap"
-            >
-              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Edit Target</span>
-              <span className="sm:hidden">Edit</span>
-            </Link>
+            {canManage && (
+              <Link
+                href={`/targets?edit=${targetId}`}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-elevated px-2.5 sm:px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600 whitespace-nowrap"
+              >
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Edit Target</span>
+                <span className="sm:hidden">Edit</span>
+              </Link>
+            )}
 
             <button
               type="button"
@@ -484,7 +492,9 @@ export default function TargetDetailPage() {
               }
               running={runningMtr}
               errorMessage={mtrError}
-              onRunNow={(probeId) => void handleRunMtr(probeId)}
+              onRunNow={
+                canManage ? (probeId) => void handleRunMtr(probeId) : undefined
+              }
             />
           </div>
         )}
