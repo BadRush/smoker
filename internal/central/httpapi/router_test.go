@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -63,6 +65,9 @@ func (c *fakeIncidentStateClearer) ClearIncidentState(ruleID uuid.UUID, targetID
 type fakeStore struct {
 	adminHash        string
 	groups           []db.TargetGroup
+	batchSeriesCalls int
+	lastBatchIDs     []uuid.UUID
+	lastBatchWin     db.SeriesWindow
 	targets          []db.Target
 	probes           []db.Probe
 	alertRules       []db.AlertRule
@@ -404,6 +409,9 @@ func (f *fakeStore) QueryBatchTargetSeries(ctx context.Context, ids []uuid.UUID,
 	return f.QueryBatchTargetSeriesWindow(ctx, ids, db.SeriesWindow{RangeKey: rangeKey})
 }
 func (f *fakeStore) QueryBatchTargetSeriesWindow(_ context.Context, ids []uuid.UUID, win db.SeriesWindow) (db.BatchSeriesResponse, error) {
+	f.batchSeriesCalls++
+	f.lastBatchIDs = append([]uuid.UUID(nil), ids...)
+	f.lastBatchWin = win
 	rangeKey := win.RangeKey
 	if rangeKey == "" {
 		rangeKey = "3h"
@@ -2376,5 +2384,94 @@ func TestShareGraphEndpointsIsolationAndSettings(t *testing.T) {
 	_ = json.Unmarshal(okSettingsRec.Body.Bytes(), &stResp)
 	if stResp.AlertLinkMode != "dashboard" || stResp.ShareLinkTTLHours != 720 {
 		t.Fatalf("unexpected updated settings: mode=%q ttl=%d", stResp.AlertLinkMode, stResp.ShareLinkTTLHours)
+	}
+}
+
+func TestTVSeriesCompactDensityProbeFilterCacheAndGzip(t *testing.T) {
+	hash, _ := auth.HashPassword("secret1234")
+	tgt1 := uuid.New()
+	p1 := uuid.New()
+	p2 := uuid.New()
+	store := &fakeStore{
+		adminHash: hash,
+		probes: []db.Probe{
+			{ID: p1, Name: "Probe-1", Status: "online"},
+			{ID: p2, Name: "Probe-2", Status: "online"},
+		},
+		targets: []db.Target{
+			{ID: tgt1, Name: "Core-GW", Host: "1.1.1.1", ProbeType: "icmp", IntervalSec: 5, TimeoutMs: 1000, Enabled: true, AssignAllProbes: true},
+		},
+	}
+	router := NewRouter(Dependencies{
+		Config: config.CentralConfig{
+			JWTSecret:        "test-jwt-secret-1234567890abcdef",
+			NocTVAllowUnauth: true,
+		},
+		Store: store,
+		Cache: ingest.NewRollingCache(10 * time.Minute),
+	})
+
+	// 1. Invalid density returns 400
+	badDensReq := httptest.NewRequest(http.MethodGet, "/api/tv/series?range=24h&density=bogus", nil)
+	badDensRec := httptest.NewRecorder()
+	router.ServeHTTP(badDensRec, badDensReq)
+	if badDensRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid density got %d, want 400", badDensRec.Code)
+	}
+
+	// 2. First request with duplicate target ids, probe_ids, density=compact & Accept-Encoding: gzip -> MISS + gzip
+	qs := fmt.Sprintf("/api/tv/series?range=24h&density=compact&ids=%s,%s&probe_ids=%s,%s", tgt1, tgt1, p1, p1)
+	req1 := httptest.NewRequest(http.MethodGet, qs, nil)
+	req1.Header.Set("Accept-Encoding", "gzip")
+	rec1 := httptest.NewRecorder()
+	router.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first /api/tv/series got %d (%s), want 200", rec1.Code, rec1.Body.String())
+	}
+	if rec1.Header().Get("X-Smoker-Cache") != "MISS" {
+		t.Fatalf("expected X-Smoker-Cache=MISS, got %q", rec1.Header().Get("X-Smoker-Cache"))
+	}
+	if rec1.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding=gzip, got %q", rec1.Header().Get("Content-Encoding"))
+	}
+	gzr, err := gzip.NewReader(rec1.Body)
+	if err != nil {
+		t.Fatalf("gzip decode failed: %v", err)
+	}
+	plainBytes, err := io.ReadAll(gzr)
+	_ = gzr.Close()
+	if err != nil || !strings.Contains(string(plainBytes), `"range":"24h"`) {
+		t.Fatalf("unexpected decoded body: %q (err=%v)", string(plainBytes), err)
+	}
+	if store.batchSeriesCalls != 1 || len(store.lastBatchIDs) != 1 || !store.lastBatchWin.Compact || len(store.lastBatchWin.ProbeIDs) != 1 || store.lastBatchWin.ProbeIDs[0] != p1 {
+		t.Fatalf("unexpected store query args: calls=%d ids=%v win=%+v", store.batchSeriesCalls, store.lastBatchIDs, store.lastBatchWin)
+	}
+
+	// 3. Second identical request hits memory cache without re-querying DB
+	req2 := httptest.NewRequest(http.MethodGet, qs, nil)
+	rec2 := httptest.NewRecorder()
+	router.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-Smoker-Cache") != "HIT" || store.batchSeriesCalls != 1 {
+		t.Fatalf("expected cache HIT without second DB query: code=%d hdr=%q calls=%d", rec2.Code, rec2.Header().Get("X-Smoker-Cache"), store.batchSeriesCalls)
+	}
+
+	// 4. Mutation (simulate target) invalidates series cache so next fetch is a fresh MISS
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"admin","password":"secret1234"}`))
+	loginRec := httptest.NewRecorder()
+	router.ServeHTTP(loginRec, loginReq)
+	adminCookie := loginRec.Result().Cookies()[0]
+	simReq := httptest.NewRequest(http.MethodPost, "/api/targets/"+tgt1.String()+"/simulate", bytes.NewBufferString(`{"mode":"high_latency","duration_sec":30}`))
+	simReq.AddCookie(adminCookie)
+	simRec := httptest.NewRecorder()
+	router.ServeHTTP(simRec, simReq)
+	if simRec.Code != http.StatusOK {
+		t.Fatalf("simulate target got %d (%s), want 200", simRec.Code, simRec.Body.String())
+	}
+
+	req3 := httptest.NewRequest(http.MethodGet, qs, nil)
+	rec3 := httptest.NewRecorder()
+	router.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || rec3.Header().Get("X-Smoker-Cache") != "MISS" || store.batchSeriesCalls != 2 {
+		t.Fatalf("expected cache MISS after simulation invalidation: code=%d hdr=%q calls=%d", rec3.Code, rec3.Header().Get("X-Smoker-Cache"), store.batchSeriesCalls)
 	}
 }

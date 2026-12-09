@@ -170,6 +170,15 @@
               ],
               "handle": [
                 {
+                  "handler": "encode",
+                  "encodings": {
+                    "zstd": {},
+                    "gzip": {}
+                  },
+                  "prefer": ["zstd", "gzip"],
+                  "minimum_length": 1024
+                },
+                {
                   "handler": "reverse_proxy",
                   "upstreams": [
                     {
@@ -191,6 +200,15 @@
             },
             {
               "handle": [
+                {
+                  "handler": "encode",
+                  "encodings": {
+                    "zstd": {},
+                    "gzip": {}
+                  },
+                  "prefer": ["zstd", "gzip"],
+                  "minimum_length": 1024
+                },
                 {
                   "handler": "reverse_proxy",
                   "upstreams": [

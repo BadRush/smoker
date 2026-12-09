@@ -48,6 +48,7 @@ services:
       GATEWAY_PUBLIC_PORTS_ENABLED: ${GATEWAY_PUBLIC_PORTS_ENABLED:-false}
       APP_PORT: ${APP_PORT:-8080}
       LOCAL_GATEWAY_PORT: ${LOCAL_GATEWAY_PORT:-18080}
+      REDIS_URL: ${REDIS_URL:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz || exit 1"]
       interval: 10s
@@ -108,6 +109,18 @@ services:
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+
+  redis:
+    image: redis:7-alpine
+    container_name: smoker-redis
+    profiles: ["redis"]
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   probe-local:
     build:

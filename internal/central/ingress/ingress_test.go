@@ -459,4 +459,14 @@ func TestBuildCaddyConfigWithIPACLAndApplyACL(t *testing.T) {
 	if !mgr.CachedACL().IPACLEnabled || edge.applied != 1 {
 		t.Fatalf("expected cachedACL enabled and edge applied=1, got cached=%+v applied=%d", mgr.CachedACL(), edge.applied)
 	}
+
+	// Verify zstd/gzip encode handler is wired on non-streaming proxy routes but excluded on /ws/*
+	if !strings.Contains(jsonStr, `"handler":"encode"`) || !strings.Contains(jsonStr, `"zstd"`) || !strings.Contains(jsonStr, `"gzip"`) {
+		t.Fatalf("expected Caddy JSON to include zstd/gzip encode handler")
+	}
+	wsRoute := reverseProxyRoute(map[string]any{"path": []string{"/ws/*"}}, "central:8080", true, map[string]any{})
+	wsRaw, _ := json.Marshal(wsRoute)
+	if strings.Contains(string(wsRaw), `"handler":"encode"`) {
+		t.Fatalf("expected /ws/* streaming route to exclude encode handler, got: %s", string(wsRaw))
+	}
 }

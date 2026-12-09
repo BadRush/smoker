@@ -78,3 +78,23 @@ func TestLossTrackerHighLatencyAndRecoveryRearm(t *testing.T) {
 		t.Fatalf("expected recovered target to re-arm and trigger auto_latency on new incident, got ok=%v reason=%q", ok2, reason2)
 	}
 }
+
+func TestComputeTargetStaggerBoundsAndDeterminism(t *testing.T) {
+	t.Parallel()
+
+	if got := computeTargetStagger("target-1", time.Second); got != 0 {
+		t.Fatalf("expected 0 stagger for 1s interval, got %v", got)
+	}
+	d1 := computeTargetStagger("target-alpha", 5*time.Second)
+	d2 := computeTargetStagger("target-alpha", 5*time.Second)
+	if d1 != d2 {
+		t.Fatalf("expected deterministic stagger, got %v != %v", d1, d2)
+	}
+	if d1 < 0 || d1 >= 4*time.Second {
+		t.Fatalf("expected stagger in [0, 4s), got %v", d1)
+	}
+	d3 := computeTargetStagger("target-beta", 30*time.Second)
+	if d3 < 0 || d3 >= 4*time.Second {
+		t.Fatalf("expected stagger capped at <4s for long intervals, got %v", d3)
+	}
+}

@@ -145,6 +145,32 @@ func TestTimescaleMigrationsAndIdempotentIngest(t *testing.T) {
 		}
 	}
 
+	// Verify compact density (incl. agg_15m rollup) & SQL probe_id filtering on real TimescaleDB
+	for _, rk := range []string{"3h", "12h", "24h", "3d", "7d", "30d"} {
+		cRes, err := store.QueryBatchTargetSeriesWindow(ctx, []uuid.UUID{target.ID}, db.SeriesWindow{
+			RangeKey: rk,
+			Compact:  true,
+			ProbeIDs: []uuid.UUID{probeID},
+		})
+		if err != nil {
+			t.Fatalf("QueryBatchTargetSeriesWindow compact %s failed: %v", rk, err)
+		}
+		if len(cRes.Targets[target.ID.String()]) != 1 || cRes.Targets[target.ID.String()][0].ProbeID != probeID {
+			t.Fatalf("compact probe filter mismatch on %s: %+v", rk, cRes.Targets)
+		}
+	}
+	emptyProbeRes, err := store.QueryBatchTargetSeriesWindow(ctx, []uuid.UUID{target.ID}, db.SeriesWindow{
+		RangeKey: "24h",
+		Compact:  true,
+		ProbeIDs: []uuid.UUID{uuid.New()},
+	})
+	if err != nil {
+		t.Fatalf("QueryBatchTargetSeriesWindow empty probe filter failed: %v", err)
+	}
+	if len(emptyProbeRes.Targets[target.ID.String()]) != 0 {
+		t.Fatalf("expected 0 probe series for non-matching ProbeIDs filter, got %+v", emptyProbeRes.Targets[target.ID.String()])
+	}
+
 	// Verify idempotent starter preset seeding (Public DNS & Public Apps)
 	if _, err := store.SeedPublicMonitors(ctx, false); err != nil {
 		t.Fatalf("SeedPublicMonitors(false) failed: %v", err)

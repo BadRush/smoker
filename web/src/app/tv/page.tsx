@@ -1177,15 +1177,26 @@ export default function NocTvWallboardPage() {
   };
 
   // Batch fetch historical quantile SmokePing series for visible wallboard cards
-  const visibleIdsKey = useMemo(() => {
+  const { visibleIdsKey, visibleProbeIdsKey } = useMemo(() => {
     const items =
       effectiveFlow === "scroll" && activeSlide.kind !== "highlight"
         ? partitioned.allSummaries
         : activeSlide.items;
-    return items
-      .map((it) => it.target.id)
-      .sort()
-      .join(",");
+    const targetIds = Array.from(new Set(items.map((it) => it.target.id))).sort();
+    const probeIds = Array.from(
+      new Set(
+        items
+          .map(
+            (it) =>
+              it.focalProbeId ?? selectFocalProbeCell(it.cells)?.probe_id ?? ""
+          )
+          .filter(Boolean)
+      )
+    ).sort();
+    return {
+      visibleIdsKey: targetIds.join(","),
+      visibleProbeIdsKey: probeIds.join(","),
+    };
   }, [effectiveFlow, activeSlide.kind, activeSlide.items, partitioned.allSummaries]);
 
   const loadVisibleSeries = useCallback(async (showSpinner = true) => {
@@ -1200,17 +1211,36 @@ export default function NocTvWallboardPage() {
     const rangeQuery = customWindow
       ? `from=${customWindow.fromSec}&to=${customWindow.toSec}`
       : `range=${cfg.range}`;
+    const probeQuery = visibleProbeIdsKey
+      ? `&probe_ids=${encodeURIComponent(visibleProbeIdsKey)}`
+      : "";
     try {
       const res = await apiRequest<BatchSeriesResponse>(
-        `/api/tv/series?${rangeQuery}&ids=${encodeURIComponent(visibleIdsKey)}`
+        `/api/tv/series?${rangeQuery}&density=compact&ids=${encodeURIComponent(visibleIdsKey)}${probeQuery}`
       );
-      setSeriesByRange((prev) => ({
-        ...prev,
-        [requestedKey]: {
-          ...(prev[requestedKey] ?? {}),
-          ...res.targets,
-        },
-      }));
+      setSeriesByRange((prev) => {
+        const prevForRange = prev[requestedKey] ?? {};
+        const nextForRange: Record<string, ProbeSeries[]> = { ...prevForRange };
+        for (const [tid, incoming] of Object.entries(res.targets ?? {})) {
+          const existing = prevForRange[tid];
+          if (!existing || existing.length === 0) {
+            nextForRange[tid] = incoming;
+            continue;
+          }
+          const mergedByProbe = new Map<string, ProbeSeries>();
+          for (const ps of existing) {
+            mergedByProbe.set(ps.probe_id, ps);
+          }
+          for (const ps of incoming) {
+            mergedByProbe.set(ps.probe_id, ps);
+          }
+          nextForRange[tid] = Array.from(mergedByProbe.values());
+        }
+        return {
+          ...prev,
+          [requestedKey]: nextForRange,
+        };
+      });
       if (typeof res.bucket_sec === "number" && res.bucket_sec > 0) {
         setBucketSecByRange((prev) => ({
           ...prev,
@@ -1224,7 +1254,7 @@ export default function NocTvWallboardPage() {
         setSeriesLoading(false);
       }
     }
-  }, [urlHydrated, visibleIdsKey, cfg.range, customWindow]);
+  }, [urlHydrated, visibleIdsKey, visibleProbeIdsKey, cfg.range, customWindow]);
 
   useEffect(() => {
     if (!urlHydrated || !visibleIdsKey) return;

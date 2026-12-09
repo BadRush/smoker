@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -13,8 +14,10 @@ import (
 )
 
 type SQLiteBuffer struct {
-	db     *sql.DB
-	dbPath string
+	db             *sql.DB
+	dbPath         string
+	pendingSamples atomic.Int64
+	pendingMTR     atomic.Int64
 }
 
 type QueuedMTR struct {
@@ -66,7 +69,35 @@ func Open(dbPath string) (*SQLiteBuffer, error) {
 		return nil, fmt.Errorf("init sqlite schema: %w", err)
 	}
 
-	return &SQLiteBuffer{db: db, dbPath: dbPath}, nil
+	b := &SQLiteBuffer{db: db, dbPath: dbPath}
+	b.syncCounts(context.Background())
+	return b, nil
+}
+
+func (b *SQLiteBuffer) syncCounts(ctx context.Context) {
+	if cnt, err := b.CountSamples(ctx); err == nil {
+		b.pendingSamples.Store(cnt)
+	}
+	var mtrCnt int64
+	if err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_mtr`).Scan(&mtrCnt); err == nil {
+		b.pendingMTR.Store(mtrCnt)
+	}
+}
+
+// CachedSampleCount returns the in-memory tracked backlog without hitting SQLite.
+func (b *SQLiteBuffer) CachedSampleCount() int64 {
+	if v := b.pendingSamples.Load(); v > 0 {
+		return v
+	}
+	return 0
+}
+
+// CachedMTRCount returns the in-memory tracked pending MTR count without hitting SQLite.
+func (b *SQLiteBuffer) CachedMTRCount() int64 {
+	if v := b.pendingMTR.Load(); v > 0 {
+		return v
+	}
+	return 0
 }
 
 func (b *SQLiteBuffer) Close() error {
@@ -105,7 +136,11 @@ func (b *SQLiteBuffer) EnqueueSamples(ctx context.Context, samples []protocol.Sa
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	b.pendingSamples.Add(int64(len(samples)))
+	return nil
 }
 
 func (b *SQLiteBuffer) PeekSamples(ctx context.Context, limit int) (int64, []protocol.SampleRecord, error) {
@@ -156,13 +191,24 @@ func (b *SQLiteBuffer) AckSamplesUpTo(ctx context.Context, maxID int64) error {
 	if maxID <= 0 {
 		return nil
 	}
-	_, err := b.db.ExecContext(ctx, `DELETE FROM pending_samples WHERE id <= ?`, maxID)
-	return err
+	res, err := b.db.ExecContext(ctx, `DELETE FROM pending_samples WHERE id <= ?`, maxID)
+	if err != nil {
+		return err
+	}
+	if affected, aErr := res.RowsAffected(); aErr == nil && affected > 0 {
+		if next := b.pendingSamples.Add(-affected); next < 0 {
+			b.pendingSamples.Store(0)
+		}
+	}
+	return nil
 }
 
 func (b *SQLiteBuffer) CountSamples(ctx context.Context) (int64, error) {
 	var cnt int64
 	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_samples`).Scan(&cnt)
+	if err == nil {
+		b.pendingSamples.Store(cnt)
+	}
 	return cnt, err
 }
 
@@ -172,6 +218,9 @@ func (b *SQLiteBuffer) EnqueueMTR(ctx context.Context, p protocol.MTRResultPaylo
 		return err
 	}
 	_, err = b.db.ExecContext(ctx, `INSERT INTO pending_mtr (created_ns, payload) VALUES (?, ?)`, p.CapturedAtNs, string(raw))
+	if err == nil {
+		b.pendingMTR.Add(1)
+	}
 	return err
 }
 
@@ -202,8 +251,16 @@ func (b *SQLiteBuffer) PeekMTR(ctx context.Context, limit int) ([]QueuedMTR, err
 }
 
 func (b *SQLiteBuffer) AckMTR(ctx context.Context, id int64) error {
-	_, err := b.db.ExecContext(ctx, `DELETE FROM pending_mtr WHERE id = ?`, id)
-	return err
+	res, err := b.db.ExecContext(ctx, `DELETE FROM pending_mtr WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if affected, aErr := res.RowsAffected(); aErr == nil && affected > 0 {
+		if next := b.pendingMTR.Add(-affected); next < 0 {
+			b.pendingMTR.Store(0)
+		}
+	}
+	return nil
 }
 
 // EnforceRetention trims samples older than maxHours and keeps total DB file size within maxMB.
@@ -234,5 +291,6 @@ func (b *SQLiteBuffer) EnforceRetention(ctx context.Context, maxHours int, maxMB
 	}
 
 	_, _ = b.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE);`)
+	b.syncCounts(ctx)
 	return nil
 }

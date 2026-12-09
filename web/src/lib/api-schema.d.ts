@@ -1409,8 +1409,12 @@ export interface operations {
                 from?: string;
                 /** @description Custom window end (Unix seconds or RFC3339; requires 'from') */
                 to?: string;
-                /** @description Comma-separated enabled target UUIDs (max 24) */
+                /** @description Comma-separated enabled target UUIDs (deduplicated, max 24) */
                 ids?: string;
+                /** @description Optional comma-separated probe UUIDs to limit returned series (max 32) */
+                probe_ids?: string;
+                /** @description Point density preset ('compact' for multi-card TV wallboard grids, 'full' default) */
+                density?: "full" | "compact";
             };
             header?: never;
             path?: never;

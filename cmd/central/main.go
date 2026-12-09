@@ -12,6 +12,7 @@ import (
 
 	"smoker/internal/central/alerts"
 	"smoker/internal/central/auth"
+	"smoker/internal/central/cache"
 	"smoker/internal/central/config"
 	"smoker/internal/central/db"
 	"smoker/internal/central/httpapi"
@@ -52,18 +53,24 @@ func main() {
 		os.Exit(1)
 	}
 
-	cache := ingest.NewRollingCache(10 * time.Minute)
-	ingestor := ingest.NewIngestor(pool, cache)
+	rollingCache := ingest.NewRollingCache(10 * time.Minute)
+	ingestor := ingest.NewIngestor(pool, rollingCache)
 	if err := ingestor.WarmCache(ctx); err != nil {
 		slog.Warn("warm cache failed", "err", err)
 	}
+
+	seriesCache := cache.NewService(
+		cache.NewResilientCache(ctx, cfg.RedisURL, cache.NewMemoryCache(256, 32<<20)),
+	)
+	defer func() { _ = seriesCache.Close() }()
+	slog.Info("series query cache initialized", "backend", seriesCache.Backend())
 
 	hub := wshub.NewHub(store, ingestor, cfg.JWTSecret)
 	hub.SetNocTVAllowUnauth(cfg.NocTVAllowUnauth)
 	hub.SetNocTVKioskToken(cfg.NocTVKioskToken)
 	notifier := alerts.NewNotifier()
 	aesKey := auth.DeriveAESKey(cfg.AppEncryptionKey)
-	evaluator := alerts.NewEvaluator(store, cache, hub, notifier, aesKey, nil)
+	evaluator := alerts.NewEvaluator(store, rollingCache, hub, notifier, aesKey, nil)
 	evaluator.SetPublicBaseURL(cfg.PublicBaseURL)
 	evaluator.SetShareSigningSecret(cfg.JWTSecret)
 
@@ -101,7 +108,8 @@ func main() {
 	router := httpapi.NewRouter(httpapi.Dependencies{
 		Config:         cfg,
 		Store:          store,
-		Cache:          cache,
+		Cache:          rollingCache,
+		SeriesCache:    seriesCache,
 		Hub:            hub,
 		Notifier:       notifier,
 		IncidentState:  evaluator,

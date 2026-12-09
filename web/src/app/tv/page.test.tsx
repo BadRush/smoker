@@ -775,7 +775,14 @@ describe("NocTvWallboardPage layout controls", () => {
     await user.click(screen.getByTestId("tv-range-selector-preset-3d"));
     expect(screen.getByTestId("tv-range-selector-more-btn")).toHaveTextContent("3d");
     await waitFor(() => {
-      expect(requestedUrls.some((u) => u.includes("/api/tv/series?range=3d"))).toBe(true);
+      expect(
+        requestedUrls.some(
+          (u) =>
+            u.includes("/api/tv/series?range=3d") &&
+            u.includes("density=compact") &&
+            u.includes("probe_ids=")
+        )
+      ).toBe(true);
     });
 
     // Keyboard shortcut '9' switches directly to 30d (1 Month)

@@ -178,7 +178,9 @@ func (h *Hub) HandleProbeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // Gateway handles Origin/Host validation
+		InsecureSkipVerify:   true, // Gateway handles Origin/Host validation
+		CompressionMode:      websocket.CompressionNoContextTakeover,
+		CompressionThreshold: 512,
 	})
 	if err != nil {
 		slog.Warn("probe ws accept failed", "err", err)

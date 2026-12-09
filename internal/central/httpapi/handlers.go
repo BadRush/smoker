@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"smoker/internal/central/alerts"
 	"smoker/internal/central/auth"
+	"smoker/internal/central/cache"
 	"smoker/internal/central/db"
 	"smoker/internal/central/ingest"
 	"smoker/internal/protocol"
@@ -474,6 +475,54 @@ func parseSeriesWindowParams(r *http.Request, allowed []string, defaultRange str
 	return db.SeriesWindow{}, fmt.Errorf("unsupported range %q; expected one of %s", rangeKey, strings.Join(allowed, ","))
 }
 
+func (s *Server) invalidateSeriesCache(ctx context.Context) {
+	if s.seriesCache != nil {
+		s.seriesCache.Invalidate(ctx)
+	}
+}
+
+func writeCachedJSON(w http.ResponseWriter, payload []byte, hit bool, backend string) {
+	if hit {
+		w.Header().Set("X-Smoker-Cache", "HIT")
+	} else {
+		w.Header().Set("X-Smoker-Cache", "MISS")
+	}
+	if backend != "" {
+		w.Header().Set("X-Smoker-Cache-Backend", backend)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+func parseUniqueUUIDCSV(raw string, maxCount int, label string) ([]uuid.UUID, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	out := make([]uuid.UUID, 0, 8)
+	seen := make(map[uuid.UUID]bool, 8)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		parsed, err := uuid.Parse(part)
+		if err != nil {
+			return nil, fmt.Errorf("Invalid UUID in %s parameter", label)
+		}
+		if seen[parsed] {
+			continue
+		}
+		seen[parsed] = true
+		out = append(out, parsed)
+		if maxCount > 0 && len(out) >= maxCount {
+			break
+		}
+	}
+	return out, nil
+}
+
 func (s *Server) handleGetTVSeries(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeTVRequest(w, r) {
 		return
@@ -485,31 +534,52 @@ func (s *Server) handleGetTVSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var targetIDs []uuid.UUID
-	if rawIDs := strings.TrimSpace(r.URL.Query().Get("ids")); rawIDs != "" {
-		for _, part := range strings.Split(rawIDs, ",") {
-			part = strings.TrimSpace(part)
-			if part == "" {
-				continue
-			}
-			parsed, err := uuid.Parse(part)
-			if err != nil {
-				writeProblem(w, r, http.StatusBadRequest, "validation_error", "Invalid target UUID in ids parameter")
-				return
-			}
-			targetIDs = append(targetIDs, parsed)
-			if len(targetIDs) >= 24 {
-				break
-			}
-		}
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("density"))) {
+	case "", "full":
+		win.Compact = false
+	case "compact":
+		win.Compact = true
+	default:
+		writeProblem(w, r, http.StatusBadRequest, "validation_error", "density must be 'full' or 'compact'")
+		return
 	}
 
-	res, err := s.store.QueryBatchTargetSeriesWindow(r.Context(), targetIDs, win)
+	targetIDs, err := parseUniqueUUIDCSV(r.URL.Query().Get("ids"), 24, "ids")
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "validation_error", "Invalid target UUID in ids parameter")
+		return
+	}
+	probeIDs, err := parseUniqueUUIDCSV(r.URL.Query().Get("probe_ids"), 32, "probe_ids")
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "validation_error", "Invalid probe UUID in probe_ids parameter")
+		return
+	}
+	win.ProbeIDs = probeIDs
+
+	if s.seriesCache == nil {
+		res, err := s.store.QueryBatchTargetSeriesWindow(r.Context(), targetIDs, win)
+		if err != nil {
+			handleStoreErr(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+
+	key := cache.BuildBatchKey(targetIDs, win)
+	ttl := cache.TTLForWindow(win, time.Now().UTC())
+	payload, hit, backend, err := s.seriesCache.GetOrLoad(r.Context(), key, ttl, func(loadCtx context.Context) ([]byte, error) {
+		res, qErr := s.store.QueryBatchTargetSeriesWindow(loadCtx, targetIDs, win)
+		if qErr != nil {
+			return nil, qErr
+		}
+		return json.Marshal(res)
+	})
 	if err != nil {
 		handleStoreErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	writeCachedJSON(w, payload, hit, backend)
 }
 
 // --- Probes ---
@@ -569,6 +639,7 @@ func (s *Server) handleCreateProbe(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, r, err)
 		return
 	}
+	s.invalidateSeriesCache(r.Context())
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"probe": probe,
 		"token": plaintext,
@@ -592,6 +663,7 @@ func (s *Server) handleUpdateProbe(w http.ResponseWriter, r *http.Request) {
 	if s.hub != nil {
 		s.hub.UpdateProbeMeta(probe)
 	}
+	s.invalidateSeriesCache(r.Context())
 	writeJSON(w, http.StatusOK, probe)
 }
 
@@ -610,6 +682,7 @@ func (s *Server) handleDeleteProbe(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, r, err)
 		return
 	}
+	s.invalidateSeriesCache(r.Context())
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1000,6 +1073,7 @@ func (s *Server) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, r, err)
 		return
 	}
+	s.invalidateSeriesCache(r.Context())
 	s.syncProbesAsync()
 	writeJSON(w, http.StatusCreated, t)
 }
@@ -1031,6 +1105,7 @@ func (s *Server) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {
 			Data:    map[string]any{"target_id": t.ID, "alerts_enabled": false},
 		})
 	}
+	s.invalidateSeriesCache(r.Context())
 	s.syncProbesAsync()
 	writeJSON(w, http.StatusOK, t)
 }
@@ -1119,6 +1194,7 @@ func (s *Server) handleDeleteTarget(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, r, err)
 		return
 	}
+	s.invalidateSeriesCache(r.Context())
 	s.syncProbesAsync()
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1141,9 +1217,49 @@ func (s *Server) handleSeedPresets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.TargetsCreated > 0 {
+		s.invalidateSeriesCache(r.Context())
 		s.syncProbesAsync()
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) enrichTargetSeries(res *db.TargetSeriesResponse) {
+	if s.cache == nil || len(res.Series) == 0 {
+		return
+	}
+	probes := make([]db.Probe, 0, len(res.Series))
+	for _, ps := range res.Series {
+		probes = append(probes, db.Probe{ID: ps.ProbeID})
+	}
+	cells := s.cache.BuildMatrixCells([]db.Target{res.Target}, probes, time.Now().UTC())
+	byProbe := make(map[uuid.UUID]ingest.MatrixCell, len(cells))
+	for _, c := range cells {
+		byProbe[c.ProbeID] = c
+	}
+	for i := range res.Series {
+		if c, ok := byProbe[res.Series[i].ProbeID]; ok {
+			res.Series[i].BaselineMs = c.BaselineMs
+			res.Series[i].WarnMs = c.WarnMs
+		}
+	}
+}
+
+func (s *Server) loadTargetSeriesBytes(ctx context.Context, targetID uuid.UUID, win db.SeriesWindow) ([]byte, bool, string, error) {
+	load := func(loadCtx context.Context) ([]byte, error) {
+		res, qErr := s.store.QueryTargetSeriesWindow(loadCtx, targetID, win)
+		if qErr != nil {
+			return nil, qErr
+		}
+		s.enrichTargetSeries(&res)
+		return json.Marshal(res)
+	}
+	if s.seriesCache == nil {
+		raw, err := load(ctx)
+		return raw, false, "", err
+	}
+	key := cache.BuildTargetKey("target", targetID, win)
+	ttl := cache.TTLForWindow(win, time.Now().UTC())
+	return s.seriesCache.GetOrLoad(ctx, key, ttl, load)
 }
 
 func (s *Server) handleGetTargetSeries(w http.ResponseWriter, r *http.Request) {
@@ -1156,29 +1272,12 @@ func (s *Server) handleGetTargetSeries(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusBadRequest, "validation_error", err.Error())
 		return
 	}
-	res, err := s.store.QueryTargetSeriesWindow(r.Context(), id, win)
+	payload, hit, backend, err := s.loadTargetSeriesBytes(r.Context(), id, win)
 	if err != nil {
 		handleStoreErr(w, r, err)
 		return
 	}
-	if s.cache != nil && len(res.Series) > 0 {
-		probes := make([]db.Probe, 0, len(res.Series))
-		for _, ps := range res.Series {
-			probes = append(probes, db.Probe{ID: ps.ProbeID})
-		}
-		cells := s.cache.BuildMatrixCells([]db.Target{res.Target}, probes, time.Now().UTC())
-		byProbe := make(map[uuid.UUID]ingest.MatrixCell, len(cells))
-		for _, c := range cells {
-			byProbe[c.ProbeID] = c
-		}
-		for i := range res.Series {
-			if c, ok := byProbe[res.Series[i].ProbeID]; ok {
-				res.Series[i].BaselineMs = c.BaselineMs
-				res.Series[i].WarnMs = c.WarnMs
-			}
-		}
-	}
-	writeJSON(w, http.StatusOK, res)
+	writeCachedJSON(w, payload, hit, backend)
 }
 
 func (s *Server) handleListTargetMTR(w http.ResponseWriter, r *http.Request) {
@@ -1294,27 +1393,23 @@ func (s *Server) handleGetShareSeries(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, err := s.store.QueryTargetSeriesWindow(r.Context(), claims.TargetID, win)
+	rawSeries, hit, backend, err := s.loadTargetSeriesBytes(r.Context(), claims.TargetID, win)
 	if err != nil {
 		handleStoreErr(w, r, err)
 		return
 	}
-	if s.cache != nil && len(res.Series) > 0 {
-		probes := make([]db.Probe, 0, len(res.Series))
-		for _, ps := range res.Series {
-			probes = append(probes, db.Probe{ID: ps.ProbeID})
-		}
-		cells := s.cache.BuildMatrixCells([]db.Target{res.Target}, probes, time.Now().UTC())
-		byProbe := make(map[uuid.UUID]ingest.MatrixCell, len(cells))
-		for _, c := range cells {
-			byProbe[c.ProbeID] = c
-		}
-		for i := range res.Series {
-			if c, ok := byProbe[res.Series[i].ProbeID]; ok {
-				res.Series[i].BaselineMs = c.BaselineMs
-				res.Series[i].WarnMs = c.WarnMs
-			}
-		}
+	var res db.TargetSeriesResponse
+	if err := json.Unmarshal(rawSeries, &res); err != nil {
+		handleStoreErr(w, r, err)
+		return
+	}
+	if hit {
+		w.Header().Set("X-Smoker-Cache", "HIT")
+	} else {
+		w.Header().Set("X-Smoker-Cache", "MISS")
+	}
+	if backend != "" {
+		w.Header().Set("X-Smoker-Cache-Backend", backend)
 	}
 
 	brandName := ""
@@ -1555,6 +1650,7 @@ func (s *Server) handleSimulateTarget(w http.ResponseWriter, r *http.Request) {
 	if s.cache != nil {
 		s.cache.SimulateAnomaly(target.ID, probeIDs, mode, time.Duration(durSec)*time.Second, now)
 	}
+	s.invalidateSeriesCache(r.Context())
 	if s.hub != nil {
 		s.hub.BroadcastUI("matrix", protocol.LiveEvent{
 			Type:    "incident_update",

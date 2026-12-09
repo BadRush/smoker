@@ -93,9 +93,20 @@ paths:
             type: string
         - name: ids
           in: query
-          description: Comma-separated enabled target UUIDs (max 24)
+          description: Comma-separated enabled target UUIDs (deduplicated, max 24)
           schema:
             type: string
+        - name: probe_ids
+          in: query
+          description: Optional comma-separated probe UUIDs to limit returned series (max 32)
+          schema:
+            type: string
+        - name: density
+          in: query
+          description: Point density preset ('compact' for multi-card TV wallboard grids, 'full' default)
+          schema:
+            type: string
+            enum: [full, compact]
       responses:
         '200':
           description: Batch quantile series keyed by target UUID

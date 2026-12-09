@@ -35,8 +35,8 @@ func TestSQLiteBufferStoreAndForward(t *testing.T) {
 	}
 
 	cnt, err := buf.CountSamples(ctx)
-	if err != nil || cnt != 3 {
-		t.Fatalf("CountSamples() = %d, %v; want 3", cnt, err)
+	if err != nil || cnt != 3 || buf.CachedSampleCount() != 3 {
+		t.Fatalf("CountSamples() = %d (cached=%d), %v; want 3", cnt, buf.CachedSampleCount(), err)
 	}
 
 	maxID, peeked, err := buf.PeekSamples(ctx, 2)
@@ -54,6 +54,9 @@ func TestSQLiteBufferStoreAndForward(t *testing.T) {
 		t.Fatalf("AckSamplesUpTo() failed: %v", err)
 	}
 
+	if buf.CachedSampleCount() != 1 {
+		t.Fatalf("CachedSampleCount() after partial ack = %d; want 1", buf.CachedSampleCount())
+	}
 	cnt, err = buf.CountSamples(ctx)
 	if err != nil || cnt != 1 {
 		t.Fatalf("CountSamples() after partial ack = %d, %v; want 1", cnt, err)
@@ -66,8 +69,14 @@ func TestSQLiteBufferStoreAndForward(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Enqueue old sample failed: %v", err)
 	}
+	if buf.CachedSampleCount() != 2 {
+		t.Fatalf("CachedSampleCount() after enqueue old = %d; want 2", buf.CachedSampleCount())
+	}
 	if err := buf.EnforceRetention(ctx, 24, 100, now); err != nil {
 		t.Fatalf("EnforceRetention() failed: %v", err)
+	}
+	if buf.CachedSampleCount() != 1 {
+		t.Fatalf("CachedSampleCount() after retention = %d; want 1", buf.CachedSampleCount())
 	}
 	cnt, err = buf.CountSamples(ctx)
 	if err != nil || cnt != 1 {

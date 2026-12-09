@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"hash/fnv"
 	"log/slog"
 	"math"
 	"sync"
@@ -206,6 +207,23 @@ func (s *Scheduler) StopAll() {
 	}
 }
 
+func computeTargetStagger(targetID string, interval time.Duration) time.Duration {
+	if interval <= time.Second || targetID == "" {
+		return 0
+	}
+	maxSpread := interval
+	if maxSpread > 4*time.Second {
+		maxSpread = 4 * time.Second
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(targetID))
+	ms := int64(h.Sum32()) % maxSpread.Milliseconds()
+	if ms < 0 {
+		ms = -ms
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
 func (s *Scheduler) runTargetLoop(ctx context.Context, t protocol.TargetConfig) {
 	interval := time.Duration(t.IntervalSec) * time.Second
 	if interval < time.Second {
@@ -214,6 +232,17 @@ func (s *Scheduler) runTargetLoop(ctx context.Context, t protocol.TargetConfig) 
 	timeout := time.Duration(t.TimeoutMs) * time.Millisecond
 	if timeout < 100*time.Millisecond {
 		timeout = time.Second
+	}
+
+	// Spread initial target firings across [0, min(interval, 4s)) to avoid synchronized burst traffic & DB write spikes.
+	if stagger := computeTargetStagger(t.ID, interval); stagger > 0 {
+		timer := time.NewTimer(stagger)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 
 	ticker := time.NewTicker(interval)

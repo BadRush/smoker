@@ -30,6 +30,7 @@ type CentralConfig struct {
 	GatewayPublicPortsEnabled bool
 	AppPort                   int
 	LocalGatewayPort          int
+	RedisURL                  string
 }
 
 // NormalizeAccessMode maps legacy and current access mode names into canonical ingress modes.
@@ -70,6 +71,7 @@ func LoadCentral() (CentralConfig, error) {
 		GatewayPublicPortsEnabled: strings.EqualFold(getEnvDefault("GATEWAY_PUBLIC_PORTS_ENABLED", "false"), "true"),
 		AppPort:                   getEnvIntDefault("APP_PORT", 8080),
 		LocalGatewayPort:          getEnvIntDefault("LOCAL_GATEWAY_PORT", 18080),
+		RedisURL:                  strings.TrimSpace(os.Getenv("REDIS_URL")),
 	}
 
 	if cfg.DatabaseURL == "" {

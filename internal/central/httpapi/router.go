@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"smoker/internal/central/alerts"
 	"smoker/internal/central/auth"
+	"smoker/internal/central/cache"
 	"smoker/internal/central/config"
 	"smoker/internal/central/db"
 	"smoker/internal/central/ingest"
@@ -117,6 +118,7 @@ type Dependencies struct {
 	Config         config.CentralConfig
 	Store          Store
 	Cache          *ingest.RollingCache
+	SeriesCache    *cache.Service
 	Hub            HubController
 	Notifier       *alerts.Notifier
 	IncidentState  IncidentStateClearer
@@ -139,6 +141,7 @@ type Server struct {
 	cfg              config.CentralConfig
 	store            Store
 	cache            *ingest.RollingCache
+	seriesCache      *cache.Service
 	hub              HubController
 	notifier         *alerts.Notifier
 	incidentState    IncidentStateClearer
@@ -170,10 +173,16 @@ func NewRouter(deps Dependencies) http.Handler {
 	preflightLimiter := auth.NewLoginRateLimiter(10, time.Minute)
 	preflightLimiter.SetTrustedProxies(trusted)
 
+	seriesCache := deps.SeriesCache
+	if seriesCache == nil {
+		seriesCache = cache.NewService(cache.NewMemoryCache(256, 32<<20))
+	}
+
 	s := &Server{
 		cfg:              deps.Config,
 		store:            deps.Store,
 		cache:            deps.Cache,
+		seriesCache:      seriesCache,
 		hub:              deps.Hub,
 		notifier:         deps.Notifier,
 		incidentState:    deps.IncidentState,
@@ -236,98 +245,102 @@ func NewRouter(deps Dependencies) http.Handler {
 		r.Get("/ws/live", s.hub.HandleLiveWS)
 	}
 
-	// Public Auth, TV Kiosk & Isolated Read-Only Share Routes
-	r.Post("/api/auth/login", s.handleLogin)
-	r.Post("/api/auth/logout", s.handleLogout)
-	r.Get("/api/tv/matrix", s.handleGetTVMatrix)
-	r.Get("/api/tv/series", s.handleGetTVSeries)
-	r.Get("/api/tv/presets", s.handleListTVPresets)
-	r.Get("/api/tv/targets/{id}/mtr", s.handleListTVTargetMTR)
-	r.Post("/api/tv/targets/{id}/mtr/run", s.handleTriggerTVTargetMTR)
-	r.Get("/api/share/series", s.handleGetShareSeries)
-	r.Get("/api/share/mtr", s.handleListShareMTR)
+	// Public Auth, TV Kiosk, Isolated Read-Only Share & Protected API Routes (gzip compressed for JSON)
+	r.Group(func(api chi.Router) {
+		api.Use(middleware.Compress(5, "application/json", "application/problem+json"))
 
-	// Protected API Routes (Authenticated Sessions with Role-Based Access Control)
-	r.Group(func(pr chi.Router) {
-		pr.Use(s.requireAuth)
+		api.Post("/api/auth/login", s.handleLogin)
+		api.Post("/api/auth/logout", s.handleLogout)
+		api.Get("/api/tv/matrix", s.handleGetTVMatrix)
+		api.Get("/api/tv/series", s.handleGetTVSeries)
+		api.Get("/api/tv/presets", s.handleListTVPresets)
+		api.Get("/api/tv/targets/{id}/mtr", s.handleListTVTargetMTR)
+		api.Post("/api/tv/targets/{id}/mtr/run", s.handleTriggerTVTargetMTR)
+		api.Get("/api/share/series", s.handleGetShareSeries)
+		api.Get("/api/share/mtr", s.handleListShareMTR)
 
-		// All authenticated roles (admin, operator, readonly)
-		pr.Get("/api/auth/me", s.handleMe)
-		pr.Get("/api/matrix", s.handleGetMatrix)
-		pr.Get("/api/probes", s.handleListProbes)
-		pr.Get("/api/groups", s.handleListGroups)
-		pr.Get("/api/targets", s.handleListTargets)
-		pr.Get("/api/targets/{id}", s.handleGetTarget)
-		pr.Get("/api/targets/{id}/series", s.handleGetTargetSeries)
-		pr.Get("/api/targets/{id}/mtr", s.handleListTargetMTR)
-		pr.Get("/api/alerts/rules", s.handleListAlertRules)
-		pr.Get("/api/alerts/channels", s.handleListAlertChannels)
-		pr.Get("/api/alerts/incidents", s.handleListIncidents)
+		// Protected API Routes (Authenticated Sessions with Role-Based Access Control)
+		api.Group(func(pr chi.Router) {
+			pr.Use(s.requireAuth)
 
-		// Operational Target & Alert Management (admin + operator; 403 for readonly)
-		pr.Group(func(or chi.Router) {
-			or.Use(s.requireOperatorOrAdmin)
+			// All authenticated roles (admin, operator, readonly)
+			pr.Get("/api/auth/me", s.handleMe)
+			pr.Get("/api/matrix", s.handleGetMatrix)
+			pr.Get("/api/probes", s.handleListProbes)
+			pr.Get("/api/groups", s.handleListGroups)
+			pr.Get("/api/targets", s.handleListTargets)
+			pr.Get("/api/targets/{id}", s.handleGetTarget)
+			pr.Get("/api/targets/{id}/series", s.handleGetTargetSeries)
+			pr.Get("/api/targets/{id}/mtr", s.handleListTargetMTR)
+			pr.Get("/api/alerts/rules", s.handleListAlertRules)
+			pr.Get("/api/alerts/channels", s.handleListAlertChannels)
+			pr.Get("/api/alerts/incidents", s.handleListIncidents)
 
-			or.Post("/api/targets", s.handleCreateTarget)
-			or.Put("/api/targets/{id}", s.handleUpdateTarget)
-			or.Delete("/api/targets/{id}", s.handleDeleteTarget)
-			or.Post("/api/targets/{id}/mute", s.handleMuteTarget)
-			or.Post("/api/targets/{id}/mtr/run", s.handleTriggerTargetMTR)
-			or.Post("/api/targets/{id}/share-link", s.handleCreateTargetShareLink)
+			// Operational Target & Alert Management (admin + operator; 403 for readonly)
+			pr.Group(func(or chi.Router) {
+				or.Use(s.requireOperatorOrAdmin)
 
-			or.Post("/api/groups/{id}/mute", s.handleMuteGroup)
+				or.Post("/api/targets", s.handleCreateTarget)
+				or.Put("/api/targets/{id}", s.handleUpdateTarget)
+				or.Delete("/api/targets/{id}", s.handleDeleteTarget)
+				or.Post("/api/targets/{id}/mute", s.handleMuteTarget)
+				or.Post("/api/targets/{id}/mtr/run", s.handleTriggerTargetMTR)
+				or.Post("/api/targets/{id}/share-link", s.handleCreateTargetShareLink)
 
-			or.Post("/api/alerts/rules", s.handleCreateAlertRule)
-			or.Put("/api/alerts/rules/{id}", s.handleUpdateAlertRule)
-			or.Delete("/api/alerts/rules/{id}", s.handleDeleteAlertRule)
+				or.Post("/api/groups/{id}/mute", s.handleMuteGroup)
 
-			or.Post("/api/alerts/incidents/{id}/ack", s.handleAcknowledgeIncident)
-			or.Post("/api/alerts/incidents/{id}/acknowledge", s.handleAcknowledgeIncident)
-			or.Post("/api/alerts/incidents/{id}/close", s.handleCloseIncident)
-			or.Post("/api/alerts/incidents/{id}/resolve", s.handleCloseIncident)
-		})
+				or.Post("/api/alerts/rules", s.handleCreateAlertRule)
+				or.Put("/api/alerts/rules/{id}", s.handleUpdateAlertRule)
+				or.Delete("/api/alerts/rules/{id}", s.handleDeleteAlertRule)
 
-		// System Administration, Probes, Channels & Security Settings (admin only)
-		pr.Group(func(ar chi.Router) {
-			ar.Use(s.requireAdmin)
+				or.Post("/api/alerts/incidents/{id}/ack", s.handleAcknowledgeIncident)
+				or.Post("/api/alerts/incidents/{id}/acknowledge", s.handleAcknowledgeIncident)
+				or.Post("/api/alerts/incidents/{id}/close", s.handleCloseIncident)
+				or.Post("/api/alerts/incidents/{id}/resolve", s.handleCloseIncident)
+			})
 
-			ar.Put("/api/auth/password", s.handleUpdatePassword)
+			// System Administration, Probes, Channels & Security Settings (admin only)
+			pr.Group(func(ar chi.Router) {
+				ar.Use(s.requireAdmin)
 
-			ar.Post("/api/tv/presets", s.handleCreateTVPreset)
-			ar.Put("/api/tv/presets/{id}", s.handleUpdateTVPreset)
-			ar.Delete("/api/tv/presets/{id}", s.handleDeleteTVPreset)
+				ar.Put("/api/auth/password", s.handleUpdatePassword)
 
-			ar.Post("/api/probes", s.handleCreateProbe)
-			ar.Put("/api/probes/{id}", s.handleUpdateProbe)
-			ar.Delete("/api/probes/{id}", s.handleDeleteProbe)
-			ar.Post("/api/probes/{id}/rotate-token", s.handleRotateProbeToken)
+				ar.Post("/api/tv/presets", s.handleCreateTVPreset)
+				ar.Put("/api/tv/presets/{id}", s.handleUpdateTVPreset)
+				ar.Delete("/api/tv/presets/{id}", s.handleDeleteTVPreset)
 
-			ar.Post("/api/groups", s.handleCreateGroup)
-			ar.Put("/api/groups/{id}", s.handleUpdateGroup)
-			ar.Delete("/api/groups/{id}", s.handleDeleteGroup)
-			ar.Put("/api/groups/{id}/targets", s.handleSetGroupTargets)
-			ar.Put("/api/groups/{id}/alerting", s.handleSetGroupAlerting)
+				ar.Post("/api/probes", s.handleCreateProbe)
+				ar.Put("/api/probes/{id}", s.handleUpdateProbe)
+				ar.Delete("/api/probes/{id}", s.handleDeleteProbe)
+				ar.Post("/api/probes/{id}/rotate-token", s.handleRotateProbeToken)
 
-			ar.Post("/api/targets/presets", s.handleSeedPresets)
-			ar.Post("/api/targets/{id}/simulate", s.handleSimulateTarget)
+				ar.Post("/api/groups", s.handleCreateGroup)
+				ar.Put("/api/groups/{id}", s.handleUpdateGroup)
+				ar.Delete("/api/groups/{id}", s.handleDeleteGroup)
+				ar.Put("/api/groups/{id}/targets", s.handleSetGroupTargets)
+				ar.Put("/api/groups/{id}/alerting", s.handleSetGroupAlerting)
 
-			ar.Post("/api/alerts/channels", s.handleCreateAlertChannel)
-			ar.Put("/api/alerts/channels/{id}", s.handleUpdateAlertChannel)
-			ar.Delete("/api/alerts/channels/{id}", s.handleDeleteAlertChannel)
-			ar.Post("/api/alerts/channels/{id}/test", s.handleTestAlertChannel)
+				ar.Post("/api/targets/presets", s.handleSeedPresets)
+				ar.Post("/api/targets/{id}/simulate", s.handleSimulateTarget)
 
-			ar.Put("/api/alerts/status", s.handleSetAlertingStatus)
-			ar.Delete("/api/alerts/incidents", s.handleClearIncidents)
+				ar.Post("/api/alerts/channels", s.handleCreateAlertChannel)
+				ar.Put("/api/alerts/channels/{id}", s.handleUpdateAlertChannel)
+				ar.Delete("/api/alerts/channels/{id}", s.handleDeleteAlertChannel)
+				ar.Post("/api/alerts/channels/{id}/test", s.handleTestAlertChannel)
 
-			ar.Get("/api/settings", s.handleGetSettings)
-			ar.Put("/api/settings", s.handleUpdateSettings)
-			ar.Get("/api/settings/domain", s.handleGetDomainSettings)
-			ar.Put("/api/settings/domain", s.handleUpdateDomainSettings)
-			ar.Post("/api/settings/domain/preflight", s.handleDomainPreflight)
-			ar.Get("/api/settings/domain/proxy-snippet", s.handleGetDomainProxySnippet)
-			ar.Get("/api/settings/domain/internal-ca.crt", s.handleDownloadInternalCA)
-			ar.Get("/api/settings/acl", s.handleGetACLSettings)
-			ar.Put("/api/settings/acl", s.handleUpdateACLSettings)
+				ar.Put("/api/alerts/status", s.handleSetAlertingStatus)
+				ar.Delete("/api/alerts/incidents", s.handleClearIncidents)
+
+				ar.Get("/api/settings", s.handleGetSettings)
+				ar.Put("/api/settings", s.handleUpdateSettings)
+				ar.Get("/api/settings/domain", s.handleGetDomainSettings)
+				ar.Put("/api/settings/domain", s.handleUpdateDomainSettings)
+				ar.Post("/api/settings/domain/preflight", s.handleDomainPreflight)
+				ar.Get("/api/settings/domain/proxy-snippet", s.handleGetDomainProxySnippet)
+				ar.Get("/api/settings/domain/internal-ca.crt", s.handleDownloadInternalCA)
+				ar.Get("/api/settings/acl", s.handleGetACLSettings)
+				ar.Put("/api/settings/acl", s.handleUpdateACLSettings)
+			})
 		})
 	})
 

@@ -497,6 +497,18 @@ func buildUpstreamRequestHeaders(loopback, trustCloudflare bool) map[string]any 
 	}
 }
 
+func encodeHandler() map[string]any {
+	return map[string]any{
+		"handler": "encode",
+		"encodings": map[string]any{
+			"zstd": map[string]any{},
+			"gzip": map[string]any{},
+		},
+		"prefer":         []string{"zstd", "gzip"},
+		"minimum_length": 1024,
+	}
+}
+
 func reverseProxyRoute(matcher map[string]any, upstream string, streaming bool, reqHeaderSpec map[string]any) map[string]any {
 	proxyHandler := map[string]any{
 		"handler": "reverse_proxy",
@@ -507,11 +519,15 @@ func reverseProxyRoute(matcher map[string]any, upstream string, streaming bool, 
 			"request": reqHeaderSpec,
 		},
 	}
+	handlers := make([]map[string]any, 0, 2)
 	if streaming {
 		proxyHandler["flush_interval"] = -1
+	} else {
+		handlers = append(handlers, encodeHandler())
 	}
+	handlers = append(handlers, proxyHandler)
 	route := map[string]any{
-		"handle":   []map[string]any{proxyHandler},
+		"handle":   handlers,
 		"terminal": true,
 	}
 	if matcher != nil {

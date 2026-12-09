@@ -136,7 +136,9 @@ func (c *Client) connectAndServe(parentCtx context.Context) error {
 	headers.Set("Authorization", "Bearer "+c.cfg.ProbeToken)
 
 	dialOpts := &websocket.DialOptions{
-		HTTPHeader: headers,
+		HTTPHeader:           headers,
+		CompressionMode:      websocket.CompressionNoContextTakeover,
+		CompressionThreshold: 512,
 	}
 	if c.cfg.TLSSkipVerify {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -195,7 +197,7 @@ func (c *Client) connectAndServe(parentCtx context.Context) error {
 			case <-clkTicker.C:
 				c.sendClockPing(subCtx, conn)
 			case <-hbTicker.C:
-				backlog, _ := c.buf.CountSamples(subCtx)
+				backlog := c.buf.CachedSampleCount()
 				if err := c.writeFrame(subCtx, conn, protocol.MsgHeartbeat, protocol.HeartbeatPayload{
 					PendingBacklog: backlog,
 					ClockOffsetMs:  c.clk.OffsetMs(),
@@ -289,7 +291,7 @@ func (c *Client) runOnDemandMTR(req protocol.RunMTRPayload) {
 }
 
 func (c *Client) batchFlusherLoop(ctx context.Context) {
-	ticker := time.NewTicker(500 * time.Millisecond)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	batch := make([]protocol.SampleRecord, 0, 128)
@@ -308,7 +310,7 @@ func (c *Client) batchFlusherLoop(ctx context.Context) {
 			return
 		}
 
-		backlog, _ := c.buf.CountSamples(ctx)
+		backlog := c.buf.CachedSampleCount()
 		batchID := uuid.NewString()
 		if !c.sendBatchAwaitAck(ctx, conn, protocol.MsgSamplesLive, protocol.SamplesBatchPayload{
 			BatchID:       batchID,
@@ -370,25 +372,30 @@ func (c *Client) backfillLoop(ctx context.Context) {
 				continue
 			}
 
-			// Drain pending MTRs first
-			mtrItems, err := c.buf.PeekMTR(ctx, 10)
-			if err == nil {
-				for _, item := range mtrItems {
-					if c.getConn() != conn {
-						break
-					}
-					if item.Payload.BatchID == "" {
-						item.Payload.BatchID = uuid.NewString()
-					}
-					if c.sendMTRAwaitAck(ctx, conn, item.Payload, 5*time.Second) {
-						_ = c.buf.AckMTR(ctx, item.ID)
-					} else {
-						break
+			// Drain pending MTRs first (skip SQLite read when cached backlog is 0)
+			if c.buf.CachedMTRCount() > 0 {
+				mtrItems, err := c.buf.PeekMTR(ctx, 10)
+				if err == nil {
+					for _, item := range mtrItems {
+						if c.getConn() != conn {
+							break
+						}
+						if item.Payload.BatchID == "" {
+							item.Payload.BatchID = uuid.NewString()
+						}
+						if c.sendMTRAwaitAck(ctx, conn, item.Payload, 5*time.Second) {
+							_ = c.buf.AckMTR(ctx, item.ID)
+						} else {
+							break
+						}
 					}
 				}
 			}
 
-			// Drain sample chunks (up to 5 chunks x 500 rows per second)
+			// Drain sample chunks (up to 5 chunks x 500 rows per second; skip SQLite read when backlog is 0)
+			if c.buf.CachedSampleCount() == 0 {
+				continue
+			}
 			for chunk := 0; chunk < 5; chunk++ {
 				if c.getConn() != conn {
 					break
@@ -397,7 +404,7 @@ func (c *Client) backfillLoop(ctx context.Context) {
 				if err != nil || len(rows) == 0 {
 					break
 				}
-				backlog, _ := c.buf.CountSamples(ctx)
+				backlog := c.buf.CachedSampleCount()
 				remaining := backlog - int64(len(rows))
 				if remaining < 0 {
 					remaining = 0
