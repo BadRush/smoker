@@ -5,147 +5,166 @@
 [![Next.js](https://img.shields.io/badge/Next.js-15-black.svg)](web/package.json)
 [![TimescaleDB](https://img.shields.io/badge/TimescaleDB-PG16-FDB515.svg)](docker-compose.yml)
 
-**Smoker** adalah platform monitoring latensi dan jalur jaringan (*latency & path observability*) real-time terdistribusi bergaya **SmokePing + Auto-MTR** dengan dukungan **IPv4/IPv6**, **NOC TV Wallboard**, dan **Quorum Alerting**.
+**Smoker** is a distributed, real-time network latency and path observability platform inspired by **SmokePing + Auto-MTR**, built with **IPv4/IPv6** telemetry, a **NOC TV Wallboard**, **Isolated Read-Only Share Links**, **Quorum Alerting**, an **Embedded Caddy 2 Auto-TLS Gateway**, and **Network IP/CIDR Access Control**.
 
 ---
 
-## Fitur Utama
+## Key Features
 
-- **Multi-Probe Telemetry (IPv4 & IPv6)**
-  - Memantau target secara serentak dari *Local Central Probe* maupun *Remote Probe* lintas lokasi/ISP menggunakan **ICMP/ICMPv6, TCP/TCPv6, HTTP/HTTPv6, dan DNS/DNSv6** (interval polling default `5s`, dapat dikonfigurasi per target `1s–300s`).
-  - Penugasan target per-probe (*per-probe target assignment*) dan dukungan **Multi-Container Probe di 1 Host** (`--instance`, `--source-ip` / `--source-ip6`, atau Docker `macvlan`) dengan `ICMP ID` unik otomatis dan fallback soket *wildcard* bila binding `SOURCE_IP` gagal.
-  - **SQLite WAL Store-and-Forward Buffer** (`MAX_BUFFER_MB=1024`, retensi `MAX_BUFFER_HOURS=168` jam) menjaga data sampel tetap utuh (*zero-gap*) saat koneksi uplink terputus, dilengkapi fallback DNS publik (`1.1.1.1` / `8.8.8.8`).
+### Multi-Probe Telemetry (IPv4 & IPv6)
+- Monitors targets simultaneously from the built-in *Local Central Probe* and distributed *Remote Probes* across sites/ISPs using **ICMP/ICMPv6, TCP/TCPv6, HTTP/HTTPv6, and DNS/DNSv6** (default `5s` polling interval, configurable per target from `1s` to `300s`).
+- Supports per-probe target assignment, per-probe latency overrides, and **Multi-Container Probes on a Single Host** (`--instance`, `--source-ip` / `--source-ip6`, or Docker `macvlan`) with automatic unique `ICMP ID` allocation and graceful wildcard socket fallback when source-IP binding fails.
+- **SQLite WAL Store-and-Forward Buffer** (`MAX_BUFFER_MB=1024`, `MAX_BUFFER_HOURS=168`) preserves samples during uplink outages for zero-gap recovery, paired with public DNS resolver fallback (`1.1.1.1` / `8.8.8.8`).
 
-- **Grafik SmokePing Dual-Axis & Eksplorasi Interaktif**
-  - Menyajikan *outer smoke cloud* (`min`–`p95`/`max`), *inner smoke cloud* (`p25`–`p75`), garis median (`NORMAL` / `p50`), serta **sumbu kanan Packet Loss (`0%–100%`)** dengan indikator batang vertikal loss.
-  - **Pewarnaan garis dinamis per segmen waktu**:
-    - **Hijau (`#10B981`)**: latensi dan kondisi paket normal.
-    - **Kuning (`#FBBF24`)**: latensi menyentuh/melewati ambang (`p50 >= Warn` atau `p95 >= Warn * 1.25`) atau *intermittent packet loss* (`0 < loss < 50%`).
-    - **Merah (`#F43F5E`)**: packet loss berat (`>= 50%`) atau *down* (`100%`).
-  - Garis referensi horizontal **`WARN`** berjenjang: *Probe Latency Override* → *Target Warn Threshold* → *Adaptive Best-Path Baseline* (`max(P25 * 2, P25 + 15)` ms) → *Timeout Fallback*.
-  - **Horizontal Drag-to-Zoom**: seret horizontal pada grafik mana pun untuk memperbesar rentang waktu dengan skala sumbu-Y adaptif, mempertahankan zoom saat *live tick* masuk, sinkronisasi lintas probe pada halaman detail, serta reset cepat lewat *double-click* atau tombol **`Reset Zoom`**.
-  - **Hybrid Time Range Selector** seragam di `/tv`, Zoom Modal (`/` & `/tv`), dan `/targets/[id]`: mendukung preset cepat (`15m`, `1h`, `3h`, `6h`, `12h`, `24h`, **`3d`**, `7d`, **`30d`**, hingga `5m`/`1y` di halaman detail) serta **Custom Date & Time Range (24 jam)** dengan *quick pick* `Today` / `Yesterday` dan tautan URL shareable (`?from=&to=`).
-  - **Target Zoom Modal & Deep Link**: inspeksi grafik detail dan MTR dari kartu mana pun di `/` maupun `/tv`, serta dukungan tautan langsung `?zoom=<target_id>` dari notifikasi Telegram.
+### Dual-Axis SmokePing Charts & Interactive Exploration
+- Renders layered quantile smoke clouds (`min`–`p95`/`max` outer band, `p25`–`p75` inner band), a segmented median (`NORMAL` / `p50`) trace, and a **right-hand Packet Loss axis (`0%–100%`)** with linearly scaled vertical loss bars.
+- **Dynamic per-segment trace coloring**:
+  - **Green (`#10B981`)**: normal latency with zero packet loss.
+  - **Amber (`#FBBF24`)**: latency touches/crosses the threshold (`p50 >= Threshold` or `p95 >= Threshold * 1.25`) or intermittent packet loss (`0% < loss < 50%`).
+  - **Red (`#F43F5E`)**: heavy packet loss (`>= 50%`) or complete outage (`100%`).
+- Clean horizontal dashed yellow **Threshold** reference line (no floating text clutter inside the plot area) resolved in priority order: *Probe Latency Override* → *Target Warn Threshold* → *Adaptive Best-Path Baseline* (`max(P25 * 2, P25 + 15)` ms) → *Timeout Fallback*.
+- **Probe-Offline Gap Awareness**: cleanly breaks smoke clouds and median traces across telemetry outages instead of drawing misleading bridges, renders isolated single samples as dots, and shows **`NO DATA` (`—`)** readouts when inspecting inside an outage gap.
+- **Structured Live Chart Footer**: clean 2-tier layout below expanded graphs (`TargetZoomModal`, `/targets/[id]`, `/share/[token]`):
+  - 6-column KPI summary bar (`MIN`, `NORMAL`, `PEAK`, `JITTER`, `AVG LOSS`, `PEAK LOSS`) that switches to a 5-column point readout (`MIN`, `NORMAL`, `HIGH`, `JITTER`, `LOSS`) on cursor/touch inspection.
+  - Dynamic threshold-aware `PEAK` / `HIGH` coloring: **red** when exceeding `Threshold`, **blue/cyan** when within `Threshold`.
+  - Clean single-line metadata row (`<Probe Name> · <Location>` on the left, `Base ... · Threshold ...` on the right) with no `RANGE` badge clutter — mode chips appear only when actively hovering (`POINT` / `NO DATA`) or zoomed (`ZOOM`).
+- **Horizontal Drag-to-Zoom, Mobile Touch/Pinch & Hybrid Time Range Picker**:
+  - Drag horizontally on desktop or use 1-finger scrub / 2-finger pinch-to-zoom on mobile (installable PWA via `/manifest.webmanifest`), with adaptive Y-axis rescaling, zoom preservation across live ticks, cross-probe sync on target detail pages, and instant reset via double-click or **`Reset Zoom`**.
+  - Unified preset selector (`15m`, `1h`, `3h`, `6h`, `12h`, `24h`, `3d`, `7d`, `30d`, plus `5m` and `1y` on target detail) and **24-hour Custom Date & Time Range** with `Today` / `Yesterday` quick picks and shareable `?from=&to=` URLs.
 
-- **TV Display / Kiosk Wallboard (`/tv`, alias `/display`)**
-  - Topbar 3-zona ringkas (`SMOKER`, ringkasan KPI + indikator alert senyap, kontrol rentang waktu & preset).
-  - Tata letak fleksibel: **Auto Best-Fit rasio `7:3`** (`1024x768`, `1080p`, `4K`, maupun `Portrait 9:16`), jumlah kolom kustom, mode **Static Grid** atau **Slides** berotasi, tampilan **Per-Probe** maupun **Per-Target**, serta filter grup/kategori, protokol (`ICMP`/`TCP`/`HTTP`/`DNS`), IP family (`IPv4`/`IPv6`), dan status **Alert / Warn**.
-  - **Server-Side TV Presets**: simpan, bagikan, dan tetapkan preset tampilan default di database PostgreSQL agar seragam antar layar NOC.
-  - **Mode SPOTLIGHT (Opt-In)**: pilihan `off` / `vip` / `all` untuk menyorot target yang mengalami `loss`/`down` atau prioritas **VIP**.
-  - **Keamanan Kiosk (`NOC_TV_KIOSK_TOKEN`)**: dapat diakses tanpa login pada jaringan LAN tepercaya (`NOC_TV_ALLOW_UNAUTH=true`), atau dikunci menggunakan one-time link `/tv?key=<token>` yang menerbitkan cookie `HttpOnly` 365 hari (`smoker_tv_kiosk`) dan otomatis menghapus parameter `key` dari address bar. Mode historis (`?from=&to=`) tidak pernah disimpan ke `localStorage` maupun preset agar TV kiosk selalu kembali ke mode **LIVE** setelah reboot.
+### One-Click Copy / Export PNG Evidence
+- Copies high-DPI (`@2x`) PNG evidence cards straight to the clipboard (automatically falling back to `.png` file download when clipboard write is unsupported or denied).
+- **Zoom-aware slicing**: exports the exact visible time range when zoomed, with a clean header (`Host: <host> · Threshold <ms>` on the left and 24-hour date/time span on the right — no loud top-right range pill), a 6-column summary strip (`MIN (Best)`, `NORMAL (Avg)`, threshold-aware `PEAK (Max)`, `JITTER (Avg)`, `AVG LOSS`, `PEAK LOSS`), and a configurable bottom-left brand watermark from Settings (default fallback: **`Smoker by anamBadrus`**).
 
-- **One-Click Copy / Export PNG Evidence**
-  - Menyalin gambar bukti grafik PNG langsung ke clipboard (otomatis fallback mengunduh `.png` bila clipboard tidak didukung/ditolak) lengkap dengan statistik `BEST`, `NORMAL`, `HIGH`, `JITTER`, `AVG LOSS`, rentang tanggal/jam 24 jam, dan **Custom Brand Watermark** dari menu **Settings** (fallback otomatis **`Smoker by anamBadrus`**).
+### NOC TV Display / Kiosk Wallboard (`/tv`, alias `/display`)
+- Compact 3-zone NOC topbar (`SMOKER`, KPI summary + quiet inline alert status, time-range & preset controls).
+- Flexible layouts: **Auto Best-Fit (`7:3` aspect ratio)** across `1024×768`, `1080p`, `4K`, `Portrait 9:16`, and mobile viewports; custom column/size overrides; **Static Grid** or rotating **Slides** flow; **Per-Probe** or **Per-Target** grouping; and filters for group/category, protocol (`ICMP`/`TCP`/`HTTP`/`DNS`), IP family (`IPv4`/`IPv6`), and **Alert / Warn** status.
+- **Server-Side TV Presets** persisted in PostgreSQL so wallboard layouts stay consistent across NOC screens, plus opt-in **SPOTLIGHT** mode (`off` / `vip` / `all`) for highlighting impaired or VIP targets.
+- **Live Kiosk Security (`NOC_TV_ALLOW_UNAUTH` & `NOC_TV_KIOSK_TOKEN`)**: manageable live from `/settings?tab=tv` without container restarts. When a Kiosk Token is configured, open `/tv?key=<token>` once per display to issue a 365-day `HttpOnly` cookie (`smoker_tv_kiosk`) and strip `key` from the URL. Historical ranges (`?from=&to=`) are never saved to kiosk state so wallboards always boot back into **LIVE** mode.
 
-- **Automatic & On-Demand MTR Traceroute**
-  - **Auto-MTR** terpicu secara otomatis saat terjadi **Packet Loss (`auto_loss`)** maupun **High Latency / Suboptimal Route (`auto_latency`)**, dilindungi mekanisme *edge-triggered anti-spam* (terpicu sekali saat insiden terkonfirmasi, throttle ulang setiap `15m` selama gangguan berkelanjutan, dan re-arm setelah `5` sampel sehat berturut-turut dengan cooldown `2m`).
-  - **Manual MTR** dapat dipicu kapan saja per target/probe dari halaman `/targets/[id]` maupun langsung dari **Zoom Modal** pada `/` dan `/tv` (dengan rate-limit cooldown 30 detik pada endpoint `/tv`).
+### Isolated Read-Only Share Links (`/share/[token]`)
+- Generates stateless, domain-separated HMAC share links for external stakeholders or customer incident tickets, displaying an isolated single-target view with zero administrative navigation, one-click **Copy PNG**, and read-only **Auto-MTR** history.
+- Supports manual creation from `/targets/[id]` and Zoom Modals (Admin/Operator) as well as automatic embedding in Telegram alerts (live `1h` window on `FIRING`, frozen `±15m` incident window on `RESOLVED`) with configurable TTL in `/settings?tab=general`.
 
-- **Quorum Alerting, Noise Control & Incident Tracking**
-  - Evaluasi aturan alert berbasis kuorum multi-probe (`loss_pct`, `latency_p95`, `jitter`, `baseline_spike_pct`, `probe_offline`) baik berskala **Global** maupun per-target, lengkap dengan routing per-kanal dan filter severity (`all` / `critical`).
-  - **Anti-Blip / Anti-Flap Hold-Down Timers** (`confirm_sec`, `recover_sec`), eskalasi otomatis `warn` → `critical`, pencatatan durasi SLA akurat, **Global Alerting Pause**, **Per-Target Alert Opt-In**, **Target Mute** sementara, serta aksi insiden (`Ack`, `Close`, `Clear`).
-  - Kanal notifikasi **Telegram** (pesan ringkas berisi live readouts per probe, dukungan **Supergroup Topic / `thread_id`**, serta tautan **Open Live Graph** berbasis `PUBLIC_BASE_URL`) dan **Webhook**, dengan seluruh kredensial dienkripsi **AES-256-GCM**.
+### Automatic & On-Demand MTR Traceroute
+- **Auto-MTR** triggers automatically on both **Packet Loss (`auto_loss`)** and **High Latency / Suboptimal Route (`auto_latency`)**, protected by edge-triggered anti-spam locking (fires once upon incident confirmation, throttles repeat captures to every `15m` during sustained impairment, and re-arms after `5` consecutive healthy ticks with a `2m` cooldown).
+- **Manual MTR** can be triggered on demand per target/probe from `/targets/[id]` and Zoom Modals (on both `/` and `/tv`) by authenticated **Admin** or **Operator** sessions (hidden and blocked with `401`/`403` for unauthenticated `/tv` guests and `readonly` users).
+
+### Quorum Alerting, Noise Control & Incident Tracking
+- Multi-probe quorum evaluation (`loss_pct`, `latency_p95`, `jitter`, `baseline_spike_pct`, `probe_offline`) for both global and per-target rules, with **3-tier channel routing** (*Rule Override* → *Group Default Channels* → *All Enabled Channels*) and per-channel severity filtering (`all` / `critical`).
+- **Anti-Blip / Anti-Flap Hold-Down Timers** (`confirm_sec`, `recover_sec`), automatic `warn` → `critical` escalation, accurate SLA duration tracking, **Master Alerting Pause**, **Per-Target Alert Opt-In**, **Target & Group Maintenance Mute**, and incident lifecycle actions (`Ack`, `Close`, `Clear`).
+- **Telegram** (concise readouts per probe, **Supergroup Topic / `thread_id`** support, and **Open Live Graph** / **Share Link** deep links) and **Webhook** channels with all credentials encrypted at rest using **AES-256-GCM**.
+
+### Embedded Caddy 2 Domain Proxy, Network IP ACL & RBAC
+- Built-in **Caddy 2 gateway** (`xcaddy` with `caddy-dns/cloudflare`) configured live via `/settings?tab=domain`: supports ACME HTTP-01, Cloudflare DNS-01 (behind NAT), Custom PEM, and Internal CA certificates, **Strict Domain-Only** enforcement (`403` on raw IP or foreign `Host`), `308` alias redirects, HTTP/3, OWASP headers + CSP, and a kernel-isolated loopback listener (`127.0.0.1:18080`) for `smoker-probe-local` and SSH tunnel recovery.
+- **Network IP/CIDR Allowlists & Restricted Users (`/settings?tab=acl`)**: zone-scoped IPv4/IPv6 CIDR enforcement across Web UI/API, TV Display (`follow_web` / `custom` / `open`), Probe WebSockets (`any` / `custom`), and Public Share toggle — plus an optional restricted secondary account (`operator` or `readonly`), Origin-based CSRF protection, and instant session revocation via `session_version`.
 
 ---
 
-## Arsitektur Sistem
+## System Architecture
 
+```text
++----------------------------+     HTTP(S) / HTTP/3 / WS(S)    +----------------------------------------------+
+|   Browser / NOC TV (/tv)   | ------------------------------> |        smoker-gateway (Caddy 2)              |
+|   Share Links (/share/*)   |                                 |  :8080 (LAN/Direct) · :80/:443 (Domain TLS)  |
++----------------------------+                                 |  127.0.0.1:18080 -> :8081 (Loopback/Recovery)|
+                                                               |  [Optional: cloudflared / external proxy]    |
++----------------------------+     Outbound WS (/ws/probe)     +--------------+----------------------+--------+
+| smoker-probe-local +       | ------------------------------>        /api/*  |                      | UI
+| Remote Probe(s)            |  (Multi-Instance,                      /ws/*   v                      v
+| (ICMP/TCP/HTTP/DNS/MTR +   |   SOURCE_IP / macvlan)          +-------------------+  +-------------------+
+|  SQLite WAL Buffer)        |                                 |  smoker-central   |  |    smoker-web     |
++----------------------------+                                 | (Go API/WS Hub,   |  | (Next.js 15 PWA,  |
+                                                               |  RollingCache,    |  |  uPlot Dual-Axis, |
+                                                               |  Quorum Alerter,  |  |  TV Wallboard,    |
+                                                               |  Caddy Control)   |  |  Share Views)     |
+                                                               +---------+---------+  +-------------------+
+                                                                         |
+                                                                         v
+                                                               +-------------------+
+                                                               |     smoker-db     |
+                                                               | (TimescaleDB PG16 |
+                                                               |  Hypertables +    |
+                                                               |  Continuous Aggs) |
+                                                               +-------------------+
 ```
-+----------------------------+      HTTP(S) / WS(S)     +------------------------------------------+
-|   Browser / NOC TV (/tv)   | -----------------------> |      smoker-gateway (Nginx :8080)        |
-+----------------------------+                          |   [Opsional: cloudflared / caddy TLS]    |
-                                                        |                                          |
-+----------------------------+  Outbound WS (/ws/probe) |                                          |
-| smoker-probe-local +       | -----------------------> |        Proxy /api/*, /ws/* & UI          |
-| Remote Probe(s)            |  (Multi-Instance,        +---------+----------------------+---------+
-| (ICMP/TCP/HTTP/DNS/MTR +   |   SOURCE_IP / macvlan)      /api/* |                      | UI
-|  SQLite WAL Buffer)        |                             /ws/*  v                      v
-+----------------------------+                          +-------------------+  +-------------------+
-                                                        |  smoker-central   |  |    smoker-web     |
-                                                        | (Go API/WS Hub,   |  | (Next.js 15 UI,   |
-                                                        |  RollingCache,    |  |  uPlot Dual-Axis, |
-                                                        |  Quorum Alerter)  |  |  TV Wallboard)    |
-                                                        +---------+---------+  +-------------------+
-                                                                  |
-                                                                  v
-                                                        +-------------------+
-                                                        |     smoker-db     |
-                                                        | (TimescaleDB PG16 |
-                                                        |  Hypertables +    |
-                                                        |  Continuous Aggs) |
-                                                        +-------------------+
-```
 
 ---
 
-## Halaman Antarmuka & Keyboard Shortcuts
+## Web UI Routes & Keyboard Shortcuts
 
-### Rute Utama Web UI
+### Application Routes
 
-| Rute | Fungsi |
+| Route | Purpose |
 | :--- | :--- |
-| `/` | Dashboard utama: ringkasan matriks per-probe, grafik SmokePing, pencarian & filter, Zoom Modal |
-| `/tv` *(alias `/display`)* | NOC TV Wallboard & Kiosk display dengan preset tersimpan, filter, dan mode Spotlight |
-| `/targets` & `/targets/[id]` | Manajemen target (grup/kategori, sortir, paginasi, preset monitor publik, mute/alert toggle) & halaman detail multi-probe + histori MTR |
-| `/probes` | Registrasi probe baru, one-liner setup script, rotasi token, dan status koneksi probe |
-| `/alerts` | Manajemen aturan alert, kanal Telegram/Webhook, global alert pause, dan riwayat insiden (`Ack` / `Close`) |
-| `/settings` | Pengaturan retensi data TimescaleDB, default quorum, custom screenshot watermark (+ live preview), dan ganti password admin |
+| `/` | Primary dashboard: per-probe matrix & charts grid, protocol/group filters, search, and Target Zoom Modal |
+| `/tv` *(alias `/display`)* | NOC TV Wallboard & Kiosk display with server-side presets, responsive layouts, and opt-in Spotlight |
+| `/share/[token]` | Isolated, read-only single-target graph view (HMAC-signed, Copy PNG, Auto-MTR history, no nav shell) |
+| `/targets` & `/targets/[id]` | Target management (groups/categories, sorting, pagination, public monitor presets, mute/alert toggles) & multi-probe detail + MTR history |
+| `/probes` | Probe enrollment, one-line setup command generator, token rotation, metadata editing, and live connection status |
+| `/alerts` | Operational incident console (`Ack` / `Close` / `Clear`), Master Alerting toggle, and Target/Group maintenance mute |
+| `/settings` | Unified 7-tab Settings Hub: **General** (`?tab=general`), **Notifications** (`?tab=notifications`), **Alert Rules** (`?tab=rules`), **Target Groups** (`?tab=groups`), **TV & Security** (`?tab=tv`), **Domain & Proxy** (`?tab=domain`), and **Access Control** (`?tab=acl`) |
 
 ### Keyboard Shortcuts
 
-Tekan **`?`** di halaman mana pun untuk membuka cheatsheet shortcut interaktif. Seluruh shortcut otomatis dijeda saat kursor berada di dalam input form atau modal.
+Press **`?`** on any page to open the interactive shortcuts cheatsheet. Shortcuts are automatically suppressed while typing in form fields or modals.
 
-| Ruang Lingkup | Tombol | Fungsi |
+| Scope | Key | Action |
 | :--- | :--- | :--- |
-| Global & Search | `Ctrl+F` atau `/` | Fokus ke kolom pencarian (`/`, `/targets`, `/tv`) |
-| Global & Search | `Esc` | Hapus teks pencarian → keluar fokus, atau tutup modal / drawer / edit inline |
-| Global & Search | `?` | Buka / tutup cheatsheet Keyboard Shortcuts |
-| Manajemen | `n` | Buka form **New Target** (`/targets`) atau **Register Probe** (`/probes`) |
-| TV Display (`/tv`) | `←` / `→` | Pindah slide carousel sebelumnya / berikutnya |
-| TV Display (`/tv`) | `Space` | Play / Pause auto-rotasi pada mode Slides |
-| TV Display (`/tv`) | `f` | Toggle layar penuh (*Fullscreen*) |
-| TV Display (`/tv`) | `a` | Toggle filter target bermasalah (*Alert / Warn*) |
-| TV Display (`/tv`) | `1` – `9` | Ganti rentang grafik (`15m`, `1h`, `3h`, `6h`, `12h`, `24h`, `3d`, `7d`, `30d`) |
+| Global & Search | `Ctrl+F` or `/` | Focus search input (`/`, `/targets`, `/tv`) |
+| Global & Search | `Esc` | Clear search → blur input, or close active modal / drawer / inline editor |
+| Global & Search | `?` | Open / close the Keyboard Shortcuts cheatsheet |
+| Management | `n` | Open **New Target** (`/targets`) or **Register Probe** (`/probes`) modal |
+| TV Display (`/tv`) | `←` / `→` | Navigate to previous / next carousel slide |
+| TV Display (`/tv`) | `Space` | Play / pause auto-rotation in Slides mode |
+| TV Display (`/tv`) | `f` | Toggle fullscreen mode |
+| TV Display (`/tv`) | `a` | Toggle impaired target filter (*Alert / Warn*) |
+| TV Display (`/tv`) | `1` – `9` | Switch chart time range (`15m`, `1h`, `3h`, `6h`, `12h`, `24h`, `3d`, `7d`, `30d`) |
 
 ---
 
 ## Quick Start & Setup Script
 
-### 1. Setup Interaktif atau Non-Interaktif (`scripts/setup.sh`)
+### 1. Interactive or Non-Interactive Setup (`scripts/setup.sh`)
 
-Jalankan wizard interaktif untuk instalasi **Central Server** maupun **Remote Probe**:
+Run the interactive wizard to deploy either a **Central Server** or a standalone **Remote Probe**:
 
 ```bash
 ./scripts/setup.sh
 ```
 
-Atau jalankan langsung dalam mode non-interaktif sesuai topologi jaringan:
+Or run non-interactively according to your network topology:
 
-- **Central — Mode Embedded Domain + Auto-TLS (Caddy 2 Bawaan)**:
+- **Central — Embedded Domain + Auto-TLS (Built-in Caddy 2)**:
   ```bash
   ./scripts/setup.sh --role central --access domain --domain smoker.example.com --email noc@example.com
   ```
-  Otomatis mengaktifkan `docker-compose.domain.yml` (port `80`/`443` + HTTP/3), menerbitkan sertifikat TLS otomatis (ACME HTTP-01, Cloudflare DNS-01 di balik NAT, Custom PEM, atau Internal CA), **memblokir akses IP langsung** saat domain aktif, serta menjaga loopback terisolasi `127.0.0.1:18080` untuk `smoker-probe-local` & recovery SSH tunnel. Pengaturan domain dapat dikelola live lewat `/settings?tab=domain`.
-- **Central — Mode Direct / Routed LAN / VPN**:
+  Automatically enables [`docker-compose.domain.yml`](docker-compose.domain.yml) (ports `80`/`443` + HTTP/3), provisions TLS certificates (ACME HTTP-01, Cloudflare DNS-01 behind NAT, Custom PEM, or Internal CA), enforces **Strict Domain-Only** access (`403` on raw IP), and preserves the kernel-isolated `127.0.0.1:18080` loopback for `smoker-probe-local` and SSH tunnel recovery. Manage domain and TLS settings live at `/settings?tab=domain`.
+
+- **Central — Direct LAN / VPN / Routed IP**:
   ```bash
   ./scripts/setup.sh --role central --access direct --port 8080
   ```
-- **Central — Mode Cloudflared Zero Trust Tunnel** *(termasuk hybrid agar probe LAN/VPN tetap dapat mengakses lewat IP internal)*:
+
+- **Central — Cloudflare Zero Trust Tunnel** *(supports hybrid LAN/VPN access via `--bind 0.0.0.0`)*:
   ```bash
   ./scripts/setup.sh --role central --access tunnel --domain smoker.example.com --tunnel-token "<TOKEN>" --bind 0.0.0.0
   ```
-  Pada dashboard **Cloudflare Zero Trust → Tunnels → Public Hostname**, arahkan domain `smoker.example.com` ke service **`http://gateway:80`**.
-- **Central — Mode External Nginx Reverse Proxy + SSL**:
+  In **Cloudflare Zero Trust → Tunnels → Public Hostname**, route `smoker.example.com` to **`http://gateway:80`**.
+
+- **Central — External Reverse Proxy (Nginx / NPM / Traefik)**:
   ```bash
   ./scripts/setup.sh --role central --access nginx --domain smoker.example.com --bind 127.0.0.1
   ```
-  Script menghasilkan vhost siap pakai `deploy/nginx/generated-<domain>.conf` lengkap dengan dukungan WebSocket (`/ws/probe`, `/ws/live`) dan header proxy (`X-Forwarded-Proto`, `X-Forwarded-For`, `X-Real-IP`).
-- **Menambahkan Remote Probe Node (di VPS / cabang lain)**:
+  Generates a ready-to-use vhost snippet at `deploy/nginx/generated-<domain>.conf` with WebSocket upgrade headers (`/ws/probe`, `/ws/live`) and proxy forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-For`, `X-Real-IP`).
+
+- **Remote Probe Node (Branch Server / VPS)**:
   ```bash
   ./scripts/setup.sh --role probe --central-url "wss://smoker.example.com/ws/probe" --probe-token "<PROBE_TOKEN>" --yes
   ```
-  *(Gunakan `ws://<IP-ROUTED-CENTRAL>:8080/ws/probe` bila terhubung lewat LAN/WireGuard/BGP, dan tambahkan `--tls-skip-verify` untuk sertifikat TLS internal/self-signed.)*
-- **Multi-Container Probe di 1 Host (Sampling Beberapa IP Publik / 1:1 NAT)**:
+  *(Use `ws://<CENTRAL_ROUTED_IP>:8080/ws/probe` over private LAN/WireGuard/BGP, and add `--tls-skip-verify` for internal/self-signed TLS certificates.)*
+
+- **Multi-Container Probe on a Single Host (Multi-Public-IP / 1:1 NAT Sampling)**:
   ```bash
   ./scripts/setup.sh --role probe \
     --instance pub1 \
@@ -154,107 +173,108 @@ Atau jalankan langsung dalam mode non-interaktif sesuai topologi jaringan:
     --probe-token "<PROBE_TOKEN>" \
     --yes
   ```
-  Mendukung pula `--source-ip6` untuk dual-stack serta opsi Docker `macvlan` (`--macvlan-net`, `--macvlan-ip`).
-  > Panduan lengkap prasyarat, provisioning, multi-container probe, dan troubleshooting tersedia di [`docs/probe-install.md`](docs/probe-install.md).
+  Also supports `--source-ip6` for dual-stack source binding and Docker `macvlan` (`--macvlan-net`, `--macvlan-ip`).
+  > See the full remote probe setup, multi-container, and troubleshooting guide in [`docs/probe-install.md`](docs/probe-install.md).
 
-### 2. Variabel Lingkungan Penting (`.env`)
+### 2. Key Environment Variables (`.env`)
 
-Seluruh template konfigurasi tersedia di [`.env.example`](.env.example). Variabel utama yang perlu diperhatikan sebelum produksi:
+A complete annotated template is available in [`.env.example`](.env.example). Review these key settings before production deployment:
 
-| Variabel | Default | Keterangan |
+| Variable | Default | Description |
 | :--- | :--- | :--- |
-| `EXTERNAL_ACCESS_MODE` | `direct` | Topologi akses Central: `direct`, `domain` (`embedded_tls`), `nginx` (`external_proxy`), atau `tunnel` |
-| `APP_PORT` / `GATEWAY_BIND_ADDR` | `8080` / `0.0.0.0` | Port & bind address `smoker-gateway` (`LOCAL_GATEWAY_PORT=18080` khusus loopback local probe & recovery) |
-| `DOMAIN` / `ACME_EMAIL` | *(kosong)* | Domain kanonik & email ACME Let's Encrypt awal (dapat diubah live dari `/settings?tab=domain`) |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / *(dev default)* | Kredensial admin awal (segera ganti untuk produksi; password juga bisa diubah di `/settings`) |
-| `JWT_SECRET` / `APP_ENCRYPTION_KEY` | *(dev default)* | Kunci rahasia `>= 32` karakter untuk sesi JWT & enkripsi AES-256-GCM kredensial alert |
-| `NOC_TV_ALLOW_UNAUTH` | `true` | Izinkan akses read-only `/tv` tanpa login admin di jaringan internal |
-| `NOC_TV_KIOSK_TOKEN` | *(kosong)* | Token opsional pengunci `/tv`; bila diisi, buka `/tv?key=<token>` sekali per layar TV untuk menyimpan cookie `HttpOnly` 365 hari |
-| `PUBLIC_BASE_URL` | *(kosong)* | Base URL (mis. `https://smoker.example.com`) untuk tautan **Open Live Graph** (`?zoom=...`) di alert Telegram |
-| `COOKIE_SECURE` | `auto` | Set `auto` (mengikuti `X-Forwarded-Proto`), `true` (wajib HTTPS), atau `false` |
-| `SEED_PUBLIC_MONITORS` | `true` | Otomatis mengisi target publik awal (DNS, Apps, IPv6) saat database masih kosong |
+| `EXTERNAL_ACCESS_MODE` | `direct` | Central access topology: `direct`, `domain` (`embedded_tls`), `nginx` (`external_proxy`), or `tunnel` |
+| `APP_PORT` / `GATEWAY_BIND_ADDR` | `8080` / `0.0.0.0` | Host port & bind address for `smoker-gateway` (`LOCAL_GATEWAY_PORT=18080` is reserved for local loopback & recovery) |
+| `DOMAIN` / `ACME_EMAIL` | *(empty)* | Initial canonical domain & Let's Encrypt email (editable live in `/settings?tab=domain`) |
+| `GATEWAY_PUBLIC_PORTS_ENABLED` | `false` | Set `true` via `docker-compose.domain.yml` when publishing host ports `80`/`443` directly on Caddy |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / *(dev default)* | Initial admin credentials seeded on first boot (change immediately for production; password also editable in `/settings`) |
+| `JWT_SECRET` / `APP_ENCRYPTION_KEY` | *(dev default)* | Secret keys (`>= 32` random chars recommended) for JWT session signing and AES-256-GCM encryption |
+| `NOC_TV_ALLOW_UNAUTH` | `true` | Allow read-only unauthenticated `/tv` access on trusted LANs (can be toggled live in `/settings?tab=tv`) |
+| `NOC_TV_KIOSK_TOKEN` | *(empty)* | Optional read-only `/tv` kiosk token; open `/tv?key=<token>` once per screen to store a 365-day `HttpOnly` cookie |
+| `PUBLIC_BASE_URL` | *(empty)* | Base URL (e.g., `https://smoker.example.com`) used for **Open Live Graph** and **Share Link** URLs in Telegram alerts |
+| `COOKIE_SECURE` | `auto` | Set `auto` (follows `X-Forwarded-Proto`), `true` (require HTTPS), or `false` |
+| `SEED_PUBLIC_MONITORS` | `true` | Automatically seed starter public targets (DNS, Apps, IPv6) when the database is empty |
 
-### 3. Alur Komunikasi Multi-Topologi Probe ↔ Central
+### 3. Probe ↔ Central Outbound Communication
 
-- Seluruh probe berkomunikasi menggunakan **1 koneksi WebSocket keluar (*Outbound Push*)** ke `/ws/probe` tanpa membuka port inbound pada container probe, sehingga aman di balik **NAT / CGNAT / Cloudflared**.
-- `deploy/nginx/default.conf` mempertahankan `X-Forwarded-Proto`, `CF-Connecting-IP`, dan `X-Real-IP` serta memakai DNS resolver dinamis (`127.0.0.11`) agar recreate container tidak menyisakan `502` stale upstream.
-- Agent probe menjaga koneksi tetap hidup melalui **WebSocket Ping/Pong setiap 20 detik**, *clock sync* setiap 30 detik, dan **SQLite WAL Store-and-Forward** agar data tetap tersimpan selama gangguan uplink.
+- Every probe connects **outbound-only** over a single WebSocket (`/ws/probe`) with `Authorization: Bearer <PROBE_TOKEN>` — no inbound ports are ever published on probe containers, keeping remote probes safe behind **NAT / CGNAT / Cloudflared**.
+- `smoker-probe-local` connects directly to the kernel-bound loopback listener `ws://127.0.0.1:18080/ws/probe`, remaining completely unaffected by Strict Domain-Only blocking, TLS renewals, or IP ACL changes.
+- Probe agents maintain resilient links via **20-second WebSocket Ping/Pong**, **30-second clock synchronization**, and **SQLite WAL Store-and-Forward** buffering during uplink interruptions.
 
-### 4. Update & Maintenance (`scripts/update.sh`)
+### 4. Updates & Maintenance (`scripts/update.sh`)
 
-Gunakan [`scripts/update.sh`](scripts/update.sh) saat merilis pembaruan kode dari Git pada Central maupun Remote Probe tanpa kehilangan konfigurasi, token, maupun buffer data:
+Use [`scripts/update.sh`](scripts/update.sh) to pull updates from Git and rebuild Central or Remote Probe nodes without losing configuration, tokens, or buffered telemetry:
 
 ```bash
 ./scripts/update.sh
 ```
 
-Script ini otomatis melakukan:
-- **Auto-deteksi role ketat** (`.env` untuk Central, `.probe.env` / `.probe.*.env` untuk Remote Probe, atau tentukan manual lewat `--role central|probe|all`).
-- **Auto re-exec setelah `git pull`**: apabila `scripts/update.sh` sendiri ikut ter-update dari Git, script langsung mengeksekusi ulang versi terbarunya secara otomatis.
-- **Backup otomatis sebelum update**: menyalin `.env` / `.probe*.env` (`*.bak.<timestamp>`) serta membuat dump TimescaleDB terkompresi `backups/smoker-pre-update-<timestamp>.sql.gz` (retensi default 5 arsip, lewati dengan `--no-backup`).
-- **Preserve topologi Cloudflared / Nginx**: mempertahankan `--profile tunnel` bila `EXTERNAL_ACCESS_MODE=tunnel` dan me-render ulang vhost Nginx bila `EXTERNAL_ACCESS_MODE=nginx`.
-- **Verifikasi kesehatan & cleanup**: menunggu `/readyz` Central + healthcheck `smoker-web`, lalu membersihkan dangling Docker images (`--no-prune` untuk melewati).
+The script automatically performs:
+- **Strict role auto-detection** (`.env` for Central, `.probe.env` / `.probe.*.env` for Remote Probes, or override via `--role central|probe|all`).
+- **Auto re-exec after `git pull`**: if `scripts/update.sh` itself is updated, it transparently re-executes the newer version.
+- **Pre-update backups**: snapshots `.env` / `.probe*.env` (`*.bak.<timestamp>`) and creates a compressed TimescaleDB dump at `backups/smoker-pre-update-<timestamp>.sql.gz` (retains 5 archives by default; skip with `--no-backup`).
+- **Topology preservation**: automatically retains `docker-compose.domain.yml` (`domain`), `--profile tunnel` (`tunnel`), or refreshes Nginx vhost templates (`nginx`).
+- **Health verification & cleanup**: waits for Central `/readyz` and `smoker-web` healthchecks, then prunes dangling Docker images (`--no-prune` to skip).
 
-Contoh opsi lanjutan:
+Common examples:
 ```bash
-./scripts/update.sh --services central,web        # Rebuild backend API & UI saja (lebih cepat)
-./scripts/update.sh --role probe                  # Update seluruh instance Remote Probe di host
-./scripts/update.sh --role probe --instance pub1  # Update 1 instance Remote Probe tertentu
-./scripts/update.sh --stash --no-cache            # Stash editan lokal lalu clean build tanpa cache
-./scripts/update.sh --dry-run                     # Simulasi rencana update tanpa mengubah sistem
+./scripts/update.sh --services central,web        # Fast rebuild of Go API & Next.js UI only
+./scripts/update.sh --role probe                  # Update all Remote Probe instances on host
+./scripts/update.sh --role probe --instance pub1  # Update a single named Remote Probe instance
+./scripts/update.sh --stash --no-cache            # Stash local edits and perform a clean build
+./scripts/update.sh --dry-run                     # Preview update plan without making changes
 ```
 
 ---
 
-## Struktur Direktori
+## Directory Structure
 
-| Path | Deskripsi |
+| Path | Description |
 | :--- | :--- |
-| `scripts/setup.sh` | Script setup interaktif & CLI untuk Central (`direct`, `nginx`, `tunnel`) dan Remote Probe (tunggal / multi-instance) |
-| `scripts/update.sh` | Script update otomatis dengan pre-update DB backup, auto re-exec pasca-pull, dan verifikasi healthcheck |
-| `cmd/central/` | Entrypoint binary `smoker-central` (API server, WebSocket hub, migrator, scheduler alert) |
-| `cmd/probe/` | Entrypoint binary `smoker-probe` (agen prober ringan dengan buffer SQLite WAL) |
-| `internal/central/` | Modul backend: `db` (TimescaleDB + `migrations/`), `ingest` (RollingCache & baseline), `httpapi`, `wshub`, `alerts`, `auth` |
-| `internal/probe/` | Mesin prober (`icmp`, `icmp6`, `tcp`, `tcp6`, `http`, `http6`, `dns`, `dns6`, `mtr`), `clock` sync, `buffer` SQLite, dan `uplink` WS |
-| `api/openapi.yaml` | Spesifikasi kontrak OpenAPI 3.0 untuk seluruh endpoint REST |
-| `web/` | Aplikasi frontend Next.js 15 (React 18, Tailwind CSS, uPlot dual-axis renderer, Vitest) |
-| `deploy/` | Dockerfile multi-stage, [`probe-agent.compose.yml`](deploy/docker/probe-agent.compose.yml), [`probe-macvlan.compose.yml`](deploy/docker/probe-macvlan.compose.yml), template Nginx/Caddy, dan E2E Playwright |
-| `docs/` | Dokumentasi operasional tambahan, termasuk [`docs/probe-install.md`](docs/probe-install.md) |
+| [`scripts/setup.sh`](scripts/setup.sh) | Interactive & CLI setup wizard for Central (`direct`, `domain`, `nginx`, `tunnel`) and Remote Probes (single or multi-instance) |
+| [`scripts/update.sh`](scripts/update.sh) | Zero-surprise updater with pre-update TimescaleDB backup, auto re-exec, topology preservation, and health verification |
+| `cmd/central/` | Entrypoint for `smoker-central` (HTTP API, WebSocket hub, DB migrator, alert evaluator, Caddy ingress reconciler) |
+| `cmd/probe/` | Entrypoint for `smoker-probe` (lightweight prober agent with SQLite WAL store-and-forward buffer) |
+| `internal/central/` | Core backend packages: `db` (TimescaleDB + `migrations/`), `ingest` (RollingCache & baselines), `httpapi`, `wshub`, `alerts`, `auth` (JWT, RBAC, IP ACL, HMAC share tokens), and `ingress` (Caddy 2 JSON synthesizer & Admin API client) |
+| `internal/probe/` | Probing engines (`icmp`, `icmp6`, `tcp`, `tcp6`, `http`, `http6`, `dns`, `dns6`, `mtr`), `clock` sync, SQLite `buffer`, and WebSocket `uplink` |
+| [`api/openapi.yaml`](api/openapi.yaml) | OpenAPI 3.1 contract specification for all REST API endpoints |
+| `web/` | Next.js 15 frontend (React 18, Tailwind CSS, uPlot dual-axis SmokePing renderer, PWA manifest, Vitest) |
+| `deploy/` | Multi-stage Dockerfiles, Caddy bootstrap config (`deploy/caddy/`), [`probe-agent.compose.yml`](deploy/docker/probe-agent.compose.yml), [`probe-macvlan.compose.yml`](deploy/docker/probe-macvlan.compose.yml), Nginx templates, and E2E tests |
+| `docs/` | Additional operational guides, including [`docs/probe-install.md`](docs/probe-install.md) |
 
 ---
 
-## Perintah Pengembangan & Pengujian
+## Development & Testing Commands
 
-Seluruh pengujian dan codegen dijalankan di dalam kontainer Docker melalui [`Makefile`](Makefile) (tidak memerlukan instalasi Go maupun Node.js lokal pada host):
+All tests, builds, and OpenAPI code generation run inside Docker containers via [`Makefile`](Makefile) (no local Go or Node.js installation is required on the host):
 
-- **Unit Test Go (vet + race detector)**:
+- **Go unit tests (`go vet` + race detector)**:
   ```bash
   make test-go
   ```
-- **Integration Test TimescaleDB**:
+- **TimescaleDB integration tests**:
   ```bash
   make test-int
   ```
-- **Lint, Typecheck & Unit Test Frontend (Vitest)**:
+- **Frontend lint, TypeScript check & Vitest unit tests**:
   ```bash
   make test-web
   ```
-- **Sinkronisasi Schema OpenAPI ke TypeScript**:
+- **Regenerate TypeScript API types from OpenAPI 3.1**:
   ```bash
   make codegen
   ```
-- **Verifikasi Penuh (Build + Go Test + Web Test)**:
+- **Full verification (Compose config + build + Go tests + Web tests)**:
   ```bash
   make verify
   ```
 
 ---
 
-## Dokumentasi Terkait & Lisensi
+## Related Documentation & License
 
-- [Panduan Instalasi & Multi-Instance Remote Probe](docs/probe-install.md)
-- [Kontrak API OpenAPI 3.0](api/openapi.yaml)
-- [Panduan Kontribusi](CONTRIBUTING.md)
-- [Kebijakan Keamanan](SECURITY.md)
+- [Remote Probe Installation & Multi-Instance Guide](docs/probe-install.md)
+- [OpenAPI 3.1 Specification](api/openapi.yaml)
+- [Contributing Guidelines](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
 
-Didistribusikan di bawah lisensi [MIT License](LICENSE).
+Distributed under the [MIT License](LICENSE).

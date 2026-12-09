@@ -1,43 +1,50 @@
 # Contributing to Smoker
 
-Terima kasih atas kontribusi Anda pada pengembangan **Smoker**! Dokumen ini menjelaskan alur kerja pengembangan, standar kode, dan langkah verifikasi sebelum mengajukan *Pull Request*.
+Thank you for contributing to **Smoker**! This guide covers the local development workflow, architecture standards, and verification steps required before opening a Pull Request.
 
-## Prasyarat Lingkungan
+## Prerequisites
 
-- **Docker** & **Docker Compose v2**
-- **Go 1.24+** (opsional jika menjalankan test melalui kontainer Docker)
-- **Node.js 22+** (opsional jika menjalankan test melalui kontainer Docker)
+- **Docker** & **Docker Compose v2** (`docker compose version`)
+- **Go 1.24+** *(optional — all Go checks can run inside Docker via `Makefile`)*
+- **Node.js 22+** *(optional — all frontend checks can run inside Docker via `Makefile`)*
 
-## Menjalankan Lingkungan Pengembangan
+## Local Development Setup
 
-1. Buat file `.env` dari `.env.example`:
+1. Create a local environment file from the template:
    ```bash
    cp .env.example .env
    ```
-2. Bangun dan jalankan layanan:
+2. Build and start the full development stack:
    ```bash
    docker compose up -d --build
    ```
 
-## Standar Kode & Arsitektur
+## Coding & Architecture Standards
 
-1. **Kontrak API (`api/openapi.yaml`)**:
-   - Setiap penambahan atau perubahan field pada response/request REST API wajib diperbarui di `api/openapi.yaml` dan disinkronkan ke `web/src/lib/api-schema.d.ts` (`make codegen`).
-2. **Backend Go (`cmd/`, `internal/`)**:
-   - Pastikan kode bebas dari peringatan `go vet` dan lulus pengujian konkurensi (`go test -race ./...`).
-   - Gunakan *parameterized SQL queries* (`$1, $2, ...`) pada seluruh operasi database di `internal/central/db/`.
-3. **Frontend Next.js (`web/`)**:
-   - Jaga agar seluruh komponen lulus `npm run lint` dan `npx tsc --noEmit` tanpa error.
-   - Untuk perubahan pada visualisasi grafik (`smoke-math.ts`, `smoke-canvas.ts`, `SmokeChartPanel.tsx`, `export-chart-png.ts`, `MiniSparkline.tsx`), sertakan unit test Vitest yang memverifikasi logika perhitungan dan penggambaran kanvas.
+1. **OpenAPI 3.1 Contract (`api/openapi.yaml`)**:
+   - Any addition or change to REST API request/response schemas must be reflected in [`api/openapi.yaml`](api/openapi.yaml) and regenerated into `web/src/lib/api-schema.d.ts` via `make codegen`.
+2. **Go Backend (`cmd/`, `internal/`)**:
+   - Code must pass `go vet ./...` and concurrency tests (`go test -race ./...`) without warnings or races.
+   - Always use parameterized SQL queries (`$1, $2, ...`) for database operations in `internal/central/db/`.
+   - Preserve role boundaries (`admin`, `operator`, `readonly`), IP ACL middleware, Origin CSRF validation, and `TrustedProxyMatcher` hygiene when adding or changing endpoints.
+3. **Next.js 15 Frontend (`web/`)**:
+   - Code must pass `npm run lint`, `npx tsc --noEmit`, and `npm test -- --run` cleanly.
+   - Maintain feature parity across both **Dashboard (`/`)** and **NOC TV Display (`/tv`)** scopes whenever updating shared telemetry components (`SmokeChartPanel`, `TargetZoomModal`, `MtrSnapshotsPanel`, target cards, keyboard shortcuts, or branding settings).
+   - Changes to chart math, canvas rendering, or PNG export (`smoke-math.ts`, `smoke-canvas.ts`, `SmokeChartPanel.tsx`, `export-chart-png.ts`, `MiniSparkline.tsx`) must include Vitest unit tests verifying calculations and canvas output.
 
-## Checklist Sebelum Pull Request
+## Pre-Pull Request Verification Checklist
 
-Jalankan rangkaian verifikasi berikut sebelum melakukan push:
+Run the Docker-based verification suite via [`Makefile`](Makefile) before pushing:
 
 ```bash
-# 1. Unit tests Go
-docker run --rm -v "$(pwd)":/app -w /app golang:1.24-alpine go test ./internal/central/httpapi/... ./internal/central/ingest/... ./internal/central/alerts/...
+# 1. Go vet & unit tests with race detector
+make test-go
 
-# 2. Lint, Typecheck & Unit tests Web
-docker run --rm -v "$(pwd)/web":/app -w /app node:22-alpine sh -c "npm run lint && npx tsc --noEmit && npm test -- --run"
+# 2. Frontend lint, TypeScript typecheck & Vitest unit tests
+make test-web
+
+# 3. Full verification (Compose config validation + builds + Go & Web tests)
+make verify
 ```
+
+*(If modifying database queries, migrations, or TimescaleDB continuous aggregates, also run `make test-int`.)*

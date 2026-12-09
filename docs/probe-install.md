@@ -1,75 +1,76 @@
-# Tutorial Singkat Instalasi Remote Probe Smoker
+# Remote Probe Installation & Multi-Instance Guide
 
-Panduan ini menjelaskan prasyarat, alur provisioning, cara instalasi **Remote Probe (`smoker-probe`)** di VPS/server cabang, hingga verifikasi koneksi ke **Smoker Central**.
+This guide covers prerequisites, enrollment workflow, single- and multi-container **Remote Probe (`smoker-probe`)** deployments on Linux hosts, day-2 upgrades, and troubleshooting.
 
-> **Catatan:** Jika Anda baru memasang **Central Server**, *Local Central Probe* (`smoker-probe-local`) sudah otomatis terpasang dan aktif lewat `./scripts/setup.sh --role central`. Panduan ini khusus untuk menambahkan **Remote Probe** tambahan di node/lokasi lain.
+> **Note:** When deploying **Smoker Central**, the built-in *Local Central Probe* (`smoker-probe-local`) is automatically provisioned and started by `./scripts/setup.sh --role central`. Use this guide to add additional **Remote Probes** at branch offices, external VPS nodes, or multi-homed ISP vantage points.
 
 ---
 
-## 1. Prasyarat
+## 1. Prerequisites
 
-### Di Sisi Central Server
-- **Smoker Central** sudah berjalan dan endpoint WebSocket `/ws/probe` dapat diakses secara **outbound** dari node probe:
-  - **Publik (Cloudflared / Nginx SSL):** `wss://<domain-central>/ws/probe`
-  - **LAN / WireGuard / VPN / Routed IP:** `ws://<ip-central>:8080/ws/probe`
-- **One-Time Probe Token** yang dibuat dari menu **Probes (`/probes`)** di dashboard Smoker Central.
+### Central Server Side
+- **Smoker Central** is running and its `/ws/probe` WebSocket endpoint is reachable **outbound** from the probe host:
+  - **Public Domain (Embedded Caddy Auto-TLS / Cloudflare Tunnel / External Nginx):** `wss://<central-domain>/ws/probe`
+  - **Private LAN / WireGuard / VPN / Routed IP:** `ws://<central-ip>:8080/ws/probe`
+- A **One-Time Probe Token** generated in the Central UI under **Probes (`/probes`)**.
+- If **Probe IP ACL** (`probe_acl_mode = custom`) is enabled in `/settings?tab=acl`, ensure the probe host's egress IP/CIDR is included in `probe_allow_cidrs`.
 
-### Di Sisi Node Remote Probe (Linux)
-- **OS:** Linux (probe berjalan dengan `network_mode: host` dan kapabilitas `NET_RAW` untuk ICMP & Auto-MTR).
-- **Koneksi Jaringan:** Hanya butuh akses keluar (**outbound**) ke Central (`443/tcp` untuk `wss://` atau `8080/tcp` untuk `ws://`). Node probe **tidak memerlukan port inbound terbuka** sehingga aman di belakang NAT / CGNAT.
-- **Paket Wajib (Metode Docker — Direkomendasikan):**
+### Remote Probe Host (Linux)
+- **OS:** Linux (probe containers run with `network_mode: host` and `cap_add: [NET_RAW]` for raw ICMP & Auto-MTR sockets).
+- **Network Connectivity:** Requires **outbound-only** TCP access to Central (`443/tcp` for `wss://` or `8080/tcp` for `ws://`). Probe containers **never publish inbound ports**, making them safe behind NAT, CGNAT, and strict firewalls.
+- **Required Software (Docker — Recommended):**
   - `git`
   - **Docker Engine** & **Docker Compose v2** (`docker compose version`)
-- **Penyimpanan:** Minimal ~1–2 GB kosong untuk image container dan buffer SQLite WAL (`/data`, default batas `MAX_BUFFER_MB=1024`, retensi `MAX_BUFFER_HOURS=168` jam).
-- **IPv6 (Opsional):** Jika memantau target `icmp6`, `tcp6`, `http6`, atau `dns6`, host node probe harus memiliki konektivitas IPv6 aktif.
+- **Disk Space:** At least ~1–2 GB free for the container image and SQLite WAL store-and-forward buffer (`/data`, default `MAX_BUFFER_MB=1024`, retention `MAX_BUFFER_HOURS=168` hours).
+- **IPv6 (Optional):** Required on the host only if monitoring `icmp6`, `tcp6`, `http6`, or `dns6` targets.
 
 ---
 
-## 2. Alur Instalasi
+## 2. Deployment Flow
 
-```
+```text
 [1. Central UI: /probes -> Add Probe]
-               │
-               ▼  (Salin PROBE_TOKEN & URL Central)
-[2. Node Probe: git clone repo Smoker]
-               │
-               ▼
-[3. Jalankan ./scripts/setup.sh --role probe]
-               │  └─ Membuat .probe.env + build & start container smoker-probe
-               ▼
-[4. Probe Terhubung Outbound ke /ws/probe]
-               │  └─ Sinkronisasi target (config_sync) & mulai kirim sampel
-               ▼
-[5. Verifikasi Status "Online" di Central UI]
+               |
+               v  (Copy PROBE_TOKEN & Central WebSocket URL)
+[2. Probe Host: git clone Smoker repository]
+               |
+               v
+[3. Run ./scripts/setup.sh --role probe]
+               |  +- Generates .probe.env + builds & starts smoker-probe
+               v
+[4. Probe connects outbound to /ws/probe]
+               |  +- Receives target config_sync & streams samples
+               v
+[5. Verify "Online" status in Central UI (/probes)]
 ```
 
 ---
 
-## 3. Langkah-Langkah Instalasi
+## 3. Step-by-Step Installation
 
-### Langkah 1 — Buat Probe & Ambil Token di Central UI
-1. Login ke dashboard **Smoker Central**, buka halaman **Probes** (`/probes`).
-2. Klik tombol **Add Probe**.
-3. Isi **Name**, **Location Label**, dan **ISP / ASN**, lalu simpan.
-4. Pada panel **Probe Enrolled** yang muncul, pilih jalur **Uplink Path**:
-   - **Cloudflared / Nginx (WSS)** jika melalui domain HTTPS/WSS.
-   - **Routed / LAN / VPN IP (Direct WS)** jika langsung ke IP internal Central.
-5. Salin perintah **One-Line Setup Script** (atau simpan `PROBE_TOKEN`-nya). Token plaintext hanya ditampilkan **satu kali** saat pembuatan.
+### Step 1 — Enroll the Probe & Copy Token in Central UI
+1. Log in to **Smoker Central** as an **Admin** and navigate to **Probes** (`/probes`).
+2. Click **Add Probe**.
+3. Enter **Name**, **Location Label**, and **ISP / ASN**, then save.
+4. In the **Probe Enrolled** dialog, select the **Uplink Path**:
+   - **Domain / Cloudflared / Nginx (WSS)** for HTTPS/WSS domains.
+   - **Routed / LAN / VPN IP (Direct WS)** for direct internal IP connections.
+5. Copy the generated **One-Line Setup Command** (or save `PROBE_TOKEN`). Plaintext tokens are shown **only once** upon creation.
 
-### Langkah 2 — Clone Repository di Node Probe
-Login ke server/VPS node probe via SSH, pastikan Docker & Git tersedia, lalu clone repo:
+### Step 2 — Clone the Repository on the Probe Host
+SSH into the Linux probe server, verify Docker and Git are installed, and clone Smoker:
 
 ```bash
 git clone https://github.com/BadRush/smoker.git
 cd smoker
 ```
 
-### Langkah 3 — Jalankan Setup Probe
+### Step 3 — Run the Probe Setup Script
 
-#### Cara A: Non-Interaktif (One-Liner dari UI)
-Gunakan URL dan token yang disalin dari Langkah 1:
+#### Option A: Non-Interactive (One-Liner from Central UI)
+Substitute the URL and token copied in Step 1:
 
-- **Via Public Domain (Cloudflared / Nginx SSL):**
+- **Via Public Domain (Embedded Caddy / Cloudflared / Nginx SSL):**
   ```bash
   ./scripts/setup.sh \
     --role probe \
@@ -78,7 +79,7 @@ Gunakan URL dan token yang disalin dari Langkah 1:
     --yes
   ```
 
-- **Via LAN / VPN / Routed IP:**
+- **Via Private LAN / VPN / Routed IP:**
   ```bash
   ./scripts/setup.sh \
     --role probe \
@@ -87,66 +88,72 @@ Gunakan URL dan token yang disalin dari Langkah 1:
     --yes
   ```
 
-> Tambahkan flag `--tls-skip-verify` apabila Central memakai sertifikat HTTPS internal / self-signed.
+> Add `--tls-skip-verify` if Central uses an internal CA or self-signed TLS certificate.
 
-#### Cara B: Interaktif (Wizard)
+#### Option B: Interactive Wizard
 ```bash
 ./scripts/setup.sh
 ```
-Pilih **`2) Remote Probe`**, pilih jenis koneksi (`1` untuk domain `wss://` atau `2` untuk IP routed `ws://`), lalu tempel `PROBE_TOKEN`.
+Choose **`2) Remote Probe`**, select the uplink transport (`wss://` or `ws://`), and paste your `PROBE_TOKEN`.
 
-Script akan otomatis membuat file `.probe.env` (`chmod 600`), membangun image dari [`deploy/docker/probe.Dockerfile`](../deploy/docker/probe.Dockerfile), dan menjalankan container `smoker-probe` memakai [`deploy/docker/probe-agent.compose.yml`](../deploy/docker/probe-agent.compose.yml).
+The script automatically writes `.probe.env` (`chmod 600`), builds the probe image from [`deploy/docker/probe.Dockerfile`](../deploy/docker/probe.Dockerfile), and starts `smoker-probe` using [`deploy/docker/probe-agent.compose.yml`](../deploy/docker/probe-agent.compose.yml).
 
-### Langkah 4 — Verifikasi Status Probe
-Cek log agent di node probe:
+### Step 4 — Verify Connectivity
+Follow the container logs on the probe host:
+
 ```bash
 docker logs -f smoker-probe
 ```
-Pastikan tidak ada error handshake/auth dan probe mulai menerima konfigurasi target. Selanjutnya buka kembali `/probes` di Central UI — status probe akan berubah menjadi **Online**.
+
+Confirm there are no handshake or authentication errors and that targets are synced. Return to `/probes` in the Central UI — the probe status will transition to **Online**.
 
 ---
 
-## 4. Operasi Harian (Update & Troubleshooting)
+## 4. Day-2 Operations (Updates, Token Rotation & Troubleshooting)
 
-### Update Versi Probe
-Jalankan dari direktori `smoker` di node probe:
+### Updating the Probe Agent
+Run from the `smoker` directory on the probe host:
+
 ```bash
 ./scripts/update.sh --role probe
 ```
-Konfigurasi `.probe.env` dan buffer SQLite WAL (`probe_remote_data`) tetap terjaga selama proses update.
 
-### Mengganti / Memutar Token Probe (Jika Token Hilang)
-1. Buka `/probes` di Central UI, klik **Rotate Token** pada probe terkait.
-2. Perbarui nilai `PROBE_TOKEN` di file `.probe.env` pada node probe.
-3. Restart container:
+Both `.probe.env` and the SQLite WAL buffer volume (`probe_remote_data`) are preserved across upgrades.
+
+### Rotating a Lost or Compromised Probe Token
+1. Open `/probes` in the Central UI and click **Rotate Token** on the target probe.
+2. Update `PROBE_TOKEN` in `.probe.env` (or `.probe.<instance>.env`) on the probe host.
+3. Recreate the container:
    ```bash
    docker compose -f deploy/docker/probe-agent.compose.yml --env-file .probe.env up -d --force-recreate
    ```
 
-### Troubleshooting Singkat
-| Gejala | Penyebab Umum & Solusi |
+### Quick Troubleshooting
+
+| Symptom | Common Cause & Resolution |
 | :--- | :--- |
-| `uplink ws handshake rejected` (`401`) | `PROBE_TOKEN` salah, kedaluwarsa, atau sudah di-rotate. Buat/rotate token di `/probes` lalu update `.probe.env`. |
-| Gagal koneksi ke `wss://` (TLS error) | Sertifikat self-signed atau domain belum mengarah ke Central. Untuk sertifikat internal, set `PROBE_TLS_INSECURE_SKIP_VERIFY=true` di `.probe.env` lalu recreate container. |
-| `init icmp prober failed` / permission denied | Pastikan container dijalankan memakai `deploy/docker/probe-agent.compose.yml` yang menyertakan `cap_add: [NET_RAW]` dan `network_mode: host`. |
-| Target tetap terpantau saat uplink putus | Normal — sampel disimpan sementara di SQLite WAL (`/data/buffer.db`) hingga maksimal `MAX_BUFFER_MB` / `MAX_BUFFER_HOURS` dan dikirim ulang otomatis saat koneksi pulih. |
+| `uplink ws handshake rejected` (`401`) | Invalid, expired, or rotated `PROBE_TOKEN`. Rotate the token in `/probes`, update `.probe.env`, and recreate the container. |
+| `uplink ws handshake rejected` (`403`) | Central's **Probe IP ACL** (`probe_acl_mode = custom`) or **Strict Domain-Only** policy rejected the request. Allow the probe's egress IP/CIDR in `/settings?tab=acl` and connect via the canonical domain (`wss://`). |
+| TLS handshake failure on `wss://` | Self-signed/internal certificate or DNS not yet propagated. For internal TLS, set `PROBE_TLS_INSECURE_SKIP_VERIFY=true` in `.probe.env` and recreate the container. |
+| `init icmp prober failed` / permission denied | Ensure the probe is launched with [`deploy/docker/probe-agent.compose.yml`](../deploy/docker/probe-agent.compose.yml), which grants `cap_add: [NET_RAW]` and `network_mode: host`. |
+| Probing continues while uplink is down | Expected behavior — samples buffer locally in SQLite WAL (`/data/buffer.db`) up to `MAX_BUFFER_MB` / `MAX_BUFFER_HOURS` and drain automatically once connectivity recovers. |
 
 ---
 
-## 5. Multi-Container Probe di 1 Host (Sampling Beberapa IP Publik via MikroTik 1:1 NAT)
+## 5. Multi-Container Probes on a Single Host (Multi-Public-IP via 1:1 NAT)
 
-Jika Anda ingin memantau target yang sama (misalnya `e1-vhp.com` di AWS) dari **beberapa IP publik / prefix berbeda** melalui **1 server Linux** (misalnya VM `backuper-anycast`) dan **1 gateway MikroTik** — tanpa menjalankan Docker atau script polling di dalam MikroTik — jalankan beberapa container `smoker-probe` ringan pada server tersebut dan petakan tiap source IP lewat `1:1 src-nat` di MikroTik.
+To monitor the same destinations (for example, `app.example.com`) from **multiple public IPs or ISP prefixes** using a **single Linux host** and **one upstream router/gateway** — without running containers or polling scripts on the router itself — run multiple lightweight `smoker-probe` instances on the Linux host and map each instance's source IP via `1:1 src-nat`.
 
-> **Catatan Operasional:** Jika menumpang di server backup (`backuper-anycast`), batasi bandwidth backup / traffic-shaping agar lonjakan I/O saat jadwal backup tidak menggeser pembacaan latency probe.
+> **Operational Note:** If co-locating probes on a multipurpose host (such as a `backup-node`), apply traffic shaping or bandwidth caps to background jobs so heavy disk/network I/O does not skew RTT measurements.
 
-### Persiapan di Smoker Central UI
-Buat Probe terpisah di menu **`/probes` → Add Probe** sesuai jumlah IP publik yang ingin diuji, misalnya:
-- `Probe-PubIP-1` (catat `TOKEN_1`)
-- `Probe-PubIP-2` (catat `TOKEN_2`)
-- `Probe-PubIP-3` (catat `TOKEN_3`)
+### Prepare Probes in Smoker Central UI
+Create a separate probe entry under **`/probes` → Add Probe** for each public egress IP:
+- `Probe-PubIP-1` (`TOKEN_1`)
+- `Probe-PubIP-2` (`TOKEN_2`)
+- `Probe-PubIP-3` (`TOKEN_3`)
 
-### Opsi A — `network_mode: host` + Secondary IP & `SOURCE_IP` (Direkomendasikan)
-Pasang IP lokal sekunder (mis. `10.10.0.201`, `10.10.0.202`, `10.10.0.203`) pada interface jaringan host Linux menuju gateway MikroTik, lalu jalankan setup dengan flag `--instance` dan `--source-ip`:
+### Option A — `network_mode: host` + Secondary IPs & `--source-ip` (Recommended)
+Assign secondary private IPs (e.g., `10.10.0.201`, `10.10.0.202`, `10.10.0.203`) on the Linux host interface facing your gateway, then provision each instance with `--instance` and `--source-ip`:
 
 ```bash
 ./scripts/setup.sh --role probe \
@@ -164,11 +171,11 @@ Pasang IP lokal sekunder (mis. `10.10.0.201`, `10.10.0.202`, `10.10.0.203`) pada
   --yes
 ```
 
-- Setiap instance menghasilkan file env sendiri (`.probe.pub1.env`, `.probe.pub2.env`), nama container terpisah (`smoker-probe-pub1`, `smoker-probe-pub2`), volume SQLite buffer terisolasi, `ICMP ID` unik otomatis, dan seluruh protokol (`ICMP`, `MTR`, `TCP`, `HTTP`, `DNS`) keluar memakai `SOURCE_IP` masing-masing (sementara koneksi WebSocket ke Central tetap mengikuti routing default OS).
-- Gunakan `--source-ip6` bila juga mengikat alamat IPv6 sumber yang berbeda.
+- Each instance gets an isolated env file (`.probe.pub1.env`, `.probe.pub2.env`), container name (`smoker-probe-pub1`, `smoker-probe-pub2`), SQLite buffer volume, unique `ICMP ID`, and source-bound probing across `ICMP`, `MTR`, `TCP`, `HTTP`, and `DNS` (while the WebSocket uplink to Central continues using the OS default route).
+- Pass `--source-ip6` as well when binding distinct IPv6 source addresses.
 
-### Opsi B — Docker `macvlan` (`probe-macvlan.compose.yml`)
-Jika tidak ingin menambah secondary IP di OS host, buat network Docker `macvlan` terlebih dahulu pada interface NIC host (mis. `eth0`), lalu jalankan setup dengan `--macvlan-net` dan `--macvlan-ip`:
+### Option B — Docker `macvlan` (`probe-macvlan.compose.yml`)
+If you prefer not to add secondary IPs directly on the host OS, create a Docker `macvlan` network attached to the host NIC (e.g., `eth0`) and deploy with `--macvlan-net` and `--macvlan-ip`:
 
 ```bash
 docker network create -d macvlan \
@@ -184,19 +191,21 @@ docker network create -d macvlan \
   --yes
 ```
 
-### Konfigurasi 1:1 `src-nat` di Gateway MikroTik
-Pada MikroTik (tetap 1 gateway `10.10.0.1`), arahkan masing-masing IP container ke prefix IP publik yang berbeda (taruh rule spesifik ini di atas rule `masquerade` umum):
+### Example 1:1 `src-nat` Configuration (MikroTik RouterOS)
+On the upstream router (single gateway `10.10.0.1`), map each probe source IP to its assigned public IP **above** any generic `masquerade` rule:
 
 ```routeros
 /ip firewall nat
-add chain=srcnat src-address=10.10.0.201 action=src-nat to-addresses=<IP_PUBLIK_PREFIX_A> comment="Smoker Probe Pub1"
-add chain=srcnat src-address=10.10.0.202 action=src-nat to-addresses=<IP_PUBLIK_PREFIX_B> comment="Smoker Probe Pub2"
-add chain=srcnat src-address=10.10.0.203 action=src-nat to-addresses=<IP_PUBLIK_PREFIX_C> comment="Smoker Probe Pub3"
+add chain=srcnat src-address=10.10.0.201 action=src-nat to-addresses=<PUBLIC_IP_PREFIX_A> comment="Smoker Probe Pub1"
+add chain=srcnat src-address=10.10.0.202 action=src-nat to-addresses=<PUBLIC_IP_PREFIX_B> comment="Smoker Probe Pub2"
+add chain=srcnat src-address=10.10.0.203 action=src-nat to-addresses=<PUBLIC_IP_PREFIX_C> comment="Smoker Probe Pub3"
 ```
 
-### Update Semua Instance Probe Sekaligus
-Saat memperbarui versi Smoker di server multi-container, cukup jalankan:
+### Bulk-Updating All Probe Instances
+To upgrade every probe instance on a multi-container host at once, run:
+
 ```bash
 ./scripts/update.sh --role probe
 ```
-Script otomatis membangun image `smoker-probe:latest` **satu kali** dan me-restart seluruh instance (`.probe.env` serta `.probe.*.env`) secara berurutan tanpa menghapus SQLite buffer masing-masing. Gunakan `--instance pub1` jika ingin meng-update satu instance saja.
+
+The updater builds `smoker-probe:latest` **once** and restarts every discovered instance (`.probe.env` and `.probe.*.env`) sequentially while preserving each instance's SQLite buffer. Pass `--instance pub1` to update a single instance only.
