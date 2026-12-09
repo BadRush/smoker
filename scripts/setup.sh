@@ -147,9 +147,14 @@ prompt_choice() {
 read_env_var() {
   local file="$1"
   local key="$2"
+  local val=""
   if [[ -f "$file" ]]; then
-    grep -E "^${key}=" "$file" | head -n1 | cut -d'=' -f2- || true
+    val="$(grep -E "^${key}=" "$file" | head -n1 | cut -d'=' -f2- | tr -d '\r' || true)"
+    if [[ ( "$val" == \"*\" && "$val" == *\" ) || ( "$val" == \'*\' && "$val" == *\' ) ]]; then
+      val="${val:1:${#val}-2}"
+    fi
   fi
+  printf '%s' "$val"
 }
 
 render_nginx_vhost() {
@@ -243,7 +248,7 @@ setup_central() {
   fi
 
   # Preserve existing secrets & optional settings if .env already exists, otherwise generate fresh secure secrets
-  local pg_db pg_user pg_pass admin_user admin_pass jwt_sec enc_key local_tok cookie_mode tv_kiosk_token public_base_url
+  local pg_db pg_user pg_pass admin_user admin_pass jwt_sec enc_key local_tok cookie_mode tv_kiosk_token public_base_url redis_url
   pg_db="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_DB")"; pg_db="${pg_db:-smoker}"
   pg_user="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_USER")"; pg_user="${pg_user:-smoker}"
   pg_pass="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_PASSWORD")"
@@ -255,6 +260,7 @@ setup_central() {
   cookie_mode="$(read_env_var "${ROOT_DIR}/.env" "COOKIE_SECURE")"; cookie_mode="${cookie_mode:-auto}"
   tv_kiosk_token="$(read_env_var "${ROOT_DIR}/.env" "NOC_TV_KIOSK_TOKEN")"
   public_base_url="$(read_env_var "${ROOT_DIR}/.env" "PUBLIC_BASE_URL")"
+  redis_url="$(read_env_var "${ROOT_DIR}/.env" "REDIS_URL")"
 
   local generated_creds="false"
   if [[ -z "$pg_pass" ]]; then pg_pass="smk_pg_$(gen_secret 16)"; fi
@@ -304,6 +310,7 @@ NOC_TV_ALLOW_UNAUTH=${TV_ALLOW_UNAUTH}
 NOC_TV_KIOSK_TOKEN=${tv_kiosk_token}
 COOKIE_SECURE=${cookie_mode}
 PUBLIC_BASE_URL=${public_base_url}
+REDIS_URL=${redis_url}
 EOF
   chmod 600 "${ROOT_DIR}/.env"
   log_info "Wrote ${ROOT_DIR}/.env (mode=${ACCESS_MODE}, bind=${BIND_ADDR}:${APP_PORT}, loopback=127.0.0.1:${LOCAL_GATEWAY_PORT})"
@@ -324,7 +331,10 @@ EOF
     if [[ "$ACCESS_MODE" == "domain" ]]; then
       compose_files+=(-f "${ROOT_DIR}/docker-compose.domain.yml")
     elif [[ "$ACCESS_MODE" == "tunnel" ]]; then
-      profile_args=(--profile tunnel)
+      profile_args+=(--profile tunnel)
+    fi
+    if [[ "$redis_url" == *"://redis:"* || "$redis_url" == *"@redis:"* ]]; then
+      profile_args+=(--profile redis)
     fi
     local svc
     for svc in gateway central probe-local web; do

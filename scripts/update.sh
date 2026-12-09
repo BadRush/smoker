@@ -95,9 +95,14 @@ check_docker() {
 read_env_var() {
   local file="$1"
   local key="$2"
+  local val=""
   if [[ -f "$file" ]]; then
-    grep -E "^${key}=" "$file" | head -n1 | cut -d'=' -f2- | tr -d '\r' || true
+    val="$(grep -E "^${key}=" "$file" | head -n1 | cut -d'=' -f2- | tr -d '\r' || true)"
+    if [[ ( "$val" == \"*\" && "$val" == *\" ) || ( "$val" == \'*\' && "$val" == *\' ) ]]; then
+      val="${val:1:${#val}-2}"
+    fi
   fi
+  printf '%s' "$val"
 }
 
 list_probe_env_files() {
@@ -130,15 +135,36 @@ list_probe_env_files() {
   fi
 }
 
+prune_env_backups() {
+  local base_file="$1"
+  local -a matches=()
+  local f old_files old_file
+  shopt -s nullglob
+  for f in "${base_file}.bak."*; do
+    matches+=("$f")
+  done
+  shopt -u nullglob
+  if [[ ${#matches[@]} -le "$BACKUP_KEEP" ]]; then
+    return
+  fi
+  old_files="$(ls -1t "${matches[@]}" 2>/dev/null | tail -n +"$((BACKUP_KEEP + 1))" || true)"
+  if [[ -n "$old_files" ]]; then
+    while IFS= read -r old_file; do
+      [[ -n "$old_file" ]] && rm -f "$old_file"
+    done <<< "$old_files"
+  fi
+}
+
 backup_env_files() {
   local ts="$1"
   if [[ -f "${ROOT_DIR}/.env" ]]; then
     if [[ "$DRY_RUN" == "true" ]]; then
-      log_info "[dry-run] Would back up .env -> .env.bak.${ts}"
+      log_info "[dry-run] Would back up .env -> .env.bak.${ts} (keep latest ${BACKUP_KEEP})"
     else
       cp "${ROOT_DIR}/.env" "${ROOT_DIR}/.env.bak.${ts}"
       chmod 600 "${ROOT_DIR}/.env.bak.${ts}"
       log_info "Backed up .env -> .env.bak.${ts}"
+      prune_env_backups "${ROOT_DIR}/.env"
     fi
   fi
   local pfile pbase
@@ -146,11 +172,12 @@ backup_env_files() {
     [[ -z "$pfile" ]] && continue
     pbase="$(basename "$pfile")"
     if [[ "$DRY_RUN" == "true" ]]; then
-      log_info "[dry-run] Would back up ${pbase} -> ${pbase}.bak.${ts}"
+      log_info "[dry-run] Would back up ${pbase} -> ${pbase}.bak.${ts} (keep latest ${BACKUP_KEEP})"
     else
       cp "$pfile" "${pfile}.bak.${ts}"
       chmod 600 "${pfile}.bak.${ts}"
       log_info "Backed up ${pbase} -> ${pbase}.bak.${ts}"
+      prune_env_backups "${pfile}"
     fi
   done < <(list_probe_env_files)
 }
@@ -344,7 +371,7 @@ sync_proxy_and_profile() {
 }
 
 wait_central_healthy() {
-  log_info "Waiting for Central /readyz and Web healthchecks..."
+  log_info "Waiting for Central /readyz, Web, and Gateway healthchecks..."
   local ready="false"
   for _ in $(seq 1 45); do
     if docker exec smoker-central wget -qO- http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
@@ -370,7 +397,24 @@ wait_central_healthy() {
     log_err "smoker-web status is '${web_health}'; check 'docker compose logs web'."
     exit 1
   fi
-  log_info "Central (/readyz) and Web (${web_health}) are healthy."
+
+  if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-gateway'; then
+    local gw_health="unknown"
+    for _ in $(seq 1 20); do
+      gw_health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' smoker-gateway 2>/dev/null || echo "missing")"
+      if [[ "$gw_health" == "healthy" || "$gw_health" == "running" ]]; then
+        break
+      fi
+      sleep 2
+    done
+    if [[ "$gw_health" != "healthy" && "$gw_health" != "running" ]]; then
+      log_err "smoker-gateway status is '${gw_health}'; check 'docker compose logs gateway'."
+      exit 1
+    fi
+    log_info "Central (/readyz), Web (${web_health}), and Gateway (${gw_health}) are healthy."
+  else
+    log_info "Central (/readyz) and Web (${web_health}) are healthy."
+  fi
 }
 
 update_central() {
@@ -389,6 +433,8 @@ update_central() {
   local gateway_has_public_ports="false"
   if docker port smoker-gateway 443/tcp >/dev/null 2>&1 || docker port smoker-gateway 80/tcp >/dev/null 2>&1; then
     gateway_has_public_ports="true"
+  elif docker inspect --format '{{json .HostConfig.PortBindings}}' smoker-gateway 2>/dev/null | grep -qE '"(80|443)/tcp"'; then
+    gateway_has_public_ports="true"
   fi
 
   local db_ingress_mode=""
@@ -399,8 +445,15 @@ update_central() {
     db_ingress_mode="$(docker exec smoker-db psql -U "${pg_user}" -d "${pg_db}" -tAc "SELECT ingress_mode FROM ingress_settings WHERE id = 1;" 2>/dev/null | tr -d '[:space:]' || true)"
   fi
 
+  local redis_url
+  redis_url="$(read_env_var "${ROOT_DIR}/.env" "REDIS_URL")"
+
   if [[ "$access_mode" == "tunnel" || "$db_ingress_mode" == "tunnel" ]] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-cloudflared'; then
-    profile_args=(--profile tunnel)
+    profile_args+=(--profile tunnel)
+  fi
+  if [[ "$redis_url" == *"://redis:"* || "$redis_url" == *"@redis:"* ]] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-redis'; then
+    profile_args+=(--profile redis)
+    log_info "Opt-in Redis cache profile detected (--profile redis)."
   fi
   if [[ "$access_mode" == "domain" || "$access_mode" == "embedded_tls" || "$access_mode" == "tls" || "$public_ports" == "true" || "$had_legacy_caddy" == "true" || "$db_ingress_mode" == "embedded_tls" ]] || [[ "$gateway_has_public_ports" == "true" && -z "$db_ingress_mode" ]]; then
     compose_files+=(-f "${ROOT_DIR}/docker-compose.domain.yml")
@@ -414,7 +467,12 @@ update_central() {
 
   local -a target_services=()
   if [[ -n "$SERVICES_CSV" ]]; then
-    IFS=',' read -r -a target_services <<< "$SERVICES_CSV"
+    local raw_svc clean_svc
+    IFS=',' read -r -a raw_svcs <<< "$SERVICES_CSV"
+    for raw_svc in "${raw_svcs[@]}"; do
+      clean_svc="$(echo "$raw_svc" | tr -d '[:space:]')"
+      [[ -n "$clean_svc" ]] && target_services+=("$clean_svc")
+    done
   fi
 
   backup_central_db "$ts"

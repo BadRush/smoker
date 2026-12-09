@@ -189,9 +189,10 @@ func (s *Store) EnsureBootstrap(ctx context.Context, cfg config.CentralConfig) e
 	}
 
 	// Seed initial ingress settings from ENV on fresh bootstrap only (never overwrite UI-managed config).
-	if cfg.Domain != "" || cfg.ExternalAccessMode != "direct" {
+	accessMode := config.NormalizeAccessMode(cfg.ExternalAccessMode)
+	if cfg.Domain != "" || accessMode != "direct" {
 		initTLS := "off"
-		if cfg.ExternalAccessMode == "embedded_tls" && cfg.Domain != "" {
+		if accessMode == "embedded_tls" && cfg.Domain != "" {
 			initTLS = "acme_http"
 		}
 		if _, err := s.pool.Exec(ctx, `
@@ -205,7 +206,7 @@ func (s *Store) EnsureBootstrap(ctx context.Context, cfg config.CentralConfig) e
 			  AND ingress_mode = 'direct'
 			  AND domain = ''
 			  AND last_apply_status = 'idle'
-		`, cfg.ExternalAccessMode, cfg.Domain, initTLS, cfg.ACMEEmail); err != nil {
+		`, accessMode, cfg.Domain, initTLS, cfg.ACMEEmail); err != nil {
 			return fmt.Errorf("seed ingress_settings from env: %w", err)
 		}
 	}
