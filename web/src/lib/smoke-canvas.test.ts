@@ -47,7 +47,7 @@ function createMockCtx() {
 }
 
 describe("drawSmokeScene", () => {
-  it("draws normal (#10B981), threshold/intermittent warn (#FBBF24), and critical (#F43F5E) trace segments plus dashed WARN line", () => {
+  it("draws normal (#10B981), threshold/intermittent warn (#FBBF24), and critical (#F43F5E) trace segments plus clean dashed threshold line without inline text", () => {
     const { ctx, strokes, lineDashes, texts } = createMockCtx();
     const series: ProbeSeriesInput = {
       probe_id: "p1",
@@ -79,7 +79,7 @@ describe("drawSmokeScene", () => {
     expect(strokes).toContain(TRACE_COLORS.warn.stroke);
     expect(strokes).toContain(TRACE_COLORS.critical.stroke);
     expect(lineDashes).toContainEqual([4, 4]);
-    expect(texts).toContain("WARN 20.0 ms");
+    expect(texts).toHaveLength(0);
   });
 
   it("draws packet loss bars with heights linearly calibrated 1:1 to 0%..100%", () => {

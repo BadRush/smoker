@@ -191,6 +191,7 @@ describe("SmokeChartPanel", () => {
         targetName="Cloudflare DNS"
         targetHost="1.1.1.1"
         rangeLabel="3h"
+        intervalSec={5}
         series={{
           probe_id: "p1",
           probe_name: "probe-local",
@@ -208,7 +209,8 @@ describe("SmokeChartPanel", () => {
       />
     );
 
-    expect(screen.getByTestId("chart-readout-mode")).toHaveTextContent("RANGE");
+    expect(screen.queryByTestId("chart-readout-mode")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Every 5s/i)).not.toBeInTheDocument();
     expect(screen.getByText("MIN")).toBeInTheDocument();
     expect(screen.getByText("NORMAL")).toBeInTheDocument();
     expect(screen.getByText("PEAK")).toBeInTheDocument();
@@ -224,38 +226,41 @@ describe("SmokeChartPanel", () => {
     expect(await screen.findByText(/copied png/i)).toBeInTheDocument();
   });
 
-  it("highlights NORMAL readout in amber when range peak touches warnMs and forwards warnMs to PNG export", async () => {
+  it("highlights NORMAL in amber, colors PEAK red when > threshold and cyan when <= threshold, and forwards warnMs to PNG export", async () => {
     exportMock.mockClear();
     const user = userEvent.setup();
-    render(
-      <SmokeChartPanel
-        syncKey="test-warn"
-        targetName="Google DNS"
-        targetHost="8.8.8.8"
-        rangeLabel="1h"
-        warnMs={20}
-        baselineMs={9}
-        series={{
-          probe_id: "p1",
-          probe_name: "probe-local",
-          location_label: "Jakarta",
-          timestamps: [1700000000, 1700000030],
-          min_ms: [8, 18],
-          p25_ms: [9, 20],
-          p50_ms: [10, 24],
-          p75_ms: [11, 26],
-          p95_ms: [12, 30],
-          max_ms: [13, 32],
-          jitter_ms: [1, 3],
-          loss_pct: [0, 0],
-        }}
-      />
-    );
+    const props = {
+      syncKey: "test-warn",
+      targetName: "Google DNS",
+      targetHost: "8.8.8.8",
+      rangeLabel: "1h",
+      warnMs: 20,
+      baselineMs: 9,
+      series: {
+        probe_id: "p1",
+        probe_name: "probe-local",
+        location_label: "Jakarta",
+        timestamps: [1700000000, 1700000030],
+        min_ms: [8, 18],
+        p25_ms: [9, 20],
+        p50_ms: [10, 24],
+        p75_ms: [11, 26],
+        p95_ms: [12, 30],
+        max_ms: [13, 32],
+        jitter_ms: [1, 3],
+        loss_pct: [0, 0],
+      },
+    };
+    const { rerender } = render(<SmokeChartPanel {...props} />);
 
-    expect(screen.getByText("WARN")).toBeInTheDocument();
+    expect(screen.getByText(/Threshold/i)).toBeInTheDocument();
+    expect(screen.queryByText("WARN")).not.toBeInTheDocument();
     // Range average of p50 [10, 24] = 17.0 ms, highlighted amber because range peak 30ms >= 20*1.25
     const normalVal = screen.getByText("17.0 ms");
     expect(normalVal.className).toContain("text-amber-400");
+    // PEAK 30.0 ms exceeds threshold 20.0 ms -> red
+    const peakOver = screen.getByText("30.0 ms");
+    expect(peakOver.className).toContain("text-rose-400");
 
     await user.click(screen.getByTestId("copy-chart-png-btn"));
     expect(exportMock).toHaveBeenCalledWith(
@@ -264,6 +269,11 @@ describe("SmokeChartPanel", () => {
         isZoomed: false,
       })
     );
+
+    // When threshold is raised above peak (40 ms >= 30 ms), PEAK renders in cyan
+    rerender(<SmokeChartPanel {...props} warnMs={40} />);
+    const peakUnder = screen.getByText("30.0 ms");
+    expect(peakUnder.className).toContain("text-cyan-400");
   });
 
   it("triggers onZoomClick from both header zoom button and empty telemetry placeholder", async () => {
@@ -583,7 +593,7 @@ describe("SmokeChartPanel", () => {
 
     await user.click(screen.getByTestId("reset-zoom-btn"));
     expect(screen.queryByTestId("zoom-window-loss")).not.toBeInTheDocument();
-    expect(screen.getByTestId("chart-readout-mode")).toHaveTextContent("RANGE");
+    expect(screen.queryByTestId("chart-readout-mode")).not.toBeInTheDocument();
 
     // Compact mode uses concise [0, 50, 100] splits on right axis
     capturedOpts.length = 0;
@@ -790,9 +800,9 @@ describe("SmokeChartPanel", () => {
       });
       expect(await screen.findByTestId("chart-readout-mode")).toHaveTextContent("POINT");
 
-      // Tapping POINT clears back to RANGE
+      // Tapping POINT clears inspection (no RANGE badge rendered in default mode)
       fireEvent.click(screen.getByTestId("chart-readout-mode"));
-      expect(screen.getByTestId("chart-readout-mode")).toHaveTextContent("RANGE");
+      expect(screen.queryByTestId("chart-readout-mode")).not.toBeInTheDocument();
 
       // 2-finger pinch-out zooms into X-axis and shows Reset Zoom
       fireEvent.touchStart(chartEl, {

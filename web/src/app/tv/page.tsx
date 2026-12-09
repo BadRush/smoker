@@ -400,7 +400,6 @@ function FocalTargetCard({
                   {focalProbeLabel}
                 </span>
                 {item.focalProbeLocation ? ` · ${item.focalProbeLocation}` : ""}
-                {` · Every ${target.interval_sec}s`}
               </div>
               <div className="flex shrink-0 items-center justify-between sm:justify-end gap-2 whitespace-nowrap">
                 <span>NORMAL —</span>

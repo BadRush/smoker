@@ -311,7 +311,7 @@ export async function exportSmokeChartPng({
   const effectiveWarn = warnMs ?? effectiveSeries.warn_ms ?? null;
   const warnSuffix =
     effectiveWarn !== null && effectiveWarn > 0
-      ? ` · Warn ${formatMs(effectiveWarn)}`
+      ? ` · Threshold ${formatMs(effectiveWarn)}`
       : "";
   const hostSubtitle = targetHost
     ? `Host: ${targetHost}${warnSuffix}`
@@ -320,7 +320,7 @@ export async function exportSmokeChartPng({
   ctx.font = "12px 'JetBrains Mono', ui-monospace, monospace";
   ctx.fillText(hostSubtitle, padX, 46);
 
-  // Top-right Range pill & 24h timestamp span with date (follows active zoom slice when zoomed)
+  // Top-right 24h timestamp span with date (follows active zoom slice when zoomed; rangeText kept for filename)
   const stats = computeSeriesSummary(series, visibleBounds);
   const rangeText =
     isZoomed && stats.startTs !== null && stats.endTs !== null
@@ -328,21 +328,7 @@ export async function exportSmokeChartPng({
       : (rangeLabel || "Live").toUpperCase();
   const spanText = formatEvidenceSpan(stats.startTs, stats.endTs);
 
-  ctx.font = "700 11px 'JetBrains Mono', ui-monospace, monospace";
-  const pillW = Math.max(44, ctx.measureText(rangeText).width + 18);
-  const pillX = contentW - padX - pillW;
-  ctx.fillStyle = isZoomed
-    ? "rgba(245, 158, 11, 0.16)"
-    : "rgba(16, 185, 129, 0.16)";
-  ctx.fillRect(pillX, 12, pillW, 20);
-  ctx.strokeStyle = isZoomed
-    ? "rgba(245, 158, 11, 0.5)"
-    : "rgba(16, 185, 129, 0.45)";
-  ctx.strokeRect(pillX + 0.5, 12.5, pillW - 1, 19);
-  ctx.fillStyle = isZoomed ? "#fbbf24" : "#34d399";
-  ctx.fillText(rangeText, pillX + 9, 26);
-
-  ctx.fillStyle = "#d4d4d8";
+  ctx.fillStyle = "#a1a1aa";
   ctx.font = "11px 'JetBrains Mono', ui-monospace, monospace";
   const spanW = ctx.measureText(spanText).width;
   ctx.fillText(spanText, contentW - padX - spanW, 47);
@@ -382,11 +368,18 @@ export async function exportSmokeChartPng({
 
   const lossColor = (pct: number) =>
     pct >= 50 ? "#fb7185" : pct > 0 ? "#fbbf24" : "#34d399";
+  const peakColor =
+    effectiveWarn !== null &&
+    effectiveWarn > 0 &&
+    stats.highMs !== null &&
+    stats.highMs > effectiveWarn
+      ? "#fb7185"
+      : "#22d3ee";
 
   const items = [
     { label: "MIN (Best)", value: formatMs(stats.bestMs), color: "#e4e4e7" },
     { label: "NORMAL (Avg)", value: formatMs(stats.normalMs), color: "#34d399" },
-    { label: "PEAK (Max)", value: formatMs(stats.highMs), color: "#22d3ee" },
+    { label: "PEAK (Max)", value: formatMs(stats.highMs), color: peakColor },
     { label: "JITTER (Avg)", value: formatMs(stats.jitterMs), color: "#d4d4d8" },
     {
       label: "AVG LOSS",

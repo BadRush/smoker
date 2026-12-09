@@ -36,7 +36,7 @@ Maintain a clean, high-density NOC presentation on all target graph cards (`Foca
 - **Card Header (Top-Right)**:
   - Place `Reset Zoom` (when zoomed), `Zoom`, and `Screenshot` action buttons to the left of the status badge (`OK` / `WARN` / `DOWN`). Do not render a colored dot (`●`) inside the status badge.
 - **Card Footer (Bottom Row)**:
-  - **Bottom-Left**: Single canonical probe identity label (`<Probe Name> · <Location> · Every <N>s`).
+  - **Bottom-Left**: Single canonical probe identity label (`<Probe Name> · <Location>`).
   - **Bottom-Right**: `NORMAL / HIGH / LOSS` summary readouts aligned horizontally with the probe label (dynamically updated on chart cursor hover). Do not display a duplicate `Peak` readout.
 - **Screenshot Export (`exportChartPng`)**:
   - Clicking the screenshot button must automatically copy the generated PNG to the clipboard (`navigator.clipboard.write` with `ClipboardItem` `image/png`) and fall back to downloading the `.png` file only if clipboard write is unsupported or denied.

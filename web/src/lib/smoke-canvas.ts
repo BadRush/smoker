@@ -1,6 +1,5 @@
 import {
   classifySampleSeverity,
-  formatMs,
   resolveGapThresholdSec,
   TRACE_COLORS,
   worseSeverity,
@@ -128,7 +127,6 @@ export function drawSmokeScene({
   yMax,
   warnMs,
   gapThresholdSec,
-  showWarnLabel = true,
   lineWidth = 2,
 }: DrawSmokeSceneOptions): void {
   const ts = series.timestamps;
@@ -234,15 +232,6 @@ export function drawSmokeScene({
       ctx.stroke();
       if (typeof ctx.setLineDash === "function") {
         ctx.setLineDash([]);
-      }
-
-      if (showWarnLabel && height >= 64 && width >= 180) {
-        ctx.font = "600 9px 'JetBrains Mono', ui-monospace, monospace";
-        ctx.fillStyle = "rgba(251, 191, 36, 0.88)";
-        ctx.textAlign = "right";
-        ctx.textBaseline = "alphabetic";
-        const labelY = warnY - 12 >= top ? warnY - 4 : warnY + 10;
-        ctx.fillText(`WARN ${formatMs(effectiveWarn)}`, right - 4, labelY);
       }
       ctx.restore();
     }

@@ -331,14 +331,20 @@ describe("exportSmokeChartPng cross-browser clipboard copy", () => {
     expect(clickSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("renders 6-column range summary (incl. PEAK LOSS) and slices plot/badge/stats to zoomed visibleBounds", async () => {
+  it("renders 6-column range summary without top-right range pill, uses Threshold label, and colors PEAK red vs cyan against threshold", async () => {
     const blobHolder: { cb: ((b: Blob | null) => void) | null } = { cb: null };
     const drawnTexts: string[] = [];
+    const drawnEntries: Array<{ text: string; fillStyle: string }> = [];
     const fakeCtx = {
+      fillStyle: "#000000",
+      strokeStyle: "#000000",
       scale: vi.fn(),
       fillRect: vi.fn(),
       strokeRect: vi.fn(),
-      fillText: vi.fn((text: string) => drawnTexts.push(text)),
+      fillText: vi.fn(function (this: { fillStyle: string }, text: string) {
+        drawnTexts.push(text);
+        drawnEntries.push({ text, fillStyle: String(this.fillStyle) });
+      }),
       measureText: vi.fn(() => ({ width: 48 })),
       save: vi.fn(),
       restore: vi.fn(),
@@ -387,33 +393,39 @@ describe("exportSmokeChartPng cross-browser clipboard copy", () => {
     });
 
     const t0 = 1700000000;
-    const exportPromise = exportSmokeChartPng({
-      series: {
-        probe_id: "p1",
-        probe_name: "Local",
-        location_label: "DC1",
-        timestamps: [t0, t0 + 600, t0 + 1200, t0 + 1800],
-        min_ms: [5, 8, 9, 5],
-        p25_ms: [5, 8, 9, 5],
-        p50_ms: [5.5, 10, 12, 5.5],
-        p75_ms: [6, 11, 13, 6],
-        p95_ms: [6.5, 14, 18, 6.5],
-        max_ms: [7, 15, 20, 7],
-        jitter_ms: [0.1, 1.0, 2.0, 0.1],
-        loss_pct: [0, 20, 50, 0],
-      },
+    const baseSeries = {
+      probe_id: "p1",
+      probe_name: "Local",
+      location_label: "DC1",
+      timestamps: [t0, t0 + 600, t0 + 1200, t0 + 1800],
+      min_ms: [5, 8, 9, 5],
+      p25_ms: [5, 8, 9, 5],
+      p50_ms: [5.5, 10, 12, 5.5],
+      p75_ms: [6, 11, 13, 6],
+      p95_ms: [6.5, 14, 18, 6.5],
+      max_ms: [7, 15, 20, 7],
+      jitter_ms: [0.1, 1.0, 2.0, 0.1],
+      loss_pct: [0, 20, 50, 0],
+    };
+
+    // Case 1: Zoomed slice with PEAK (18.0 ms) > Threshold (10.0 ms) -> PEAK colored red (#fb7185), no 10M ZOOM pill
+    const exportOver = exportSmokeChartPng({
+      series: baseSeries,
       targetName: "CYBER-LAMPUNG CGS",
       targetHost: "172.24.18.26",
       rangeLabel: "3h",
+      warnMs: 10,
       visibleBounds: [t0 + 600, t0 + 1200],
       isZoomed: true,
     });
 
     blobHolder.cb?.(new Blob(["png-bytes"], { type: "image/png" }));
-    expect(await exportPromise).toBe("copied");
+    expect(await exportOver).toBe("copied");
 
-    // 6-column summary headers + zoomed badge + zoomed-only metrics (avg loss 35.0%, peak loss 50.0%, peak 18.0 ms)
-    expect(drawnTexts).toContain("10M ZOOM");
+    expect(drawnTexts).not.toContain("10M ZOOM");
+    expect(drawnTexts).not.toContain("3H");
+    expect(drawnTexts).toContain("Host: 172.24.18.26 · Threshold 10.0 ms");
+    expect(drawnTexts).not.toContain("WARN 10.0 ms");
     expect(drawnTexts).toContain("MIN (Best)");
     expect(drawnTexts).toContain("NORMAL (Avg)");
     expect(drawnTexts).toContain("PEAK (Max)");
@@ -425,5 +437,23 @@ describe("exportSmokeChartPng cross-browser clipboard copy", () => {
     expect(drawnTexts).toContain("18.0 ms");
     expect(drawnTexts).toContain("35.0%");
     expect(drawnTexts).toContain("50.0%");
+    expect(drawnEntries.find((e) => e.text === "18.0 ms")?.fillStyle).toBe("#fb7185");
+
+    // Case 2: Unzoomed with PEAK (18.0 ms) <= Threshold (25.0 ms) -> PEAK colored cyan (#22d3ee), no 3H pill
+    drawnTexts.length = 0;
+    drawnEntries.length = 0;
+    const exportUnder = exportSmokeChartPng({
+      series: baseSeries,
+      targetName: "CYBER-LAMPUNG CGS",
+      targetHost: "172.24.18.26",
+      rangeLabel: "3h",
+      warnMs: 25,
+    });
+    blobHolder.cb?.(new Blob(["png-bytes"], { type: "image/png" }));
+    expect(await exportUnder).toBe("copied");
+
+    expect(drawnTexts).not.toContain("3H");
+    expect(drawnTexts).toContain("Host: 172.24.18.26 · Threshold 25.0 ms");
+    expect(drawnEntries.find((e) => e.text === "18.0 ms")?.fillStyle).toBe("#22d3ee");
   });
 });
