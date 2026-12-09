@@ -386,11 +386,25 @@ update_central() {
     had_legacy_caddy="true"
   fi
 
-  if [[ "$access_mode" == "tunnel" ]] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-cloudflared'; then
+  local gateway_has_public_ports="false"
+  if docker port smoker-gateway 443/tcp >/dev/null 2>&1 || docker port smoker-gateway 80/tcp >/dev/null 2>&1; then
+    gateway_has_public_ports="true"
+  fi
+
+  local db_ingress_mode=""
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-db'; then
+    local pg_db pg_user
+    pg_db="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_DB")"; pg_db="${pg_db:-smoker}"
+    pg_user="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_USER")"; pg_user="${pg_user:-smoker}"
+    db_ingress_mode="$(docker exec smoker-db psql -U "${pg_user}" -d "${pg_db}" -tAc "SELECT ingress_mode FROM ingress_settings WHERE id = 1;" 2>/dev/null | tr -d '[:space:]' || true)"
+  fi
+
+  if [[ "$access_mode" == "tunnel" || "$db_ingress_mode" == "tunnel" ]] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-cloudflared'; then
     profile_args=(--profile tunnel)
   fi
-  if [[ "$access_mode" == "domain" || "$access_mode" == "embedded_tls" || "$access_mode" == "tls" || "$public_ports" == "true" || "$had_legacy_caddy" == "true" ]]; then
+  if [[ "$access_mode" == "domain" || "$access_mode" == "embedded_tls" || "$access_mode" == "tls" || "$public_ports" == "true" || "$had_legacy_caddy" == "true" || "$db_ingress_mode" == "embedded_tls" ]] || [[ "$gateway_has_public_ports" == "true" && -z "$db_ingress_mode" ]]; then
     compose_files+=(-f "${ROOT_DIR}/docker-compose.domain.yml")
+    log_info "Embedded Domain mode detected (using docker-compose.domain.yml for host ports 80/443)."
   fi
 
   local -a build_flags=()
