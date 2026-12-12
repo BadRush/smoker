@@ -49,9 +49,14 @@ const SHORTCUT_SECTIONS: ShortcutSection[] = [
   {
     title: "NOC TV Display (/tv)",
     items: [
+      { keys: ["Ctrl", "Scroll"], description: "Zoom graph cards in/out (1×1 fullscreen to viewport max)" },
+      { keys: ["Ctrl", "0"], description: "Reset graph zoom to Auto Best-Fit" },
+      { keys: ["f"], description: "Toggle Fullscreen / Exit Fullscreen" },
+      { keys: ["p"], description: "Open Quick Preset Switcher (↑ / ↓ + Enter)" },
+      { keys: ["s", ","], description: "Toggle TV Display Settings drawer" },
+      { keys: ["m"], description: "Mute / Unmute outage audio chime" },
       { keys: ["←", "→"], description: "Previous / Next carousel slide" },
       { keys: ["Space"], description: "Play / Pause auto-rotation (Slides mode)" },
-      { keys: ["f"], description: "Toggle Fullscreen" },
       { keys: ["a"], description: "Toggle impaired targets filter (Warn / Alert)" },
       {
         keys: ["1", "–", "9"],

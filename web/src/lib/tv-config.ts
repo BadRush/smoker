@@ -125,6 +125,7 @@ export interface TvWallConfig {
   widthSpec: string;
   rowCardWidth: string;
   chartHeight: number;
+  gridZoom: number;
 }
 
 export interface TargetHealthSummary {
@@ -161,10 +162,28 @@ export interface TvGridLayout {
   horizontalScroll?: boolean;
 }
 
+export interface TvZoomStep {
+  cols: number;
+  rows: number;
+  capacity: number;
+  cardWidth: number;
+  cardHeight: number;
+  panelWidth: number;
+  panelHeight: number;
+  aspectRatio: number;
+}
+
 const VALID_ROTATE = new Set([0, 10, 15, 30, 60]);
 export const MANUAL_CARD_OPTIONS = [4, 6, 8, 9, 12, 16] as const;
 const VALID_CARDS = new Set([0, ...MANUAL_CARD_OPTIONS]);
 const VALID_RANGES = new Set<string>(TV_RANGES);
+
+export function clampGridZoom(raw: unknown): number {
+  if (raw === "" || raw === null || raw === undefined) return 0;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.max(1, Math.min(64, Math.round(n)));
+}
 
 export const DEFAULT_TV_CONFIG: TvWallConfig = {
   orientation: "landscape",
@@ -187,6 +206,7 @@ export const DEFAULT_TV_CONFIG: TvWallConfig = {
   widthSpec: "full",
   rowCardWidth: "auto",
   chartHeight: 0,
+  gridZoom: 0, // 0 = Auto Best Fit
 };
 
 function sanitizeTvWidthSpec(raw: string | null | undefined): string {
@@ -286,6 +306,7 @@ export function sanitizeTvConfig(raw: unknown): TvWallConfig {
     obj.chartHeight,
     DEFAULT_TV_CONFIG.chartHeight
   );
+  const gridZoom = clampGridZoom(obj.gridZoom);
 
   return {
     orientation,
@@ -308,6 +329,7 @@ export function sanitizeTvConfig(raw: unknown): TvWallConfig {
     widthSpec,
     rowCardWidth,
     chartHeight,
+    gridZoom,
   };
 }
 
@@ -445,6 +467,7 @@ export function parseTvConfig(search: string): TvWallConfig {
     params.get("chartH"),
     DEFAULT_TV_CONFIG.chartHeight
   );
+  const gridZoom = clampGridZoom(params.get("gridZoom"));
 
   return {
     orientation,
@@ -467,6 +490,7 @@ export function parseTvConfig(search: string): TvWallConfig {
     widthSpec,
     rowCardWidth,
     chartHeight,
+    gridZoom,
   };
 }
 
@@ -521,6 +545,9 @@ export function serializeTvConfig(cfg: TvWallConfig): string {
   }
   if (cfg.chartHeight > 0) {
     params.set("chartH", String(clampChartHeight(cfg.chartHeight, 0)));
+  }
+  if (cfg.gridZoom > 0) {
+    params.set("gridZoom", String(clampGridZoom(cfg.gridZoom)));
   }
   return params.toString();
 }
@@ -752,6 +779,272 @@ function resolveScrollPanelHeight(
   return Math.max(190, Math.min(310, Math.round(panelWidth / ratio)));
 }
 
+const MIN_PROPORTIONAL_ZOOM_RATIO = 2.0;
+const MAX_PROPORTIONAL_ZOOM_RATIO = 3.25;
+const MIN_READABLE_ZOOM_CARD_W = 280;
+
+export function computeProportionalZoomSteps(input: {
+  width: number;
+  height: number;
+  maxItems?: number;
+  widthSpec?: string;
+  scrollMode?: boolean;
+}): TvZoomStep[] {
+  const baseW = Math.max(320, Math.floor(input.width));
+  const safeH = Math.max(240, Math.floor(input.height));
+  const { isMobilePortrait } = isMobileTvStage(baseW, safeH);
+  const safeW =
+    isMobilePortrait || !input.widthSpec
+      ? baseW
+      : resolveEffectivePixelWidth(input.widthSpec, baseW);
+  const itemLimit =
+    input.maxItems && input.maxItems > 0 ? input.maxItems : undefined;
+
+  if (input.scrollMode) {
+    const rawMaxCols = Math.max(
+      1,
+      Math.floor((safeW + GRID_GAP_PX) / (MIN_READABLE_ZOOM_CARD_W + GRID_GAP_PX))
+    );
+    const maxCols = itemLimit ? Math.min(rawMaxCols, itemLimit) : rawMaxCols;
+    const steps: TvZoomStep[] = [];
+    for (let cols = 1; cols <= Math.max(1, maxCols); cols++) {
+      const cardWidth =
+        cols === 1
+          ? safeW
+          : Math.floor((safeW - GRID_GAP_PX * (cols - 1)) / cols);
+      const panelWidth = Math.max(200, cardWidth - CARD_CHROME_W);
+      const landscapeCapH =
+        cols === 1
+          ? Math.round(panelWidth / MIN_PROPORTIONAL_ZOOM_RATIO)
+          : Math.min(310, Math.round(panelWidth / TARGET_GRAPH_RATIO));
+      const panelHeight = Math.max(
+        MIN_PANEL_H,
+        cols === 1
+          ? Math.min(safeH - CARD_CHROME_H, landscapeCapH)
+          : landscapeCapH
+      );
+      const cardHeight = panelHeight + CARD_CHROME_H;
+      const rows = Math.max(1, Math.ceil((itemLimit ?? cols) / cols));
+      steps.push({
+        cols,
+        rows,
+        capacity: cols,
+        cardWidth,
+        cardHeight,
+        panelWidth,
+        panelHeight,
+        aspectRatio: Number((panelWidth / Math.max(1, panelHeight)).toFixed(2)),
+      });
+    }
+    return steps;
+  }
+
+  const maxCols = Math.max(
+    1,
+    Math.floor((safeW + GRID_GAP_PX) / (MIN_READABLE_ZOOM_CARD_W + GRID_GAP_PX))
+  );
+  const maxRows = Math.max(
+    1,
+    Math.floor((safeH + GRID_GAP_PX) / (MIN_PANEL_H + CARD_CHROME_H + GRID_GAP_PX))
+  );
+
+  interface ScoredStep extends TvZoomStep {
+    score: number;
+  }
+  const candidates: ScoredStep[] = [];
+
+  for (let cols = 1; cols <= maxCols; cols++) {
+    for (let rows = 1; rows <= maxRows; rows++) {
+      const capacity = cols * rows;
+      const cardWidth =
+        cols === 1
+          ? safeW
+          : Math.floor((safeW - GRID_GAP_PX * (cols - 1)) / cols);
+      if (cols > 1 && cardWidth < MIN_READABLE_ZOOM_CARD_W) continue;
+      const panelWidth = Math.max(200, cardWidth - CARD_CHROME_W);
+
+      const maxFitCardH =
+        rows === 1
+          ? safeH
+          : Math.floor((safeH - GRID_GAP_PX * (rows - 1)) / rows);
+      const maxFitPanelH = maxFitCardH - CARD_CHROME_H;
+      if (maxFitPanelH < MIN_PANEL_H) continue;
+
+      // Enforce landscape ~7:3 rectangular plot ratio so cards never stretch vertically
+      const landscapeCapH =
+        cols === 1 && rows === 1
+          ? Math.round(panelWidth / TARGET_GRAPH_RATIO)
+          : Math.round(panelWidth / MIN_PROPORTIONAL_ZOOM_RATIO);
+      const panelHeight = Math.max(
+        MIN_PANEL_H,
+        Math.min(maxFitPanelH, landscapeCapH)
+      );
+      const cardHeight = panelHeight + CARD_CHROME_H;
+      const ratio = panelWidth / Math.max(1, panelHeight);
+      if (
+        ratio < MIN_PROPORTIONAL_ZOOM_RATIO - 0.05 ||
+        ratio > MAX_PROPORTIONAL_ZOOM_RATIO
+      ) {
+        continue;
+      }
+
+      const heightFill =
+        (rows * cardHeight + GRID_GAP_PX * (rows - 1)) / Math.max(1, safeH);
+      const ratioDist = Math.abs(ratio - TARGET_GRAPH_RATIO);
+
+      candidates.push({
+        cols,
+        rows,
+        capacity,
+        cardWidth,
+        cardHeight,
+        panelWidth,
+        panelHeight,
+        aspectRatio: Number(ratio.toFixed(2)),
+        score: heightFill * 2.5 - ratioDist * 1.5,
+      });
+    }
+  }
+
+  if (!candidates.some((c) => c.cols === 1 && c.rows === 1)) {
+    const panelWidth = Math.max(200, safeW - CARD_CHROME_W);
+    const panelHeight = Math.max(
+      MIN_PANEL_H,
+      Math.min(
+        Math.round(panelWidth / TARGET_GRAPH_RATIO),
+        Math.max(MIN_PANEL_H, safeH - CARD_CHROME_H)
+      )
+    );
+    candidates.push({
+      cols: 1,
+      rows: 1,
+      capacity: 1,
+      cardWidth: safeW,
+      cardHeight: panelHeight + CARD_CHROME_H,
+      panelWidth,
+      panelHeight,
+      aspectRatio: Number((panelWidth / Math.max(1, panelHeight)).toFixed(2)),
+      score: 1,
+    });
+  }
+
+  const byCapacity = new Map<number, ScoredStep>();
+  for (const c of candidates) {
+    const prev = byCapacity.get(c.capacity);
+    if (!prev || c.score > prev.score) {
+      byCapacity.set(c.capacity, c);
+    }
+  }
+
+  const sorted: TvZoomStep[] = Array.from(byCapacity.values())
+    .sort((a, b) => a.capacity - b.capacity)
+    .map((s) => ({
+      cols: s.cols,
+      rows: s.rows,
+      capacity: s.capacity,
+      cardWidth: s.cardWidth,
+      cardHeight: s.cardHeight,
+      panelWidth: s.panelWidth,
+      panelHeight: s.panelHeight,
+      aspectRatio: s.aspectRatio,
+    }));
+
+  if (!itemLimit) return sorted;
+  const trimmed: TvZoomStep[] = [];
+  for (const step of sorted) {
+    trimmed.push(step);
+    if (step.capacity >= itemLimit) break;
+  }
+  return trimmed.length > 0 ? trimmed : sorted.slice(0, 1);
+}
+
+export function resolveZoomStepForTarget(
+  gridZoom: number,
+  steps: TvZoomStep[]
+): { step: TvZoomStep; index: number } {
+  if (steps.length === 0) {
+    return {
+      index: 0,
+      step: {
+        cols: 1,
+        rows: 1,
+        capacity: 1,
+        cardWidth: 320,
+        cardHeight: 240,
+        panelWidth: 302,
+        panelHeight: 154,
+        aspectRatio: 1.96,
+      },
+    };
+  }
+  let bestIdx = 0;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < steps.length; i++) {
+    const d = Math.abs(steps[i].capacity - gridZoom);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = i;
+    }
+  }
+  return { step: steps[bestIdx], index: bestIdx };
+}
+
+export function stepProportionalGridZoom(
+  currentGridZoom: number,
+  direction: -1 | 1,
+  input: {
+    width: number;
+    height: number;
+    orientation: TvOrientation;
+    cardsOverride?: number;
+    maxItems?: number;
+    layoutMode?: LayoutPreset;
+    customCols?: number;
+    chartHeight?: number;
+    widthSpec?: string;
+    rowCardWidth?: string;
+    scrollMode?: boolean;
+  }
+): { gridZoom: number; step: TvZoomStep } {
+  const steps = computeProportionalZoomSteps({
+    width: input.width,
+    height: input.height,
+    maxItems: input.maxItems,
+    widthSpec: input.widthSpec,
+    scrollMode: input.scrollMode,
+  });
+
+  let curIdx: number;
+  if (currentGridZoom > 0) {
+    curIdx = resolveZoomStepForTarget(currentGridZoom, steps).index;
+  } else {
+    const autoLayout = computeBestFitGrid({ ...input, gridZoom: 0 });
+    const exactIdx = steps.findIndex(
+      (s) =>
+        s.cols === autoLayout.cols &&
+        (input.scrollMode || s.rows === autoLayout.rows)
+    );
+    if (exactIdx >= 0) {
+      curIdx = exactIdx;
+    } else {
+      const autoCap = input.scrollMode ? autoLayout.cols : autoLayout.cardsPerPage;
+      if (direction < 0) {
+        let smallerIdx = 0;
+        for (let i = 0; i < steps.length; i++) {
+          if (steps[i].capacity < autoCap) smallerIdx = i;
+        }
+        return { gridZoom: steps[smallerIdx].capacity, step: steps[smallerIdx] };
+      }
+      const largerIdx = steps.findIndex((s) => s.capacity > autoCap);
+      const picked = largerIdx >= 0 ? largerIdx : steps.length - 1;
+      return { gridZoom: steps[picked].capacity, step: steps[picked] };
+    }
+  }
+
+  const nextIdx = Math.max(0, Math.min(steps.length - 1, curIdx + direction));
+  return { gridZoom: steps[nextIdx].capacity, step: steps[nextIdx] };
+}
+
 export function computeBestFitGrid(input: {
   width: number;
   height: number;
@@ -764,6 +1057,7 @@ export function computeBestFitGrid(input: {
   widthSpec?: string;
   rowCardWidth?: string;
   scrollMode?: boolean;
+  gridZoom?: number;
 }): TvGridLayout {
   const baseW = Math.max(320, Math.floor(input.width));
   const safeH = Math.max(240, Math.floor(input.height));
@@ -835,6 +1129,28 @@ export function computeBestFitGrid(input: {
       panelWidth,
       panelHeight,
       aspectRatio: Number((panelWidth / Math.max(1, panelHeight)).toFixed(2)),
+    };
+  }
+
+  // Ctrl+Scroll proportional graph zoom override (applies cleanly to both slides and scroll modes)
+  if (input.gridZoom && input.gridZoom > 0) {
+    const steps = computeProportionalZoomSteps({
+      width: baseW,
+      height: safeH,
+      maxItems: itemLimit,
+      widthSpec: input.widthSpec,
+      scrollMode: input.scrollMode,
+    });
+    const { step } = resolveZoomStepForTarget(input.gridZoom, steps);
+    return {
+      cols: step.cols,
+      rows: step.rows,
+      cardsPerPage: input.scrollMode ? step.cols * step.rows : step.capacity,
+      cardWidth: step.cardWidth,
+      cardHeight: step.cardHeight,
+      panelWidth: step.panelWidth,
+      panelHeight: step.panelHeight,
+      aspectRatio: step.aspectRatio,
     };
   }
 
@@ -1250,6 +1566,7 @@ export function partitionTargetsForTv(
         | "probeDisplayMode"
         | "groupByProbe"
         | "spotlightMode"
+        | "gridZoom"
       >
     >,
   effectiveCardsPerPage?: number,
@@ -1384,9 +1701,14 @@ export function partitionTargetsForTv(
             return (b.maxP95Ms ?? 0) - (a.maxP95Ms ?? 0);
           });
 
-  // Regular grid pages follow fixed override or dynamically computed Best Fit size
+  // Regular grid pages follow zoom override, fixed cards override, or dynamically computed Best Fit size
+  const zoomOverride = cfg.gridZoom ?? 0;
   const resolvedCount =
-    cfg.cardsPerPage > 0 ? cfg.cardsPerPage : effectiveCardsPerPage ?? 12;
+    zoomOverride > 0 && effectiveCardsPerPage && effectiveCardsPerPage > 0
+      ? effectiveCardsPerPage
+      : cfg.cardsPerPage > 0
+      ? cfg.cardsPerPage
+      : effectiveCardsPerPage ?? 12;
   const pageSize = Math.max(1, resolvedCount);
   const pages: TargetHealthSummary[][] = [];
   const slides: TvPageSlide[] = [];
@@ -1444,7 +1766,10 @@ export function partitionTargetsForTv(
   let highlightSlideIdx: number | null = null;
   if (highlightItems.length > 0) {
     highlightSlideIdx = slides.length;
-    const spotlightCap = Math.max(4, Math.min(pageSize, 12));
+    const spotlightCap =
+      (cfg.gridZoom ?? 0) > 0 && effectiveCardsPerPage && effectiveCardsPerPage > 0
+        ? Math.max(1, Math.min(pageSize, 12))
+        : Math.max(4, Math.min(pageSize, 12));
     slides.push({
       kind: "highlight",
       label: `SPOTLIGHT (${highlightItems.length})`,

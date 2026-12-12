@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   computeBestFitGrid,
+  computeProportionalZoomSteps,
   formatCustomWindowShort,
   loadTvConfigFromStorage,
   parseCustomWindowFromSearch,
@@ -10,6 +11,7 @@ import {
   saveTvConfigToStorage,
   selectFocalProbeCell,
   serializeTvConfig,
+  stepProportionalGridZoom,
   UNGROUPED_GROUP_TOKEN,
 } from "./tv-config";
 import type { MatrixCell, Target } from "./api";
@@ -93,6 +95,7 @@ describe("tv-config helpers", () => {
       widthSpec: "full",
       rowCardWidth: "auto",
       chartHeight: 0,
+      gridZoom: 0,
     });
 
     const qs = serializeTvConfig(cfg);
@@ -644,5 +647,87 @@ describe("tv-config helpers", () => {
     expect(landscapePhone.cols).toBe(2);
     expect(landscapePhone.panelHeight).toBeGreaterThanOrEqual(144);
     expect(landscapePhone.panelHeight).toBeLessThanOrEqual(172);
+  });
+
+  it("generates proportional landscape zoom steps (1x1 to viewport/target max) and round-trips gridZoom query", () => {
+    const fhdSteps = computeProportionalZoomSteps({
+      width: 1900,
+      height: 988,
+      maxItems: 24,
+      scrollMode: false,
+    });
+    expect(fhdSteps.length).toBeGreaterThanOrEqual(6);
+    expect(fhdSteps[0].cols).toBe(1);
+    expect(fhdSteps[0].rows).toBe(1);
+    expect(fhdSteps[0].capacity).toBe(1);
+    for (const s of fhdSteps) {
+      expect(s.aspectRatio).toBeGreaterThanOrEqual(1.95);
+      expect(s.aspectRatio).toBeLessThanOrEqual(3.25);
+      if (s.cols > 1) {
+        expect(s.cardWidth).toBeGreaterThanOrEqual(280);
+      }
+      expect(s.panelHeight).toBeGreaterThanOrEqual(105);
+    }
+
+    // Stops cleanly once all filtered targets fit on 1 screen
+    const cappedNine = computeProportionalZoomSteps({
+      width: 1900,
+      height: 988,
+      maxItems: 9,
+      scrollMode: false,
+    });
+    expect(cappedNine[cappedNine.length - 1].capacity).toBe(9);
+    expect(cappedNine[cappedNine.length - 1].cols).toBe(3);
+    expect(cappedNine[cappedNine.length - 1].rows).toBe(3);
+
+    // Portrait monitors keep ~7:3 rectangular plot height without stretching vertically
+    const portraitSteps = computeProportionalZoomSteps({
+      width: 1060,
+      height: 1820,
+      maxItems: 12,
+      scrollMode: false,
+    });
+    expect(portraitSteps[0].aspectRatio).toBeGreaterThanOrEqual(1.95);
+
+    // Stepping Zoom In / Out from Auto reaches 1x1 fullscreen
+    const zoomedOutMax = stepProportionalGridZoom(0, 1, {
+      width: 1900,
+      height: 988,
+      orientation: "landscape",
+      maxItems: 9,
+      scrollMode: false,
+    });
+    expect(zoomedOutMax.step.cols).toBeGreaterThanOrEqual(2);
+
+    const singleGrid = computeBestFitGrid({
+      width: 1900,
+      height: 988,
+      orientation: "landscape",
+      maxItems: 9,
+      gridZoom: 1,
+    });
+    expect(singleGrid.cols).toBe(1);
+    expect(singleGrid.rows).toBe(1);
+    expect(singleGrid.cardsPerPage).toBe(1);
+    expect(singleGrid.aspectRatio).toBeCloseTo(2.33, 1);
+
+    // Stepping out increases card density smoothly in scroll mode too
+    const scrollMaxIn = stepProportionalGridZoom(2, -1, {
+      width: 1900,
+      height: 988,
+      orientation: "landscape",
+      maxItems: 9,
+      scrollMode: true,
+    });
+    expect(scrollMaxIn.step.cols).toBe(1);
+    expect(scrollMaxIn.step.aspectRatio).toBeGreaterThanOrEqual(1.95);
+
+    // Query round-trip with ?gridZoom= without colliding with ?zoom=<target>
+    const parsedZoom = parseTvConfig("?zoom=t-1&gridZoom=4&cards=12");
+    expect(parsedZoom.gridZoom).toBe(4);
+    expect(parsedZoom.cardsPerPage).toBe(12);
+    const qs = serializeTvConfig(parsedZoom);
+    expect(qs).toContain("gridZoom=4");
+    expect(qs).not.toMatch(/(?:^|&)zoom=/);
   });
 });

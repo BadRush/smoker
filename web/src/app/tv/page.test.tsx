@@ -125,9 +125,10 @@ describe("NocTvWallboardPage layout controls", () => {
       expect(screen.getAllByTestId("tv-target-card").length).toBeGreaterThan(0);
     });
 
-    // Open Configure TV drawer (Option A: layout controls live inside drawer)
+    // Open Configure TV drawer (4-tab UX: click Layout tab for grid/orientation/size controls)
     expect(screen.queryByTestId("tv-layout-toggle-btn")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Configure TV Display" }));
+    await user.click(screen.getByTestId("tv-drawer-tab-layout"));
 
     // Switch to 1 Col Full -> 1 column & vertical scroll with all 4 targets
     await user.click(screen.getByTestId("tv-drawer-layout-preset-single-col"));
@@ -288,9 +289,10 @@ describe("NocTvWallboardPage layout controls", () => {
     expect(screen.getByTestId("mtr-snapshots-panel")).toBeInTheDocument();
     await user.click(screen.getByTestId("tv-zoom-close-btn"));
 
-    // Toggle to Per-Target compact mode via Configure TV drawer -> collapses to 1 focal card with probe switcher chips
+    // Toggle to Per-Target compact mode via Filters tab in Configure TV drawer
     expect(screen.queryByTestId("tv-probe-mode-btn")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Configure TV Display" }));
+    await user.click(screen.getByTestId("tv-drawer-tab-filters"));
     await user.click(screen.getByTestId("tv-drawer-probemode-per-target"));
     expect(screen.getAllByTestId("tv-target-card")).toHaveLength(1);
     expect(screen.getAllByTestId("tv-probe-chip")).toHaveLength(2);
@@ -372,8 +374,9 @@ describe("NocTvWallboardPage layout controls", () => {
     expect(screen.getByTestId("tv-anomalies-btn")).not.toHaveTextContent(/Filtered/);
     expect(screen.getAllByTestId("tv-target-card")).toHaveLength(3);
 
-    // Open TV Config Drawer -> enable VIP Only spotlight & Auto-Switch
+    // Open TV Config Drawer -> Alerts & Kiosk tab -> enable VIP Only spotlight & Auto-Switch
     await user.click(screen.getByRole("button", { name: "Configure TV Display" }));
+    await user.click(screen.getByTestId("tv-drawer-tab-alerts"));
     expect(screen.getByTestId("tv-drawer-auto-switch")).toBeDisabled();
     await user.click(screen.getByTestId("tv-drawer-spotlight-vip"));
     expect(screen.getByTestId("tv-drawer-auto-switch")).toBeEnabled();
@@ -514,7 +517,9 @@ describe("NocTvWallboardPage layout controls", () => {
     });
     await user.click(screen.getByRole("button", { name: "Configure TV Display" }));
     expect(screen.getByTestId("tv-preset-admin-form")).toBeInTheDocument();
+    await user.click(screen.getByTestId("tv-drawer-tab-alerts"));
     expect(screen.getByTestId("tv-simulate-panel")).toBeInTheDocument();
+    await user.click(screen.getByTestId("tv-drawer-tab-presets"));
 
     await user.type(screen.getByLabelText("New preset name"), "Core Focus");
     await user.click(screen.getByRole("button", { name: "Save" }));
@@ -578,10 +583,15 @@ describe("NocTvWallboardPage layout controls", () => {
       expect(screen.getAllByTestId("tv-target-card")).toHaveLength(4);
     });
 
-    // Clean brand title "SMOKER" (not "SMOKER TV DISPLAY")
+    // Clean brand title "SMOKER" without LIVE badge or right-hand footer layout summary
     const heading = screen.getByRole("heading", { level: 1 });
     expect(heading).toHaveTextContent("SMOKER");
     expect(heading.textContent?.trim()).toBe("SMOKER");
+    expect(screen.queryByText("LIVE")).not.toBeInTheDocument();
+    expect(screen.queryByText("SYNC")).not.toBeInTheDocument();
+    const legendBar = screen.getByTestId("tv-legend-bar");
+    expect(legendBar).not.toHaveTextContent(/Probes\s+\d+\/\d+/i);
+    expect(legendBar).not.toHaveTextContent(/Fixed\s+\d+×\d+/i);
 
     // Option A: removed noisy elements including Quick Layout icon, Per-Probe, Chime, Landscape badge
     expect(screen.queryByText(/Landscape 16:9/i)).not.toBeInTheDocument();
@@ -916,5 +926,167 @@ describe("NocTvWallboardPage layout controls", () => {
       Object.defineProperty(window, "innerWidth", { value: origW, configurable: true, writable: true });
       Object.defineProperty(window, "innerHeight", { value: origH, configurable: true, writable: true });
     }
+  });
+
+  it("supports Ctrl+Scroll graph zoom inside the /tv graph stage from 1x1 fullscreen to viewport max and resets on Ctrl+0", async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/tv?cards=4");
+    render(<NocTvWallboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("tv-target-card")).toHaveLength(4);
+    });
+
+    const mainStage = screen.getByRole("main");
+
+    // Plain wheel scroll without Ctrl must NOT trigger grid zoom or block default scroll
+    const plainWheel = new WheelEvent("wheel", {
+      deltaY: -120,
+      ctrlKey: false,
+      bubbles: true,
+      cancelable: true,
+    });
+    mainStage.dispatchEvent(plainWheel);
+    expect(plainWheel.defaultPrevented).toBe(false);
+    expect(screen.queryByTestId("tv-zoom-hud")).not.toBeInTheDocument();
+
+    // Ctrl + Scroll Up (zoom in) intercepts browser page zoom and enlarges graphs down to 1x1 fullscreen
+    for (let i = 0; i < 4; i++) {
+      const ctrlZoomIn = new WheelEvent("wheel", {
+        deltaY: -120,
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      mainStage.dispatchEvent(ctrlZoomIn);
+      expect(ctrlZoomIn.defaultPrevented).toBe(true);
+    }
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("tv-target-card")).toHaveLength(1);
+    });
+    const gridAfterIn = screen.getByTestId("tv-cards-grid");
+    expect(gridAfterIn).toHaveAttribute("data-cols", "1");
+    expect(gridAfterIn).toHaveAttribute("data-rows", "1");
+    expect(screen.getByTestId("tv-zoom-hud")).toHaveTextContent(/Zoom 1×1/i);
+    expect(window.location.search).toContain("gridZoom=1");
+
+    // Ctrl + Scroll Down steps back out to fit multiple proportional cards
+    const ctrlZoomOut = new WheelEvent("wheel", {
+      deltaY: 120,
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    mainStage.dispatchEvent(ctrlZoomOut);
+    expect(ctrlZoomOut.defaultPrevented).toBe(true);
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("tv-target-card").length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Ctrl+0 resets zoom cleanly back to Auto Best-Fit
+    fireEvent.keyDown(window, { key: "0", ctrlKey: true });
+    await waitFor(() => {
+      expect(window.location.search).not.toContain("gridZoom=");
+      expect(screen.getByTestId("tv-zoom-hud")).toHaveTextContent(/Auto Best-Fit/i);
+    });
+  });
+
+  it("swaps Fullscreen/Exit-Fullscreen icon cleanly, supports P quick preset switcher (arrows + Enter), S/comma settings toggle, M chime mute, and Reset All", async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/tv");
+
+    const origFetch = globalThis.fetch;
+    let fsEl: Element | null = null;
+    Object.defineProperty(document, "fullscreenElement", {
+      get: () => fsEl,
+      configurable: true,
+    });
+    const reqFs = vi.fn().mockImplementation(async () => {
+      fsEl = document.documentElement;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    });
+    const exitFs = vi.fn().mockImplementation(async () => {
+      fsEl = null;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    });
+    document.documentElement.requestFullscreen = reqFs;
+    document.exitFullscreen = exitFs;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/tv/presets")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "p-1",
+                name: "NOC Main",
+                slug: "noc-main",
+                is_default: true,
+                config: { orientation: "landscape", range: "3h", rotateSec: 0, cardsPerPage: 4 },
+              },
+              {
+                id: "p-2",
+                name: "24h Deep Wall",
+                slug: "deep-24h",
+                is_default: false,
+                config: { orientation: "landscape", range: "24h", rotateSec: 15, cardsPerPage: 9 },
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        return origFetch(input);
+      })
+    );
+
+    const user = userEvent.setup();
+    render(<NocTvWallboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("tv-header-preset-select")).toBeInTheDocument();
+    });
+
+    // 1. Fullscreen toggle via header button + 'f' shortcut swaps aria-label & title
+    const fsBtn = screen.getByTestId("tv-fullscreen-btn");
+    expect(fsBtn).toHaveAttribute("aria-label", "Enter fullscreen");
+    await user.click(fsBtn);
+    expect(reqFs).toHaveBeenCalledTimes(1);
+    expect(fsBtn).toHaveAttribute("aria-label", "Exit fullscreen");
+    expect(fsBtn).toHaveAttribute("title", "Exit Fullscreen (F)");
+
+    await user.keyboard("f");
+    expect(exitFs).toHaveBeenCalledTimes(1);
+    expect(fsBtn).toHaveAttribute("aria-label", "Enter fullscreen");
+
+    // 2. 'p' opens Quick Preset Switcher -> ArrowDown + Enter selects 2nd preset
+    await user.keyboard("p");
+    expect(await screen.findByTestId("tv-preset-palette")).toBeInTheDocument();
+    await user.keyboard("{ArrowDown}{Enter}");
+    await waitFor(() => {
+      expect(screen.queryByTestId("tv-preset-palette")).not.toBeInTheDocument();
+      expect(window.location.search).toBe("?preset=deep-24h");
+      expect(screen.getByTestId("tv-zoom-hud")).toHaveTextContent(/Preset:\s*24h Deep Wall/i);
+    });
+
+    // 3. 'm' toggles audio chime mute with HUD feedback
+    await user.keyboard("m");
+    expect(screen.getByTestId("tv-zoom-hud")).toHaveTextContent(/Audio chime:\s*On/i);
+
+    // 4. 's' toggles 4-tab Display Configuration drawer, and Reset All restores defaults
+    await user.keyboard("s");
+    expect(await screen.findByRole("dialog", { name: "TV Display Configuration" })).toBeInTheDocument();
+    expect(screen.getByTestId("tv-drawer-tab-presets")).toBeInTheDocument();
+    expect(screen.getByTestId("tv-drawer-tab-layout")).toBeInTheDocument();
+    expect(screen.getByTestId("tv-drawer-tab-filters")).toBeInTheDocument();
+    expect(screen.getByTestId("tv-drawer-tab-alerts")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("tv-drawer-reset-all-btn"));
+    expect(window.location.search).toBe("");
+    await user.keyboard("s");
+    expect(screen.queryByRole("dialog", { name: "TV Display Configuration" })).not.toBeInTheDocument();
   });
 });

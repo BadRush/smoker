@@ -8,6 +8,7 @@
 .probe.*.env
 .probe.*.env.bak*
 deploy/nginx/generated-*.conf
+docker-compose.override.yml
 
 # Databases & Probe Local Buffer
 *.db

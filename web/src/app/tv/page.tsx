@@ -14,6 +14,7 @@ import {
   KeyRound,
   Lock,
   Maximize2,
+  Minimize2,
   Pause,
   Pin,
   Play,
@@ -77,6 +78,7 @@ import {
 } from "@/lib/smoke-math";
 import {
   computeBestFitGrid,
+  computeProportionalZoomSteps,
   DEFAULT_TV_CONFIG,
   formatCustomWindowShort,
   groupSummariesByProbe,
@@ -86,10 +88,12 @@ import {
   parseTvConfig,
   partitionTargetsForTv,
   resolveTvFlowMode,
+  resolveZoomStepForTarget,
   sanitizeTvConfig,
   saveTvConfigToStorage,
   selectFocalProbeCell,
   serializeTvConfig,
+  stepProportionalGridZoom,
   TV_RANGES,
   UNGROUPED_GROUP_TOKEN,
   type CustomTimeWindow,
@@ -479,6 +483,10 @@ export default function NocTvWallboardPage() {
   const [countdown, setCountdown] = useState(DEFAULT_TV_CONFIG.rotateSec);
   const [paused, setPaused] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<"presets" | "layout" | "filters" | "alerts">("presets");
+  const [showPresetPalette, setShowPresetPalette] = useState(false);
+  const [paletteIdx, setPaletteIdx] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [copied, setCopied] = useState(false);
   const [clockText, setClockText] = useState<string>("");
@@ -508,9 +516,13 @@ export default function NocTvWallboardPage() {
     width: 1900,
     height: 988,
   });
+  const [zoomHudLabel, setZoomHudLabel] = useState<string | null>(null);
 
   const mainRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const wheelAccumRef = useRef<number>(0);
+  const gridZoomRef = useRef<number>(cfg.gridZoom);
+  const zoomHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevImpairedIdsRef = useRef<Set<string>>(new Set());
   const prevCriticalIdsRef = useRef<Set<string>>(new Set());
   const hasSeededImpairedRef = useRef<boolean>(false);
@@ -902,7 +914,7 @@ export default function NocTvWallboardPage() {
     [loadTvMatrix]
   );
 
-  const wsState = useLiveSocket(["matrix"], handleLiveEvent, {
+  useLiveSocket(["matrix"], handleLiveEvent, {
     scope: "tv",
     kioskKey: kioskKey || undefined,
   });
@@ -996,6 +1008,7 @@ export default function NocTvWallboardPage() {
         widthSpec: cfg.widthSpec,
         rowCardWidth: cfg.rowCardWidth,
         scrollMode: effectiveFlow === "scroll",
+        gridZoom: cfg.gridZoom,
         maxItems:
           prePartitioned.totalFiltered > 0
             ? prePartitioned.totalFiltered
@@ -1011,6 +1024,7 @@ export default function NocTvWallboardPage() {
       cfg.chartHeight,
       cfg.widthSpec,
       cfg.rowCardWidth,
+      cfg.gridZoom,
       effectiveFlow,
       prePartitioned.totalFiltered,
     ]
@@ -1336,25 +1350,238 @@ export default function NocTvWallboardPage() {
     return () => clearInterval(timer);
   }, [cfg.rotateSec, paused, zoomTargetId, totalSlides]);
 
+  const flashZoomHud = useCallback((label: string) => {
+    setZoomHudLabel(label);
+    if (zoomHudTimerRef.current) {
+      clearTimeout(zoomHudTimerRef.current);
+    }
+    zoomHudTimerRef.current = setTimeout(() => {
+      setZoomHudLabel(null);
+    }, 1500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (zoomHudTimerRef.current) {
+        clearTimeout(zoomHudTimerRef.current);
+      }
+    };
+  }, []);
+
+  const zoomSteps = useMemo(() => {
+    const isHighlightSlide = activeSlide.kind === "highlight";
+    const maxItems = isHighlightSlide
+      ? Math.max(1, partitioned.highlightItems.length)
+      : prePartitioned.totalFiltered > 0
+      ? prePartitioned.totalFiltered
+      : undefined;
+    const h = isHighlightSlide ? Math.max(260, stageBox.height - 42) : stageBox.height;
+    return computeProportionalZoomSteps({
+      width: stageBox.width,
+      height: h,
+      maxItems,
+      widthSpec: cfg.widthSpec,
+      scrollMode: effectiveFlow === "scroll",
+    });
+  }, [
+    activeSlide.kind,
+    partitioned.highlightItems.length,
+    prePartitioned.totalFiltered,
+    stageBox.width,
+    stageBox.height,
+    cfg.widthSpec,
+    effectiveFlow,
+  ]);
+
+  const activeZoomStepInfo = useMemo(() => {
+    if (cfg.gridZoom <= 0) return null;
+    return resolveZoomStepForTarget(cfg.gridZoom, zoomSteps);
+  }, [cfg.gridZoom, zoomSteps]);
+
+  useEffect(() => {
+    gridZoomRef.current = cfg.gridZoom;
+  }, [cfg.gridZoom]);
+
+  const handleStepGridZoom = useCallback(
+    (dir: -1 | 1) => {
+      const isHighlightSlide = activeSlide.kind === "highlight";
+      const maxItems = isHighlightSlide
+        ? Math.max(1, partitioned.highlightItems.length)
+        : prePartitioned.totalFiltered > 0
+        ? prePartitioned.totalFiltered
+        : undefined;
+      const h = isHighlightSlide ? Math.max(260, stageBox.height - 42) : stageBox.height;
+      const { gridZoom, step } = stepProportionalGridZoom(gridZoomRef.current, dir, {
+        width: stageBox.width,
+        height: h,
+        orientation: cfg.orientation,
+        cardsOverride: cfg.cardsPerPage > 0 ? cfg.cardsPerPage : undefined,
+        layoutMode: cfg.layoutMode,
+        customCols: cfg.customCols,
+        chartHeight: cfg.chartHeight,
+        widthSpec: cfg.widthSpec,
+        rowCardWidth: cfg.rowCardWidth,
+        scrollMode: effectiveFlow === "scroll",
+        maxItems,
+      });
+      gridZoomRef.current = gridZoom;
+      updateConfig((prev) => ({ ...prev, gridZoom }));
+      flashZoomHud(
+        effectiveFlow === "scroll"
+          ? `Zoom ${step.cols} col (${step.aspectRatio}:1)`
+          : `Zoom ${step.cols}×${step.rows} (${step.capacity}/screen)`
+      );
+    },
+    [
+      activeSlide.kind,
+      partitioned.highlightItems.length,
+      prePartitioned.totalFiltered,
+      stageBox.width,
+      stageBox.height,
+      cfg.orientation,
+      cfg.cardsPerPage,
+      cfg.layoutMode,
+      cfg.customCols,
+      cfg.chartHeight,
+      cfg.widthSpec,
+      cfg.rowCardWidth,
+      effectiveFlow,
+      updateConfig,
+      flashZoomHud,
+    ]
+  );
+
+  const handleResetGridZoom = useCallback(() => {
+    gridZoomRef.current = 0;
+    updateConfig((prev) => (prev.gridZoom === 0 ? prev : { ...prev, gridZoom: 0 }));
+    flashZoomHud("Zoom: Auto Best-Fit");
+  }, [updateConfig, flashZoomHud]);
+
+  // Intercept Ctrl+Scroll / trackpad pinch inside the graph stage ONLY (never zoom browser page)
+  useEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (authGateRequired || zoomTargetId !== null || showDrawer || showShortcuts) {
+        return;
+      }
+      e.preventDefault();
+      if (isMobile) return;
+      wheelAccumRef.current += e.deltaY;
+      if (Math.abs(wheelAccumRef.current) < 35) return;
+      const dir: -1 | 1 = wheelAccumRef.current < 0 ? -1 : 1;
+      wheelAccumRef.current = 0;
+      handleStepGridZoom(dir);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, [
+    authGateRequired,
+    zoomTargetId,
+    showDrawer,
+    showShortcuts,
+    isMobile,
+    handleStepGridZoom,
+  ]);
+
   const handleToggleFullscreen = useCallback(() => {
     if (typeof document === "undefined") return;
     if (!document.fullscreenElement) {
-      void document.documentElement.requestFullscreen?.();
+      const p = document.documentElement.requestFullscreen?.();
+      if (p && typeof p.catch === "function") {
+        void p.catch(() => {});
+      }
     } else {
-      void document.exitFullscreen?.();
+      const p = document.exitFullscreen?.();
+      if (p && typeof p.catch === "function") {
+        void p.catch(() => {});
+      }
     }
   }, []);
 
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const syncFullscreen = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    syncFullscreen();
+    document.addEventListener("fullscreenchange", syncFullscreen);
+    return () => {
+      document.removeEventListener("fullscreenchange", syncFullscreen);
+    };
+  }, []);
+
+  const openPresetPalette = useCallback(() => {
+    setShowDrawer(false);
+    const activeIdx = activePresetSlug
+      ? presets.findIndex((p) => p.slug === activePresetSlug)
+      : 0;
+    setPaletteIdx(activeIdx >= 0 ? activeIdx : 0);
+    setShowPresetPalette(true);
+  }, [activePresetSlug, presets]);
+
+  const handleResetAllDisplayConfig = useCallback(() => {
+    customWindowRef.current = null;
+    setCustomWindow(null);
+    setSearchQuery("");
+    setImpairedOnly(false);
+    setActivePresetSlug(null);
+    gridZoomRef.current = 0;
+    const resetCfg = { ...DEFAULT_TV_CONFIG };
+    setCfg(resetCfg);
+    setCountdown(resetCfg.rotateSec);
+    setPageIdx(0);
+    flashZoomHud("Display settings reset");
+    if (typeof window !== "undefined") {
+      saveTvConfigToStorage(resetCfg);
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+  }, [flashZoomHud]);
+
   // NOC TV keyboard shortcuts:
   // Ctrl+F / "/" -> search, Smart 2-step Esc, "?" -> cheatsheet,
-  // ←/→ -> prev/next slide, Space -> play/pause (slides mode), f -> fullscreen,
-  // a -> toggle impaired filter, 1-7 -> switch graph time range.
+  // p -> preset switcher (arrows + Enter), s/"," -> settings drawer, m -> chime mute,
+  // ←/→ -> prev/next slide, Space -> play/pause (slides mode), f -> fullscreen/exit,
+  // a -> toggle impaired filter, 1-9 -> switch graph time range, Ctrl+Scroll/Ctrl+0 -> graph zoom.
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
       const inInput = isEditableTarget(e.target);
       const hasModifier = e.ctrlKey || e.metaKey || e.altKey;
       const isCtrlF = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f";
+      const lower = e.key.toLowerCase();
+
+      if (showPresetPalette) {
+        if (e.key === "Escape" || (!hasModifier && lower === "p")) {
+          e.preventDefault();
+          setShowPresetPalette(false);
+          return;
+        }
+        if (e.key === "ArrowDown" && presets.length > 0) {
+          e.preventDefault();
+          setPaletteIdx((prev) => (prev + 1) % presets.length);
+          return;
+        }
+        if (e.key === "ArrowUp" && presets.length > 0) {
+          e.preventDefault();
+          setPaletteIdx((prev) => (prev - 1 + presets.length) % presets.length);
+          return;
+        }
+        if (e.key === "Enter" && presets.length > 0) {
+          e.preventDefault();
+          const chosen = presets[paletteIdx] ?? presets[0];
+          if (chosen) {
+            applyTvPreset(chosen);
+            setShowPresetPalette(false);
+            flashZoomHud(`Preset: ${chosen.name}`);
+          }
+          return;
+        }
+        return;
+      }
 
       if (e.key === "Escape") {
         if (zoomTargetId !== null || showShortcuts) return;
@@ -1386,7 +1613,25 @@ export default function NocTvWallboardPage() {
         return;
       }
 
+      if (
+        !inInput &&
+        !hasModifier &&
+        !showShortcuts &&
+        zoomTargetId === null &&
+        (lower === "s" || e.key === ",")
+      ) {
+        e.preventDefault();
+        setShowDrawer((prev) => !prev);
+        return;
+      }
+
       if (showDrawer || showShortcuts || zoomTargetId !== null) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key === "0" && !inInput) {
+        e.preventDefault();
+        handleResetGridZoom();
+        return;
+      }
 
       if (isCtrlF || (e.key === "/" && !inInput && !hasModifier)) {
         e.preventDefault();
@@ -1407,6 +1652,22 @@ export default function NocTvWallboardPage() {
       }
 
       if (inInput || hasModifier) return;
+
+      if (lower === "p") {
+        e.preventDefault();
+        openPresetPalette();
+        return;
+      }
+
+      if (lower === "m") {
+        e.preventDefault();
+        updateConfig((prev) => {
+          const nextSound = !prev.sound;
+          flashZoomHud(nextSound ? "Audio chime: On" : "Audio chime: Muted");
+          return { ...prev, sound: nextSound };
+        }, false);
+        return;
+      }
 
       if (e.key === "ArrowRight" && totalSlides > 1) {
         e.preventDefault();
@@ -1433,7 +1694,6 @@ export default function NocTvWallboardPage() {
         return;
       }
 
-      const lower = e.key.toLowerCase();
       if (lower === "f") {
         e.preventDefault();
         handleToggleFullscreen();
@@ -1462,6 +1722,9 @@ export default function NocTvWallboardPage() {
     showSearch,
     searchQuery,
     showDrawer,
+    showPresetPalette,
+    presets,
+    paletteIdx,
     showShortcuts,
     totalSlides,
     effectiveFlow,
@@ -1469,8 +1732,12 @@ export default function NocTvWallboardPage() {
     partitioned.pinnedAlerts.length,
     impairedOnly,
     updateConfig,
+    applyTvPreset,
+    openPresetPalette,
+    flashZoomHud,
     handleSelectPresetRange,
     handleToggleFullscreen,
+    handleResetGridZoom,
   ]);
 
   const kpis = useMemo(() => {
@@ -1607,6 +1874,7 @@ export default function NocTvWallboardPage() {
         widthSpec: cfg.widthSpec,
         rowCardWidth: cfg.rowCardWidth,
         scrollMode: effectiveFlow === "scroll",
+        gridZoom: cfg.gridZoom,
         maxItems: Math.max(1, activeSlide.items.length),
       }),
     [
@@ -1619,13 +1887,11 @@ export default function NocTvWallboardPage() {
       cfg.chartHeight,
       cfg.widthSpec,
       cfg.rowCardWidth,
+      cfg.gridZoom,
       effectiveFlow,
       activeSlide.items.length,
     ]
   );
-
-  const activeLayout =
-    activeSlide.kind === "highlight" ? spotlightLayout : gridLayout;
 
   const hasCriticalImpaired = useMemo(
     () =>
@@ -1677,7 +1943,7 @@ export default function NocTvWallboardPage() {
             </h1>
           </div>
 
-          {customWindow ? (
+          {customWindow && (
             <button
               type="button"
               data-testid="tv-historical-badge"
@@ -1688,21 +1954,6 @@ export default function NocTvWallboardPage() {
               <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
               HISTORICAL
             </button>
-          ) : (
-            <span
-              className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] xl:text-[11px] font-mono uppercase whitespace-nowrap ${
-                wsState === "connected"
-                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                  : "border-amber-500/40 bg-amber-500/15 text-amber-300"
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  wsState === "connected" ? "bg-emerald-400" : "bg-amber-400"
-                }`}
-              />
-              {wsState === "connected" ? "LIVE" : "SYNC"}
-            </span>
           )}
 
           <span className="hidden xl:block h-4 w-px bg-border shrink-0" aria-hidden="true" />
@@ -1948,19 +2199,29 @@ export default function NocTvWallboardPage() {
 
             <button
               type="button"
+              data-testid="tv-fullscreen-btn"
               onClick={handleToggleFullscreen}
-              aria-label="Toggle fullscreen"
-              title="Toggle Fullscreen"
-              className="hidden sm:inline-flex h-full items-center justify-center border-l border-border px-2 text-zinc-300 hover:bg-white/5 hover:text-white transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400"
+              aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+              aria-pressed={isFullscreen}
+              title={isFullscreen ? "Exit Fullscreen (F)" : "Enter Fullscreen (F)"}
+              className={`hidden sm:inline-flex h-full items-center justify-center border-l border-border px-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400 ${
+                isFullscreen
+                  ? "bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                  : "text-zinc-300 hover:bg-white/5 hover:text-white"
+              }`}
             >
-              <Maximize2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {isFullscreen ? (
+                <Minimize2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
             </button>
 
             <button
               type="button"
               onClick={() => setShowDrawer(true)}
               aria-label="Configure TV Display"
-              title="Configure TV Display (Presets, Layout, Columns, Probes, Audio Chime)"
+              title="Configure TV Display (S)"
               className="inline-flex h-full items-center justify-center border-l border-border px-2 text-zinc-200 hover:bg-white/5 hover:text-emerald-300 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400"
             >
               <Settings2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -2325,7 +2586,11 @@ export default function NocTvWallboardPage() {
               className={
                 spotlightLayout.horizontalScroll
                   ? "flex flex-nowrap flex-1 min-h-0 items-start gap-2.5 overflow-x-auto pb-2"
-                  : `grid content-start items-start gap-2.5 ${
+                  : `grid items-start gap-2.5 ${
+                      cfg.gridZoom > 0 && spotlightLayout.rows === 1 && effectiveFlow !== "scroll"
+                        ? "content-center"
+                        : "content-start"
+                    } ${
                       effectiveFlow === "scroll" ? "" : "flex-1 min-h-0 overflow-hidden"
                     }`
               }
@@ -2537,7 +2802,11 @@ export default function NocTvWallboardPage() {
                   ? "flex flex-nowrap flex-1 min-h-0 items-start gap-2.5 overflow-x-auto pb-2"
                   : effectiveFlow === "scroll"
                   ? "grid content-start items-start gap-2.5"
-                  : "grid flex-1 min-h-0 content-start items-start gap-2.5 overflow-hidden"
+                  : `grid flex-1 min-h-0 items-start gap-2.5 overflow-hidden ${
+                      cfg.gridZoom > 0 && gridLayout.rows === 1
+                        ? "content-center"
+                        : "content-start"
+                    }`
               }
             >
               {gridItems.map((item) => (
@@ -2567,10 +2836,21 @@ export default function NocTvWallboardPage() {
         )}
       </main>
 
+      {zoomHudLabel && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="tv-zoom-hud"
+          className="pointer-events-none fixed bottom-8 right-4 z-30 rounded-lg border border-cyan-500/50 bg-surface/95 px-3 py-1.5 font-mono text-xs text-cyan-200 shadow-lg"
+        >
+          {zoomHudLabel}
+        </div>
+      )}
+
       {/* Compact Friendly Telemetry Legend Strip */}
       <footer
         data-testid="tv-legend-bar"
-        className="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-border/60 bg-surface/70 px-3 xl:px-4 text-[10px] font-mono text-zinc-400"
+        className="flex h-6 shrink-0 items-center gap-2 border-t border-border/60 bg-surface/70 px-3 xl:px-4 text-[10px] font-mono text-zinc-400"
       >
         <div className="flex items-center gap-3 overflow-x-auto whitespace-nowrap min-w-0">
           <span>
@@ -2589,18 +2869,6 @@ export default function NocTvWallboardPage() {
             <strong className="text-rose-400">LOSS</strong> % drop
           </span>
         </div>
-        <span className="hidden sm:inline shrink-0 text-zinc-400">
-          {cfg.cardsPerPage === 0 || effectiveFlow === "scroll"
-            ? `${cfg.layoutMode === "auto" ? "Auto" : cfg.layoutMode} ${activeLayout.cols}×${activeLayout.rows} (${activeLayout.aspectRatio}:1)`
-            : `Fixed ${activeLayout.cols}×${activeLayout.rows} (${activeLayout.aspectRatio}:1)`}{" "}
-          · {effectiveFlow}
-          {cfg.widthSpec !== "full" ? ` · ${cfg.widthSpec}` : ""} ·{" "}
-          {customWindow
-            ? formatCustomWindowShort(customWindow.fromSec, customWindow.toSec)
-            : cfg.range}{" "}
-          ·{" "}
-          {partitionSummary(kpis.probesOnline, kpis.totalProbes, data?.active_incidents ?? 0)}
-        </span>
       </footer>
 
       {/* Interactive Target Zoom & Multi-Probe Inspector Modal */}
@@ -2624,18 +2892,142 @@ export default function NocTvWallboardPage() {
         );
       })()}
 
-      {/* TV Configuration Drawer Modal */}
-      {showDrawer && (
+      {/* Quick Preset Switcher Modal (Shortcut: P + Arrows + Enter) */}
+      {showPresetPalette && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Switch TV Display Preset"
+          data-testid="tv-preset-palette"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowPresetPalette(false);
+          }}
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 pt-20 p-4"
+        >
+          <div className="w-full max-w-md rounded-xl border border-border bg-surface shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <Bookmark className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-100">
+                  Switch TV Display Preset
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close preset switcher"
+                onClick={() => setShowPresetPalette(false)}
+                className="rounded p-1 text-zinc-400 hover:text-zinc-100"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {presets.length === 0 ? (
+              <div className="p-5 text-center space-y-3">
+                <p className="text-xs text-zinc-400">
+                  No saved TV display presets yet.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPresetPalette(false);
+                    setDrawerTab("presets");
+                    setShowDrawer(true);
+                  }}
+                  className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25"
+                >
+                  Open Presets Settings
+                </button>
+              </div>
+            ) : (
+              <>
+                <div role="listbox" aria-label="Saved TV presets" className="max-h-72 overflow-y-auto p-2 space-y-1">
+                  {presets.map((p, idx) => {
+                    const isHighlighted = idx === paletteIdx;
+                    const isActive = activePresetSlug === p.slug;
+                    const pCfg = sanitizeTvConfig(p.config);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isHighlighted}
+                        data-testid={`tv-palette-item-${p.slug}`}
+                        onMouseEnter={() => setPaletteIdx(idx)}
+                        onClick={() => {
+                          applyTvPreset(p);
+                          setShowPresetPalette(false);
+                          flashZoomHud(`Preset: ${p.name}`);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors ${
+                          isHighlighted
+                            ? "border-emerald-500/60 bg-emerald-500/15 text-zinc-100"
+                            : "border-transparent bg-canvas/70 text-zinc-300 hover:bg-elevated"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            {p.is_default && (
+                              <Star
+                                className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400"
+                                aria-label="Default preset"
+                              />
+                            )}
+                            <span className="truncate text-xs font-semibold">
+                              {p.name}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 font-mono text-[10px] text-zinc-400">
+                            {pCfg.orientation} · {pCfg.range} ·{" "}
+                            {pCfg.rotateSec === 0 ? "Static" : `${pCfg.rotateSec}s`}
+                          </div>
+                        </div>
+                        <span
+                          className={`shrink-0 font-mono text-[10px] ${
+                            isActive ? "text-emerald-400 font-semibold" : "text-zinc-500"
+                          }`}
+                        >
+                          {isActive ? "ACTIVE" : isHighlighted ? "ENTER" : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center justify-between border-t border-border/80 bg-canvas/70 px-4 py-1.5 font-mono text-[10px] text-zinc-400">
+                  <span>↑ / ↓ Navigate</span>
+                  <span>Enter Apply · Esc Close</span>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TV Configuration Drawer Modal (4-Tab Categorized UX) */}
+      {showDrawer && (() => {
+        const activeFilterCount =
+          cfg.protocols.length +
+          (cfg.ipVersion !== "all" ? 1 : 0) +
+          (cfg.splitByProtocol ? 1 : 0) +
+          cfg.probes.length +
+          cfg.groups.length +
+          (cfg.probeDisplayMode === "per-target" ? 1 : 0) +
+          (cfg.groupByProbe ? 1 : 0);
+
+        return (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="tv-config-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowDrawer(false);
+          }}
           className="fixed inset-0 z-50 flex justify-end bg-black/75"
         >
           <div className="flex h-full max-h-screen w-full max-w-md flex-col border-l border-border bg-surface overflow-hidden">
             {/* Fixed Header */}
-            <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3.5">
-              <h2 id="tv-config-title" className="text-base font-bold text-zinc-100">
+            <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3">
+              <h2 id="tv-config-title" className="text-sm font-bold tracking-wide text-zinc-100">
                 TV Display Configuration
               </h2>
               <button
@@ -2648,8 +3040,50 @@ export default function NocTvWallboardPage() {
               </button>
             </div>
 
-            {/* Independently Scrollable Body */}
-            <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
+            {/* 4-Tab Navigation Bar */}
+            <div
+              role="tablist"
+              aria-label="TV Display configuration sections"
+              className="grid shrink-0 grid-cols-4 gap-1 border-b border-border bg-canvas/80 px-3 py-2"
+            >
+              {(
+                [
+                  { id: "presets", label: "Presets" },
+                  { id: "layout", label: "Layout" },
+                  { id: "filters", label: "Filters" },
+                  { id: "alerts", label: "Alerts & Kiosk" },
+                ] as const
+              ).map((tab) => {
+                const isSelected = drawerTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    data-testid={`tv-drawer-tab-${tab.id}`}
+                    onClick={() => setDrawerTab(tab.id)}
+                    className={`flex items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                      isSelected
+                        ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                        : "border-transparent text-zinc-400 hover:bg-elevated hover:text-zinc-200"
+                    }`}
+                  >
+                    <span className="truncate">{tab.label}</span>
+                    {tab.id === "filters" && activeFilterCount > 0 && (
+                      <span className="rounded-full bg-cyan-500 px-1.5 py-0 text-[9px] font-mono font-bold text-zinc-950">
+                        {activeFilterCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Concise Tab Body */}
+            <div role="tabpanel" className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              {drawerTab === "presets" && (
+              <>
               {/* Saved 1-Click TV Display Presets */}
               <div
                 data-testid="tv-presets-section"
@@ -2802,7 +3236,11 @@ export default function NocTvWallboardPage() {
                   </p>
                 )}
               </div>
+              </>
+              )}
 
+              {drawerTab === "layout" && (
+              <>
               {/* Graph Time Range */}
               <div>
                 <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-300">
@@ -2870,6 +3308,7 @@ export default function NocTvWallboardPage() {
                       ...prev,
                       layoutMode,
                       customCols: cols !== undefined ? cols : prev.customCols,
+                      gridZoom: 0,
                     }))
                   }
                 />
@@ -2952,6 +3391,7 @@ export default function NocTvWallboardPage() {
                       widthSpec: DEFAULT_TV_CONFIG.widthSpec,
                       rowCardWidth: DEFAULT_TV_CONFIG.rowCardWidth,
                       chartHeight: DEFAULT_TV_CONFIG.chartHeight,
+                      gridZoom: DEFAULT_TV_CONFIG.gridZoom,
                     }))
                   }
                 />
@@ -2983,21 +3423,56 @@ export default function NocTvWallboardPage() {
                 </div>
               </div>
 
-              {/* Cards Per Page */}
+              {/* Cards Per Page & Ctrl+Scroll Graph Zoom */}
               <div>
                 <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-300">
-                  Cards Per Page (7:3 Graph Fit)
+                  Cards Per Page &amp; Graph Zoom (Ctrl + Scroll)
                 </p>
                 <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 rounded border border-border bg-canvas p-1.5">
+                    <button
+                      type="button"
+                      data-testid="tv-zoom-in-btn"
+                      onClick={() => handleStepGridZoom(-1)}
+                      className="rounded border border-border bg-elevated px-2.5 py-1 text-xs font-mono text-zinc-200 hover:bg-white/10"
+                    >
+                      ＋ Larger
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="tv-zoom-out-btn"
+                      onClick={() => handleStepGridZoom(1)}
+                      className="rounded border border-border bg-elevated px-2.5 py-1 text-xs font-mono text-zinc-200 hover:bg-white/10"
+                    >
+                      － More Cards
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="tv-zoom-reset-btn"
+                      aria-pressed={cfg.gridZoom === 0}
+                      onClick={handleResetGridZoom}
+                      className={`ml-auto rounded border px-2.5 py-1 text-xs font-mono ${
+                        cfg.gridZoom === 0
+                          ? "border-emerald-500 bg-emerald-500 font-semibold text-zinc-950"
+                          : "border-cyan-500/50 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
+                      }`}
+                    >
+                      {activeZoomStepInfo
+                        ? effectiveFlow === "scroll"
+                          ? `${activeZoomStepInfo.step.cols} col · Reset`
+                          : `${activeZoomStepInfo.step.cols}×${activeZoomStepInfo.step.rows} · Reset`
+                        : "Auto"}
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    aria-pressed={cfg.cardsPerPage === 0}
+                    aria-pressed={cfg.cardsPerPage === 0 && cfg.gridZoom === 0}
                     data-testid="tv-cards-auto-btn"
                     onClick={() =>
-                      updateConfig((prev) => ({ ...prev, cardsPerPage: 0 }))
+                      updateConfig((prev) => ({ ...prev, cardsPerPage: 0, gridZoom: 0 }))
                     }
                     className={`w-full rounded border px-3 py-2 text-left text-xs font-mono ${
-                      cfg.cardsPerPage === 0
+                      cfg.cardsPerPage === 0 && cfg.gridZoom === 0
                         ? "border-emerald-500 bg-emerald-500 font-semibold text-zinc-950"
                         : "border-border bg-elevated text-zinc-200"
                     }`}
@@ -3010,12 +3485,12 @@ export default function NocTvWallboardPage() {
                       <button
                         key={cnt}
                         type="button"
-                        aria-pressed={cfg.cardsPerPage === cnt}
+                        aria-pressed={cfg.cardsPerPage === cnt && cfg.gridZoom === 0}
                         onClick={() =>
-                          updateConfig((prev) => ({ ...prev, cardsPerPage: cnt }))
+                          updateConfig((prev) => ({ ...prev, cardsPerPage: cnt, gridZoom: 0 }))
                         }
                         className={`rounded border px-3 py-1.5 text-xs font-mono ${
-                          cfg.cardsPerPage === cnt
+                          cfg.cardsPerPage === cnt && cfg.gridZoom === 0
                             ? "border-emerald-500 bg-emerald-500 font-semibold text-zinc-950"
                             : "border-border bg-elevated text-zinc-200"
                         }`}
@@ -3026,7 +3501,11 @@ export default function NocTvWallboardPage() {
                   </div>
                 </div>
               </div>
+              </>
+              )}
 
+              {drawerTab === "filters" && (
+              <>
               {/* Protocol Focus & Split Slides */}
               <div>
                 <div className="mb-2 flex items-center justify-between">
@@ -3266,7 +3745,11 @@ export default function NocTvWallboardPage() {
                   )}
                 </div>
               </div>
+              </>
+              )}
 
+              {drawerTab === "alerts" && (
+              <>
               {/* Spotlight & Auto-Switch Policy */}
               <div className="space-y-2.5 rounded-md border border-border bg-canvas p-3">
                 <p className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
@@ -3448,10 +3931,21 @@ export default function NocTvWallboardPage() {
                   Bookmark or pass this URL to Chromium Kiosk (`--kiosk --app=...`) on your NOC TV. All settings persist in the URL query string.
                 </p>
               </div>
+              </>
+              )}
             </div>
 
             {/* Pinned Non-Scrolling Footer */}
-            <div className="flex shrink-0 items-center justify-end border-t border-border bg-surface px-5 py-3">
+            <div className="flex shrink-0 items-center justify-between border-t border-border bg-surface px-5 py-3">
+              <button
+                type="button"
+                data-testid="tv-drawer-reset-all-btn"
+                onClick={handleResetAllDisplayConfig}
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-elevated px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-white/10 hover:text-white"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Reset All</span>
+              </button>
               <button
                 type="button"
                 data-testid="tv-config-ok-btn"
@@ -3463,7 +3957,8 @@ export default function NocTvWallboardPage() {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       <KeyboardShortcutsModal
         open={showShortcuts}
@@ -3471,8 +3966,4 @@ export default function NocTvWallboardPage() {
       />
     </div>
   );
-}
-
-function partitionSummary(probesOnline: number, totalProbes: number, incidents: number): string {
-  return `Probes ${probesOnline}/${totalProbes} · Incidents ${incidents}`;
 }
