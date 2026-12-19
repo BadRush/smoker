@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,7 +19,9 @@ import (
 	"smoker/internal/central/auth"
 	"smoker/internal/central/config"
 	"smoker/internal/central/db"
+	"smoker/internal/central/ha"
 	"smoker/internal/central/ingest"
+	"smoker/internal/central/wshub"
 	"smoker/internal/protocol"
 )
 
@@ -27,6 +30,7 @@ type fakeHub struct {
 	broadcastEvents []protocol.LiveEvent
 	tvAllowUnauth   *bool
 	tvKioskToken    *string
+	runtimeStats    wshub.HubRuntimeStats
 }
 
 func (h *fakeHub) HandleProbeWS(http.ResponseWriter, *http.Request) {}
@@ -46,6 +50,9 @@ func (h *fakeHub) SetNocTVAllowUnauth(allow bool) {
 }
 func (h *fakeHub) SetNocTVKioskToken(token string) {
 	h.tvKioskToken = &token
+}
+func (h *fakeHub) RuntimeStats() wshub.HubRuntimeStats {
+	return h.runtimeStats
 }
 
 type fakeIncidentStateClearer struct {
@@ -70,13 +77,19 @@ type fakeStore struct {
 	lastBatchWin     db.SeriesWindow
 	targets          []db.Target
 	probes           []db.Probe
-	alertRules       []db.AlertRule
-	alertChannels    []db.AlertChannel
-	incidents        []db.Incident
+	alertRules         []db.AlertRule
+	alertChannels      []db.AlertChannel
+	notificationRoutes []db.NotificationRoute
+	incidents          []db.Incident
 	brandName        string
 	alertingDisabled bool
 	settings         *db.SystemSettings
 	tvPresets        []db.TVPreset
+	clusterDBStats   db.ClusterDBStats
+}
+
+func (f *fakeStore) GetClusterDBStats(context.Context, int64) (db.ClusterDBStats, error) {
+	return f.clusterDBStats, nil
 }
 
 func (f *fakeStore) Ping(context.Context) error { return nil }
@@ -118,8 +131,13 @@ func (f *fakeStore) RotateProbeToken(context.Context, uuid.UUID, string) (db.Pro
 func (f *fakeStore) DeleteProbe(_ context.Context, id uuid.UUID) error {
 	var blocking []string
 	for _, t := range f.targets {
-		if t.Enabled && !t.AssignAllProbes && len(t.ProbeIDs) == 1 && t.ProbeIDs[0] == id {
-			blocking = append(blocking, t.Name)
+		if !t.AssignAllProbes {
+			for _, pid := range t.ProbeIDs {
+				if pid == id {
+					blocking = append(blocking, t.Name)
+					break
+				}
+			}
 		}
 	}
 	if len(blocking) > 0 {
@@ -595,8 +613,76 @@ func (f *fakeStore) DeleteAlertChannel(_ context.Context, id uuid.UUID) (db.Dele
 			res.UpdatedRuleCount++
 		}
 	}
+	keptRoutes := make([]db.NotificationRoute, 0, len(f.notificationRoutes))
+	for _, nr := range f.notificationRoutes {
+		if nr.ChannelID == id {
+			res.AffectedRoutesCount++
+			continue
+		}
+		keptRoutes = append(keptRoutes, nr)
+	}
+	f.notificationRoutes = keptRoutes
 	f.alertChannels = append(f.alertChannels[:idx], f.alertChannels[idx+1:]...)
 	return res, nil
+}
+func (f *fakeStore) ListNotificationRoutes(context.Context) ([]db.NotificationRoute, error) {
+	if f.notificationRoutes == nil {
+		return []db.NotificationRoute{}, nil
+	}
+	return append([]db.NotificationRoute(nil), f.notificationRoutes...), nil
+}
+func (f *fakeStore) GetNotificationRoute(_ context.Context, id uuid.UUID) (db.NotificationRoute, error) {
+	for _, nr := range f.notificationRoutes {
+		if nr.ID == id {
+			return nr, nil
+		}
+	}
+	return db.NotificationRoute{}, db.ErrNotFound
+}
+func (f *fakeStore) CreateNotificationRoute(_ context.Context, in db.NotificationRouteInput) (db.NotificationRoute, error) {
+	now := time.Now().UTC()
+	nr := db.NotificationRoute{
+		ID:               uuid.New(),
+		ScopeType:        in.ScopeType,
+		TargetID:         in.TargetID,
+		GroupID:          in.GroupID,
+		ChannelID:        in.ChannelID,
+		TelegramThreadID: in.TelegramThreadID,
+		TopicLabel:       in.TopicLabel,
+		SeverityFilter:   in.SeverityFilter,
+		Enabled:          in.Enabled,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	f.notificationRoutes = append(f.notificationRoutes, nr)
+	return nr, nil
+}
+func (f *fakeStore) UpdateNotificationRoute(_ context.Context, id uuid.UUID, in db.NotificationRouteInput) (db.NotificationRoute, error) {
+	for i, nr := range f.notificationRoutes {
+		if nr.ID == id {
+			nr.ScopeType = in.ScopeType
+			nr.TargetID = in.TargetID
+			nr.GroupID = in.GroupID
+			nr.ChannelID = in.ChannelID
+			nr.TelegramThreadID = in.TelegramThreadID
+			nr.TopicLabel = in.TopicLabel
+			nr.SeverityFilter = in.SeverityFilter
+			nr.Enabled = in.Enabled
+			nr.UpdatedAt = time.Now().UTC()
+			f.notificationRoutes[i] = nr
+			return nr, nil
+		}
+	}
+	return db.NotificationRoute{}, db.ErrNotFound
+}
+func (f *fakeStore) DeleteNotificationRoute(_ context.Context, id uuid.UUID) error {
+	for i, nr := range f.notificationRoutes {
+		if nr.ID == id {
+			f.notificationRoutes = append(f.notificationRoutes[:i], f.notificationRoutes[i+1:]...)
+			return nil
+		}
+	}
+	return db.ErrNotFound
 }
 func (f *fakeStore) ListIncidents(context.Context, int) ([]db.Incident, error) {
 	return f.incidents, nil
@@ -2559,5 +2645,349 @@ func TestWebhookChannelBlocksSSRFAndSanitizesTestErrors(t *testing.T) {
 	}
 	if !strings.Contains(testRec.Body.String(), "HTTP 500") {
 		t.Fatalf("expected sanitized HTTP 500 detail, got: %s", testRec.Body.String())
+	}
+}
+
+type mockHARole struct {
+	primary atomic.Bool
+}
+
+func (m *mockHARole) IsPrimary() bool { return m.primary.Load() }
+func (m *mockHARole) Role() string {
+	if m.primary.Load() {
+		return "primary"
+	}
+	return "standby"
+}
+
+func TestHARoleReadinessAndStandbyGuard(t *testing.T) {
+	t.Parallel()
+
+	pwHash, err := auth.HashPassword("secret1234")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	store := &fakeStore{adminHash: pwHash}
+	role := &mockHARole{}
+	role.primary.Store(false)
+
+	router := NewRouter(Dependencies{
+		Config: config.CentralConfig{
+			JWTSecret:        "ha-router-test-jwt-secret-32chars!",
+			AppEncryptionKey: "ha-router-test-enc-key-32-bytes!!",
+			NocTVAllowUnauth: true,
+		},
+		Store:  store,
+		Cache:  ingest.NewRollingCache(5 * time.Minute),
+		Hub:    &fakeHub{},
+		HARole: role,
+	})
+
+	// 1. In Standby mode: /healthz is 200 (liveness), /readyz is 503 (LB readiness), API/WS blocked with 503.
+	hRec := httptest.NewRecorder()
+	router.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if hRec.Code != http.StatusOK || !strings.Contains(hRec.Body.String(), `"role":"standby"`) {
+		t.Fatalf("standby /healthz = %d (%s), want 200 with role=standby", hRec.Code, hRec.Body.String())
+	}
+
+	rRec := httptest.NewRecorder()
+	router.ServeHTTP(rRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rRec.Code != http.StatusServiceUnavailable || !strings.Contains(rRec.Body.String(), `"status":"standby"`) {
+		t.Fatalf("standby /readyz = %d (%s), want 503 with status=standby", rRec.Code, rRec.Body.String())
+	}
+
+	apiRec := httptest.NewRecorder()
+	router.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/tv/matrix", nil))
+	if apiRec.Code != http.StatusServiceUnavailable || apiRec.Header().Get("Retry-After") != "5" {
+		t.Fatalf("standby /api/tv/matrix = %d (Retry-After=%q), want 503", apiRec.Code, apiRec.Header().Get("Retry-After"))
+	}
+
+	wsRec := httptest.NewRecorder()
+	router.ServeHTTP(wsRec, httptest.NewRequest(http.MethodGet, "/ws/probe", nil))
+	if wsRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("standby /ws/probe = %d, want 503", wsRec.Code)
+	}
+
+	// 2. After promotion to Primary: /readyz flips to 200 (role=primary) and /api/tv/matrix serves traffic.
+	role.primary.Store(true)
+
+	rRec2 := httptest.NewRecorder()
+	router.ServeHTTP(rRec2, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rRec2.Code != http.StatusOK || !strings.Contains(rRec2.Body.String(), `"role":"primary"`) {
+		t.Fatalf("primary /readyz = %d (%s), want 200 with role=primary", rRec2.Code, rRec2.Body.String())
+	}
+
+	apiRec2 := httptest.NewRecorder()
+	router.ServeHTTP(apiRec2, httptest.NewRequest(http.MethodGet, "/api/tv/matrix", nil))
+	if apiRec2.Code != http.StatusOK {
+		t.Fatalf("primary /api/tv/matrix = %d (%s), want 200", apiRec2.Code, apiRec2.Body.String())
+	}
+}
+
+func TestClusterStatusAdminOnlyAndPayloads(t *testing.T) {
+	t.Parallel()
+
+	secret := "cluster-status-test-secret-32chars!"
+	probeA := uuid.New()
+	probeB := uuid.New()
+	store := &fakeStore{
+		probes: []db.Probe{
+			{ID: probeA, Name: "CYBER-JK1", LocationLabel: "DC Cyber 1", IsLocal: true, Status: "online", ClockOffsetMs: -0.4, PendingBacklogCount: 0, AssignedTargetCount: 1, MonitoredTargetCount: 2},
+			{ID: probeB, Name: "DC-NAKULA", LocationLabel: "Bali", IsLocal: false, Status: "offline", ClockOffsetMs: 2.3, PendingBacklogCount: 15, AssignedTargetCount: 1, MonitoredTargetCount: 2},
+		},
+		targets: []db.Target{
+			{ID: uuid.New(), Name: "Shared-Edge", Enabled: true, AssignAllProbes: false, ProbeIDs: []uuid.UUID{probeA, probeB}},
+			{ID: uuid.New(), Name: "Global-DNS", Enabled: true, AssignAllProbes: true},
+		},
+		clusterDBStats: db.ClusterDBStats{
+			PGVersion:         "16.15",
+			InRecovery:        false,
+			AdvisoryLockHeld:  true,
+			DBSizeBytes:       150_000_000,
+			SamplesTableBytes: 54_000_000,
+			MaxSlotWalKeepMB:  4096,
+			PoolAcquiredConns: 2,
+			PoolIdleConns:     3,
+			PoolTotalConns:    5,
+			PoolMaxConns:      20,
+			Replicas: []db.ClusterHAReplica{
+				{ApplicationName: "walreceiver", ClientAddr: "10.99.0.2", State: "streaming", SyncState: "async", ReplayLagBytes: 0, ReplayLagMs: 4},
+			},
+			Slots: []db.ClusterHASlot{
+				{SlotName: "smoker_standby_1", Active: true, RestartLSN: "0/1400A280", WalRetainedBytes: 16 * 1024 * 1024, SafeWalSizeBytes: 4080 * 1024 * 1024},
+			},
+		},
+	}
+
+	haCoord := ha.NewCoordinator(ha.ModeActivePassive, nil)
+	role := &mockHARole{}
+	role.primary.Store(true)
+	_ = haCoord
+
+	srv, router := NewServer(Dependencies{
+		Config: config.CentralConfig{
+			JWTSecret:          secret,
+			AppEncryptionKey:   "cluster-status-enc-key-32-bytes!!",
+			ExternalAccessMode: "nginx",
+			HAMode:             ha.ModeActivePassive,
+			HADBBindAddr:       "10.50.0.10",
+			HADBPort:           5432,
+			HAPeerCIDR:         "10.50.0.11/32",
+			AppPort:            8080,
+		},
+		Store:  store,
+		Cache:  ingest.NewRollingCache(5 * time.Minute),
+		Hub:    &fakeHub{runtimeStats: wshub.HubRuntimeStats{ConnectedProbes: 1, ConnectedUIClients: 2}},
+		HARole: role,
+	})
+	srv.sessionMu.Lock()
+	srv.sessionState.subEnabled = true
+	srv.sessionState.subUsername = "noc-op"
+	srv.sessionState.subRole = auth.RoleOperator
+	srv.sessionState.subVersion = 1
+	srv.sessionMu.Unlock()
+
+	// 1. Unauthenticated -> 401
+	unauthRec := httptest.NewRecorder()
+	router.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/api/cluster/status", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /api/cluster/status = %d, want 401", unauthRec.Code)
+	}
+
+	// 2. Non-admin (operator) -> 403
+	opTok, err := auth.SignRoleSessionToken(secret, "noc-op", auth.RoleOperator, 1, time.Hour, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("SignRoleSessionToken(operator): %v", err)
+	}
+	opReq := httptest.NewRequest(http.MethodGet, "/api/cluster/status", nil)
+	opReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: opTok})
+	opRec := httptest.NewRecorder()
+	router.ServeHTTP(opRec, opReq)
+	if opRec.Code != http.StatusForbidden {
+		t.Fatalf("operator /api/cluster/status = %d, want 403", opRec.Code)
+	}
+
+	// 3. Admin -> 200 with full HA, DB, Central, Probes & Targets payload
+	admTok, err := auth.SignRoleSessionToken(secret, "admin", auth.RoleAdmin, 1, time.Hour, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("SignRoleSessionToken(admin): %v", err)
+	}
+	admReq := httptest.NewRequest(http.MethodGet, "/api/cluster/status", nil)
+	admReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: admTok})
+	admRec := httptest.NewRecorder()
+	router.ServeHTTP(admRec, admReq)
+	if admRec.Code != http.StatusOK {
+		t.Fatalf("admin /api/cluster/status = %d (%s), want 200", admRec.Code, admRec.Body.String())
+	}
+
+	var got clusterStatusResponse
+	if err := json.Unmarshal(admRec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal cluster status: %v", err)
+	}
+	if got.HA.Mode != ha.ModeActivePassive || got.HA.Role != "primary" || !got.HA.AdvisoryLockHeld || got.HA.MaxSlotWalKeepMB != 4096 || got.HA.DBBindAddr != "10.50.0.10" || got.HA.DBPort != 5432 || got.HA.PeerCIDR != "10.50.0.11/32" || got.Central.AppPort != 8080 {
+		t.Fatalf("unexpected HA status: %+v central=%+v", got.HA, got.Central)
+	}
+	if len(got.HA.Replicas) != 1 || got.HA.Replicas[0].ClientAddr != "10.99.0.2" || len(got.HA.Slots) != 1 {
+		t.Fatalf("unexpected HA replicas/slots: %+v", got.HA)
+	}
+	if got.Probes.Total != 2 || got.Probes.Online != 1 || got.Probes.Offline != 1 || got.Probes.BacklogRows != 15 || got.Probes.WorstClockSkewMs != 2.3 {
+		t.Fatalf("unexpected probes summary: %+v", got.Probes)
+	}
+	if got.Targets.Total != 2 || got.Targets.Enabled != 2 || got.Central.WSConnectedProbes != 1 || got.Central.WSConnectedClients != 2 {
+		t.Fatalf("unexpected targets/hub stats: targets=%+v central=%+v", got.Targets, got.Central)
+	}
+
+	// 4. Deleting probeB while explicitly assigned to a shared target (with probeA) is now blocked with 409 Conflict
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/probes/"+probeB.String(), nil)
+	delReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: admTok})
+	delRec := httptest.NewRecorder()
+	router.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusConflict || !strings.Contains(delRec.Body.String(), "Shared-Edge") {
+		t.Fatalf("DELETE explicitly assigned probeB = %d (%s), want 409 mentioning Shared-Edge", delRec.Code, delRec.Body.String())
+	}
+}
+
+func TestNotificationRoutesCRUDValidationAndTestDelivery(t *testing.T) {
+	secret := "test-session-secret-routes-1234567890"
+	aesKey := auth.DeriveAESKey("test-aes-key-routes-1234567890")
+	grpID := uuid.New()
+	tgtID := uuid.New()
+	chTG := uuid.New()
+	chWH := uuid.New()
+
+	tgRaw, _ := json.Marshal(alerts.ChannelSecret{
+		BotToken: "12345:TESTBOT",
+		ChatID:   "-100999888",
+		ThreadID: 10,
+	})
+	tgEnc, _ := auth.EncryptAESGCM(aesKey, tgRaw)
+	whRaw, _ := json.Marshal(alerts.ChannelSecret{
+		WebhookURL: "https://hooks.example.test/noc",
+	})
+	whEnc, _ := auth.EncryptAESGCM(aesKey, whRaw)
+
+	var lastTGPayload map[string]any
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&lastTGPayload)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":777}}`))
+	}))
+	defer tgSrv.Close()
+
+	st := &fakeStore{
+		groups: []db.TargetGroup{{ID: grpID, Name: "Backbone"}},
+		targets: []db.Target{{
+			ID:      tgtID,
+			GroupID: &grpID,
+			Name:    "Core-BGP-1",
+			Host:    "10.0.0.1",
+			Enabled: true,
+		}},
+		alertChannels: []db.AlertChannel{
+			{ID: chTG, Type: "telegram", Name: "NOC Supergroup", ConfigEncrypted: tgEnc, ConfigHint: "chat:-100999888 · thread:10", SeverityFilter: "all", Enabled: true},
+			{ID: chWH, Type: "webhook", Name: "Discord Ops", ConfigEncrypted: whEnc, ConfigHint: "https://hooks.example.test/...", SeverityFilter: "all", Enabled: true},
+		},
+	}
+
+	srv, router := NewServer(Dependencies{
+		Config:   config.CentralConfig{JWTSecret: secret},
+		Store:    st,
+		Cache:    ingest.NewRollingCache(time.Minute),
+		Notifier: alerts.NewNotifierWithHTTP(tgSrv.Client(), tgSrv.URL),
+		AESKey:   aesKey,
+	})
+	srv.sessionMu.Lock()
+	srv.sessionState.subEnabled = true
+	srv.sessionState.subUsername = "ops"
+	srv.sessionState.subRole = auth.RoleOperator
+	srv.sessionState.subVersion = 1
+	srv.sessionMu.Unlock()
+
+	admTok, _ := auth.SignRoleSessionToken(secret, "admin", auth.RoleAdmin, 1, time.Hour, time.Now().UTC())
+	opTok, _ := auth.SignRoleSessionToken(secret, "ops", auth.RoleOperator, 1, time.Hour, time.Now().UTC())
+
+	// 1. Validation rejects telegram_thread_id on webhook channel
+	badBody := fmt.Sprintf(`{"scope_type":"group","group_id":%q,"channel_id":%q,"telegram_thread_id":202,"topic_label":"Backbone"}`, grpID, chWH)
+	req := httptest.NewRequest(http.MethodPost, "/api/alerts/routes", strings.NewReader(badBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: admTok})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST thread_id on webhook = %d (%s), want 400", rec.Code, rec.Body.String())
+	}
+
+	// 2. Operator gets 403 on create, 200 on GET
+	goodBody := fmt.Sprintf(`{"scope_type":"group","group_id":%q,"channel_id":%q,"telegram_thread_id":202,"topic_label":"Backbone","severity_filter":"critical"}`, grpID, chTG)
+	opPost := httptest.NewRequest(http.MethodPost, "/api/alerts/routes", strings.NewReader(goodBody))
+	opPost.Header.Set("Content-Type", "application/json")
+	opPost.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: opTok})
+	opRec := httptest.NewRecorder()
+	router.ServeHTTP(opRec, opPost)
+	if opRec.Code != http.StatusForbidden {
+		t.Fatalf("operator POST /api/alerts/routes = %d, want 403", opRec.Code)
+	}
+
+	// 3. Admin creates group route with Telegram topic thread override
+	createReq := httptest.NewRequest(http.MethodPost, "/api/alerts/routes", strings.NewReader(goodBody))
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: admTok})
+	createRec := httptest.NewRecorder()
+	router.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/alerts/routes = %d (%s), want 201", createRec.Code, createRec.Body.String())
+	}
+	var created db.NotificationRoute
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshal created route: %v", err)
+	}
+	if created.ScopeType != "group" || created.TelegramThreadID == nil || *created.TelegramThreadID != 202 || created.TopicLabel != "Backbone" || created.SeverityFilter != "critical" {
+		t.Fatalf("unexpected created route: %+v", created)
+	}
+
+	// 4. POST /api/alerts/routes/{id}/test delivers to exact override message_thread_id (202, not channel default 10)
+	testReq := httptest.NewRequest(http.MethodPost, "/api/alerts/routes/"+created.ID.String()+"/test", nil)
+	testReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: admTok})
+	testRec := httptest.NewRecorder()
+	router.ServeHTTP(testRec, testReq)
+	if testRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/alerts/routes/{id}/test = %d (%s), want 200", testRec.Code, testRec.Body.String())
+	}
+	gotThread, _ := lastTGPayload["message_thread_id"].(float64)
+	if int64(gotThread) != 202 {
+		t.Fatalf("route test message_thread_id = %v, want 202 (payload=%+v)", lastTGPayload["message_thread_id"], lastTGPayload)
+	}
+
+	// 5. Fast toggle PUT {"enabled": false} preserves existing fields
+	togReq := httptest.NewRequest(http.MethodPut, "/api/alerts/routes/"+created.ID.String(), strings.NewReader(`{"enabled":false}`))
+	togReq.Header.Set("Content-Type", "application/json")
+	togReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: admTok})
+	togRec := httptest.NewRecorder()
+	router.ServeHTTP(togRec, togReq)
+	if togRec.Code != http.StatusOK {
+		t.Fatalf("PUT toggle route = %d (%s), want 200", togRec.Code, togRec.Body.String())
+	}
+	var toggled db.NotificationRoute
+	_ = json.Unmarshal(togRec.Body.Bytes(), &toggled)
+	if toggled.Enabled || toggled.TelegramThreadID == nil || *toggled.TelegramThreadID != 202 {
+		t.Fatalf("unexpected toggled route: %+v", toggled)
+	}
+
+	// 6. Operator can GET /api/alerts/routes
+	opGet := httptest.NewRequest(http.MethodGet, "/api/alerts/routes", nil)
+	opGet.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: opTok})
+	opGetRec := httptest.NewRecorder()
+	router.ServeHTTP(opGetRec, opGet)
+	if opGetRec.Code != http.StatusOK {
+		t.Fatalf("operator GET /api/alerts/routes = %d, want 200", opGetRec.Code)
+	}
+
+	// 7. DELETE /api/alerts/routes/{id} removes route
+	delRouteReq := httptest.NewRequest(http.MethodDelete, "/api/alerts/routes/"+created.ID.String(), nil)
+	delRouteReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: admTok})
+	delRouteRec := httptest.NewRecorder()
+	router.ServeHTTP(delRouteRec, delRouteReq)
+	if delRouteRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/alerts/routes/{id} = %d, want 204", delRouteRec.Code)
 	}
 }

@@ -11,7 +11,7 @@ export interface SessionState {
   authenticated: boolean;
 }
 
-const ADMIN_ONLY_ROUTES = ["/probes", "/settings"];
+const ADMIN_ONLY_ROUTES = ["/cluster", "/probes", "/settings"];
 
 const UNAUTH_SESSION: SessionState = {
   username: "",

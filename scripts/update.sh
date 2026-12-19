@@ -112,7 +112,7 @@ is_bundled_redis_url() {
 
 is_buildable_central_service() {
   case "$1" in
-    gateway|central|probe-local|web) return 0 ;;
+    gateway|central|probe-local|probe-standby|web) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -212,7 +212,7 @@ detect_roles() {
   # so leftover/unrelated smoker-probe* containers on a Master server never cause auto-detect to fail in update_probe.
   if [[ -n "$(list_probe_env_files)" ]]; then
     has_probe="true"
-  elif [[ "$has_central" != "true" ]] && docker ps -a --format '{{.Names}}' 2>/dev/null | awk '/^smoker-probe($|-)/ && $0 != "smoker-probe-local" { found=1 } END { exit !found }'; then
+  elif [[ "$has_central" != "true" ]] && docker ps -a --format '{{.Names}}' 2>/dev/null | awk '/^smoker-probe($|-)/ && $0 != "smoker-probe-local" && $0 != "smoker-probe-standby" { found=1 } END { exit !found }'; then
     has_probe="true"
   fi
 
@@ -314,9 +314,14 @@ backup_central_db() {
     return
   fi
 
-  local pg_db pg_user backup_dir backup_file
+  local pg_db pg_user backup_dir backup_file in_rec
   pg_db="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_DB")"; pg_db="${pg_db:-smoker}"
   pg_user="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_USER")"; pg_user="${pg_user:-smoker}"
+  in_rec="$(docker exec smoker-db psql -U "${pg_user}" -d "${pg_db}" -tAc "SELECT pg_is_in_recovery();" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ "$in_rec" == "t" ]]; then
+    log_info "smoker-db is in HA Standby recovery; skipping pre-update pg_dump (run backups on Primary)."
+    return
+  fi
   backup_dir="${ROOT_DIR}/backups"
   backup_file="${backup_dir}/smoker-pre-update-${ts}.sql.gz"
 
@@ -389,18 +394,36 @@ sync_proxy_and_profile() {
 }
 
 wait_central_healthy() {
-  log_info "Waiting for Central /readyz, Web, and Gateway healthchecks..."
-  local ready="false"
-  for _ in $(seq 1 45); do
-    if docker exec smoker-central wget -qO- http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
-      ready="true"
-      break
+  local expect_standby="${1:-false}"
+  if [[ "$expect_standby" == "true" ]]; then
+    log_info "Waiting for Standby Central /healthz (role=standby), Web, and Gateway healthchecks..."
+    local healthy="false"
+    local hbody=""
+    for _ in $(seq 1 45); do
+      if hbody="$(docker exec smoker-central wget -qO- http://127.0.0.1:8080/healthz 2>/dev/null)" && [[ -n "$hbody" ]]; then
+        healthy="true"
+        break
+      fi
+      sleep 2
+    done
+    if [[ "$healthy" != "true" ]]; then
+      log_err "Standby smoker-central failed /healthz within 90s; check 'docker compose logs central'."
+      exit 1
     fi
-    sleep 2
-  done
-  if [[ "$ready" != "true" ]]; then
-    log_err "smoker-central failed /readyz within 90s; check 'docker compose logs central'."
-    exit 1
+  else
+    log_info "Waiting for Central /readyz, Web, and Gateway healthchecks..."
+    local ready="false"
+    for _ in $(seq 1 45); do
+      if docker exec smoker-central wget -qO- http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
+        ready="true"
+        break
+      fi
+      sleep 2
+    done
+    if [[ "$ready" != "true" ]]; then
+      log_err "smoker-central failed /readyz within 90s; check 'docker compose logs central'."
+      exit 1
+    fi
   fi
 
   local web_health="unknown"
@@ -416,6 +439,11 @@ wait_central_healthy() {
     exit 1
   fi
 
+  local central_label="/readyz"
+  if [[ "$expect_standby" == "true" ]]; then
+    central_label="/healthz (standby)"
+  fi
+
   if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-gateway'; then
     local gw_health="unknown"
     for _ in $(seq 1 20); do
@@ -429,9 +457,9 @@ wait_central_healthy() {
       log_err "smoker-gateway status is '${gw_health}'; check 'docker compose logs gateway'."
       exit 1
     fi
-    log_info "Central (/readyz), Web (${web_health}), and Gateway (${gw_health}) are healthy."
+    log_info "Central (${central_label}), Web (${web_health}), and Gateway (${gw_health}) are healthy."
   else
-    log_info "Central (/readyz) and Web (${web_health}) are healthy."
+    log_info "Central (${central_label}) and Web (${web_health}) are healthy."
   fi
 
   if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-redis'; then
@@ -453,9 +481,13 @@ wait_central_healthy() {
 
 update_central() {
   local ts="$1"
-  local access_mode public_ports
+  local access_mode public_ports ha_mode ha_role ha_disable_lp standby_probe_tok
   access_mode="$(read_env_var "${ROOT_DIR}/.env" "EXTERNAL_ACCESS_MODE")"
   public_ports="$(read_env_var "${ROOT_DIR}/.env" "GATEWAY_PUBLIC_PORTS_ENABLED")"
+  ha_mode="$(read_env_var "${ROOT_DIR}/.env" "HA_MODE")"
+  ha_role="$(read_env_var "${ROOT_DIR}/.env" "HA_ROLE")"
+  ha_disable_lp="$(read_env_var "${ROOT_DIR}/.env" "HA_DISABLE_LOCAL_PROBE")"
+  standby_probe_tok="$(read_env_var "${ROOT_DIR}/.env" "STANDBY_PROBE_TOKEN")"
 
   local -a compose_files=(-f "${ROOT_DIR}/docker-compose.yml")
   if [[ -f "${ROOT_DIR}/docker-compose.override.yml" ]]; then
@@ -475,18 +507,46 @@ update_central() {
   fi
 
   local db_ingress_mode=""
+  local db_in_recovery=""
   if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-db'; then
     local pg_db pg_user
     pg_db="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_DB")"; pg_db="${pg_db:-smoker}"
     pg_user="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_USER")"; pg_user="${pg_user:-smoker}"
     db_ingress_mode="$(docker exec smoker-db psql -U "${pg_user}" -d "${pg_db}" -tAc "SELECT ingress_mode FROM ingress_settings WHERE id = 1;" 2>/dev/null | tr -d '[:space:]' || true)"
+    db_in_recovery="$(docker exec smoker-db psql -U "${pg_user}" -d "${pg_db}" -tAc "SELECT pg_is_in_recovery();" 2>/dev/null | tr -d '[:space:]' || true)"
   fi
 
   local redis_url
   redis_url="$(read_env_var "${ROOT_DIR}/.env" "REDIS_URL")"
 
+  local using_standby_overlay="false"
+  local expect_standby_health="false"
+  local has_standby_probe="false"
+  if [[ "$ha_mode" == "active_passive" || "$ha_role" == "primary" || "$ha_role" == "standby" || "$db_in_recovery" == "t" ]]; then
+    if [[ "$db_in_recovery" == "t" ]] || [[ "$ha_role" == "standby" && "$db_in_recovery" != "f" ]]; then
+      expect_standby_health="true"
+    fi
+    if [[ "$ha_role" == "standby" || "$ha_disable_lp" == "true" || "$db_in_recovery" == "t" ]]; then
+      compose_files+=(-f "${ROOT_DIR}/docker-compose.ha-standby.yml")
+      using_standby_overlay="true"
+      log_info "HA Active-Passive mode detected (using docker-compose.ha-standby.yml, standby=${expect_standby_health})."
+      if [[ -n "$standby_probe_tok" ]] || docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-probe-standby'; then
+        profile_args+=(--profile standby-probe)
+        has_standby_probe="true"
+        log_info "Facility-B Standby Probe profile detected (--profile standby-probe)."
+      fi
+    else
+      compose_files+=(-f "${ROOT_DIR}/docker-compose.ha-primary.yml")
+      log_info "HA Active-Passive Primary mode detected (using docker-compose.ha-primary.yml)."
+    fi
+  fi
+
   if [[ "$access_mode" == "tunnel" || "$db_ingress_mode" == "tunnel" ]] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-cloudflared'; then
-    profile_args+=(--profile tunnel)
+    if [[ "$expect_standby_health" == "true" ]]; then
+      log_info "HA Standby detected: keeping smoker-cloudflared stopped so Cloudflare routes exclusively to Primary."
+    else
+      profile_args+=(--profile tunnel)
+    fi
   fi
   if is_bundled_redis_url "$redis_url" || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-redis'; then
     profile_args+=(--profile redis)
@@ -513,6 +573,8 @@ update_central() {
         profile_args+=(--profile redis)
       elif [[ "$clean_svc" == "cloudflared" ]] && [[ " ${profile_args[*]:-} " != *" --profile tunnel "* ]]; then
         profile_args+=(--profile tunnel)
+      elif [[ "$clean_svc" == "probe-standby" ]] && [[ " ${profile_args[*]:-} " != *" --profile standby-probe "* ]]; then
+        profile_args+=(--profile standby-probe)
       fi
     done
   fi
@@ -532,7 +594,14 @@ update_central() {
       fi
     done
   else
-    build_order=(gateway central probe-local web)
+    if [[ "$using_standby_overlay" == "true" ]]; then
+      build_order=(gateway central web)
+      if [[ "$has_standby_probe" == "true" ]]; then
+        build_order+=(probe-standby)
+      fi
+    else
+      build_order=(gateway central probe-local web)
+    fi
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
@@ -563,7 +632,7 @@ update_central() {
   log_info "Updating and starting Central containers..."
   docker compose "${compose_files[@]}" ${profile_args[@]+"${profile_args[@]}"} up -d --no-build ${target_services[@]+"${target_services[@]}"}
 
-  wait_central_healthy
+  wait_central_healthy "$expect_standby_health"
 }
 
 update_probe() {

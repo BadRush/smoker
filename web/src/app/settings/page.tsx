@@ -42,6 +42,7 @@ import {
   type DomainSettings,
   type MatrixCell,
   type MatrixSnapshot,
+  type NotificationRoute,
   type Probe,
   type SecurityACLSettings,
   type SystemSettings,
@@ -107,6 +108,7 @@ export default function SettingsPage() {
     null
   );
   const [channels, setChannels] = useState<AlertChannel[]>([]);
+  const [routes, setRoutes] = useState<NotificationRoute[]>([]);
   const [rules, setRules] = useState<AlertRule[]>([]);
   const [groups, setGroups] = useState<TargetGroup[]>([]);
   const [targets, setTargets] = useState<Target[]>([]);
@@ -140,10 +142,13 @@ export default function SettingsPage() {
       setSettings(s);
       saveEvidenceBrandName((s.brand_name ?? "").trim());
 
-      const [chRes, rRes, gRes, tRes, pRes, mRes, tvRes, domRes, aclRes] =
+      const [chRes, rtRes, rRes, gRes, tRes, pRes, mRes, tvRes, domRes, aclRes] =
         await Promise.all([
           apiRequest<AlertChannel[]>("/api/alerts/channels").catch(
             () => [] as AlertChannel[]
+          ),
+          apiRequest<NotificationRoute[]>("/api/alerts/routes").catch(
+            () => [] as NotificationRoute[]
           ),
           apiRequest<AlertRule[]>("/api/alerts/rules").catch(
             () => [] as AlertRule[]
@@ -168,6 +173,7 @@ export default function SettingsPage() {
         ]);
 
       setChannels(Array.isArray(chRes) ? chRes : []);
+      setRoutes(Array.isArray(rtRes) ? rtRes : []);
       setRules(Array.isArray(rRes) ? rRes : []);
       setGroups(Array.isArray(gRes) ? gRes : []);
       setTargets(Array.isArray(tRes) ? tRes : []);
@@ -257,16 +263,9 @@ export default function SettingsPage() {
 
   return (
     <NocShell>
-      <div className="max-w-5xl space-y-6">
-        <div className="flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h1 className="text-xl font-bold text-zinc-50">
-              System Settings Hub
-            </h1>
-            <p className="text-xs text-zinc-400">
-              Manage branding, live alert links &amp; timezone, notification channels, quorum alert rules, target groups, and NOC TV security in one place.
-            </p>
-          </div>
+      <div className="space-y-5" data-testid="settings-wide-container">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-xl font-bold text-zinc-50">Settings</h1>
           {settings && (
             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
               <span
@@ -372,8 +371,10 @@ export default function SettingsPage() {
               <SettingsNotificationsTab
                 settings={settings}
                 channels={channels}
+                routes={routes}
                 rules={rules}
                 groups={groups}
+                targets={targets}
                 onSettingsUpdated={handleSettingsUpdated}
                 onReloadAll={loadAll}
                 onStatus={setStatusMsg}

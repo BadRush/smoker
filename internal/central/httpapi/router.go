@@ -18,6 +18,7 @@ import (
 	"smoker/internal/central/cache"
 	"smoker/internal/central/config"
 	"smoker/internal/central/db"
+	"smoker/internal/central/ha"
 	"smoker/internal/central/ingest"
 	"smoker/internal/central/ingress"
 	"smoker/internal/protocol"
@@ -67,6 +68,12 @@ type Store interface {
 	CreateAlertChannel(ctx context.Context, typ, name string, enc []byte, hint, severityFilter string, enabled bool) (db.AlertChannel, error)
 	UpdateAlertChannel(ctx context.Context, id uuid.UUID, name string, enc []byte, hint, severityFilter string, enabled bool) (db.AlertChannel, error)
 	DeleteAlertChannel(ctx context.Context, id uuid.UUID) (db.DeleteChannelResult, error)
+
+	ListNotificationRoutes(ctx context.Context) ([]db.NotificationRoute, error)
+	GetNotificationRoute(ctx context.Context, id uuid.UUID) (db.NotificationRoute, error)
+	CreateNotificationRoute(ctx context.Context, in db.NotificationRouteInput) (db.NotificationRoute, error)
+	UpdateNotificationRoute(ctx context.Context, id uuid.UUID, in db.NotificationRouteInput) (db.NotificationRoute, error)
+	DeleteNotificationRoute(ctx context.Context, id uuid.UUID) error
 
 	ListIncidents(ctx context.Context, limit int) ([]db.Incident, error)
 	AcknowledgeIncident(ctx context.Context, id uuid.UUID, ackBy string, now time.Time) (db.Incident, error)
@@ -125,6 +132,7 @@ type Dependencies struct {
 	Ingress        *ingress.Manager
 	TrustedProxies *auth.TrustedProxyMatcher
 	ACLEvaluator   *auth.ACLEvaluator
+	HARole         ha.RoleProvider
 	AESKey         []byte
 }
 
@@ -148,7 +156,9 @@ type Server struct {
 	ingress          *ingress.Manager
 	trustedProxies   *auth.TrustedProxyMatcher
 	acl              *auth.ACLEvaluator
+	haRole           ha.RoleProvider
 	aesKey           []byte
+	startedAt        time.Time
 	limiter          *auth.LoginRateLimiter
 	preflightLimiter *auth.LoginRateLimiter
 	domainIdem       *domainIdempotencyCache
@@ -160,6 +170,11 @@ type Server struct {
 }
 
 func NewRouter(deps Dependencies) http.Handler {
+	_, handler := NewServer(deps)
+	return handler
+}
+
+func NewServer(deps Dependencies) (*Server, http.Handler) {
 	trusted := deps.TrustedProxies
 	if trusted == nil {
 		trusted = auth.DefaultTrustedProxyMatcher()
@@ -189,7 +204,9 @@ func NewRouter(deps Dependencies) http.Handler {
 		ingress:          deps.Ingress,
 		trustedProxies:   trusted,
 		acl:              aclEval,
+		haRole:           deps.HARole,
 		aesKey:           deps.AESKey,
+		startedAt:        time.Now().UTC(),
 		limiter:          loginLimiter,
 		preflightLimiter: preflightLimiter,
 		domainIdem:       newDomainIdempotencyCache(),
@@ -201,19 +218,7 @@ func NewRouter(deps Dependencies) http.Handler {
 			subVersion:   1,
 		},
 	}
-	if s.store != nil {
-		if st, err := s.store.GetSettings(context.Background()); err == nil {
-			s.syncRuntimeTVSecurityFromSettings(st)
-		}
-		if aclStore, ok := s.store.(SecurityACLStore); ok {
-			if adminCfg, err := aclStore.GetAdminConfig(context.Background()); err == nil {
-				s.syncRuntimeAdminSession(adminCfg)
-			}
-			if aclSt, err := aclStore.GetSecurityACLSettings(context.Background()); err == nil {
-				s.syncRuntimeACLAndSession(aclSt)
-			}
-		}
-	}
+	s.ReloadRuntimeState(context.Background())
 	if u, ok := s.hub.(HubSessionUpdater); ok && u != nil {
 		u.SetSessionValidator(s.ValidateSessionClaims)
 	}
@@ -225,28 +230,46 @@ func NewRouter(deps Dependencies) http.Handler {
 	r.Use(s.ipACLMiddleware)
 	r.Use(s.csrfMutationMiddleware)
 
-	// Health & Readiness
+	// Health (Container Liveness) & Readiness (LB / HA Active Primary Gate)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "ok",
+			"role":   s.currentHARole(),
+		})
 	})
 	r.Get("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !s.isPrimary() {
+			w.Header().Set("Retry-After", "5")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"status": "standby",
+				"role":   ha.RoleStandby,
+			})
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := s.store.Ping(ctx); err != nil {
 			writeProblem(w, r, http.StatusServiceUnavailable, "not_ready", "Database readiness check failed")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "ready",
+			"role":   s.currentHARole(),
+		})
 	})
 
-	// WebSocket Ingress (Probe WS uses token auth, Live WS uses session cookie)
+	// WebSocket Ingress (Probe WS uses token auth, Live WS uses session cookie; blocked while HA Standby)
 	if s.hub != nil {
-		r.Get("/ws/probe", s.hub.HandleProbeWS)
-		r.Get("/ws/live", s.hub.HandleLiveWS)
+		r.Group(func(ws chi.Router) {
+			ws.Use(s.standbyGuardMiddleware)
+			ws.Get("/ws/probe", s.hub.HandleProbeWS)
+			ws.Get("/ws/live", s.hub.HandleLiveWS)
+		})
 	}
 
 	// Public Auth, TV Kiosk, Isolated Read-Only Share & Protected API Routes (gzip compressed for JSON)
 	r.Group(func(api chi.Router) {
+		api.Use(s.standbyGuardMiddleware)
 		api.Use(middleware.Compress(5, "application/json", "application/problem+json"))
 
 		api.Post("/api/auth/login", s.handleLogin)
@@ -274,6 +297,7 @@ func NewRouter(deps Dependencies) http.Handler {
 			pr.Get("/api/targets/{id}/mtr", s.handleListTargetMTR)
 			pr.Get("/api/alerts/rules", s.handleListAlertRules)
 			pr.Get("/api/alerts/channels", s.handleListAlertChannels)
+			pr.Get("/api/alerts/routes", s.handleListNotificationRoutes)
 			pr.Get("/api/alerts/incidents", s.handleListIncidents)
 
 			// Operational Target & Alert Management (admin + operator; 403 for readonly)
@@ -304,6 +328,7 @@ func NewRouter(deps Dependencies) http.Handler {
 				ar.Use(s.requireAdmin)
 
 				ar.Put("/api/auth/password", s.handleUpdatePassword)
+				ar.Get("/api/cluster/status", s.handleGetClusterStatus)
 
 				ar.Post("/api/tv/presets", s.handleCreateTVPreset)
 				ar.Put("/api/tv/presets/{id}", s.handleUpdateTVPreset)
@@ -328,6 +353,11 @@ func NewRouter(deps Dependencies) http.Handler {
 				ar.Delete("/api/alerts/channels/{id}", s.handleDeleteAlertChannel)
 				ar.Post("/api/alerts/channels/{id}/test", s.handleTestAlertChannel)
 
+				ar.Post("/api/alerts/routes", s.handleCreateNotificationRoute)
+				ar.Put("/api/alerts/routes/{id}", s.handleUpdateNotificationRoute)
+				ar.Delete("/api/alerts/routes/{id}", s.handleDeleteNotificationRoute)
+				ar.Post("/api/alerts/routes/{id}/test", s.handleTestNotificationRoute)
+
 				ar.Put("/api/alerts/status", s.handleSetAlertingStatus)
 				ar.Delete("/api/alerts/incidents", s.handleClearIncidents)
 
@@ -344,7 +374,51 @@ func NewRouter(deps Dependencies) http.Handler {
 		})
 	})
 
-	return r
+	return s, r
+}
+
+// ReloadRuntimeState refreshes in-memory TV security, session versions, and IP ACL policy from PostgreSQL
+// (called on startup and whenever an HA standby node promotes to primary).
+func (s *Server) ReloadRuntimeState(ctx context.Context) {
+	if s.store == nil {
+		return
+	}
+	if st, err := s.store.GetSettings(ctx); err == nil {
+		s.syncRuntimeTVSecurityFromSettings(st)
+	}
+	if aclStore, ok := s.store.(SecurityACLStore); ok {
+		if adminCfg, err := aclStore.GetAdminConfig(ctx); err == nil {
+			s.syncRuntimeAdminSession(adminCfg)
+		}
+		if aclSt, err := aclStore.GetSecurityACLSettings(ctx); err == nil {
+			s.syncRuntimeACLAndSession(aclSt)
+		}
+	}
+}
+
+func (s *Server) isPrimary() bool {
+	if s.haRole == nil {
+		return true
+	}
+	return s.haRole.IsPrimary()
+}
+
+func (s *Server) currentHARole() string {
+	if s.haRole == nil {
+		return ha.RolePrimary
+	}
+	return s.haRole.Role()
+}
+
+func (s *Server) standbyGuardMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isPrimary() {
+			w.Header().Set("Retry-After", "5")
+			writeProblem(w, r, http.StatusServiceUnavailable, "standby_node", "Node is running in HA standby mode; route traffic to the active primary")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 type ctxKey string

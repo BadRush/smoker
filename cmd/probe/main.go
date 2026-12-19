@@ -60,6 +60,7 @@ func main() {
 	slog.Info(
 		"smoker probe starting",
 		"central_url", cfg.CentralURL,
+		"central_urls", cfg.CentralURLs,
 		"data_dir", cfg.DataDir,
 		"source_ip4", cfg.SourceIP4,
 		"source_ip6", cfg.SourceIP6,

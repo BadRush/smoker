@@ -14,6 +14,7 @@ import (
 
 type ProbeConfig struct {
 	CentralURL     string
+	CentralURLs    []string
 	ProbeToken     string
 	DataDir        string
 	MaxBufferMB    int
@@ -53,13 +54,42 @@ func parseSourceIPConfig() (src4, src6 net.IP, err error) {
 	return src4, src6, nil
 }
 
+// ParseCentralURLs builds an ordered, deduplicated list of Central WebSocket URLs
+// from CENTRAL_URL (primary) and CENTRAL_URLS (comma-separated failover list).
+func ParseCentralURLs(primary, listRaw string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	add(primary)
+	for _, part := range strings.Split(listRaw, ",") {
+		add(part)
+	}
+	return out
+}
+
 func LoadProbe() (ProbeConfig, error) {
 	src4, src6, err := parseSourceIPConfig()
 	if err != nil {
 		return ProbeConfig{}, err
 	}
+	urls := ParseCentralURLs(os.Getenv("CENTRAL_URL"), os.Getenv("CENTRAL_URLS"))
+	primaryURL := ""
+	if len(urls) > 0 {
+		primaryURL = urls[0]
+	}
 	cfg := ProbeConfig{
-		CentralURL:     strings.TrimSpace(os.Getenv("CENTRAL_URL")),
+		CentralURL:     primaryURL,
+		CentralURLs:    urls,
 		ProbeToken:     strings.TrimSpace(os.Getenv("PROBE_TOKEN")),
 		DataDir:        getEnvDefault("DATA_DIR", "/data"),
 		MaxBufferMB:    getEnvInt("MAX_BUFFER_MB", 1024),
@@ -69,8 +99,8 @@ func LoadProbe() (ProbeConfig, error) {
 		SourceIP4:      src4,
 		SourceIP6:      src6,
 	}
-	if cfg.CentralURL == "" {
-		return cfg, fmt.Errorf("CENTRAL_URL is required")
+	if len(cfg.CentralURLs) == 0 {
+		return cfg, fmt.Errorf("CENTRAL_URL or CENTRAL_URLS is required")
 	}
 	if cfg.ProbeToken == "" {
 		return cfg, fmt.Errorf("PROBE_TOKEN is required")

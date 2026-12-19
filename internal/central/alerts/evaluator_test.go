@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -288,10 +289,17 @@ type fakeAlertStore struct {
 	targets          []db.Target
 	groups           []db.TargetGroup
 	channels         []db.AlertChannel
+	routes           []db.NotificationRoute
 	incidents        []db.Incident
 	mtrSnapshots     map[uuid.UUID][]db.MTRSnapshot
 	alertingDisabled bool
 	settings         *db.SystemSettings
+}
+
+func (f *fakeAlertStore) ListNotificationRoutes(context.Context) ([]db.NotificationRoute, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]db.NotificationRoute(nil), f.routes...), nil
 }
 
 func (f *fakeAlertStore) ListGroups(context.Context) ([]db.TargetGroup, error) {
@@ -2093,5 +2101,242 @@ func TestEvaluatorConcurrentClearIncidentStateNoRaceOrPanic(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestResolveDeliveryTargetsPriorityAndDedupe(t *testing.T) {
+	t1 := uuid.New()
+	t2 := uuid.New()
+	g1 := uuid.New()
+	g2 := uuid.New()
+	chInternal := uuid.New()
+	chClient := uuid.New()
+	chRule := uuid.New()
+	chDefault := uuid.New()
+	th101 := int64(101)
+	th202 := int64(202)
+	th999 := int64(999)
+
+	routes := []db.NotificationRoute{
+		{ID: uuid.New(), ScopeType: "target", TargetID: &t1, ChannelID: chInternal, TelegramThreadID: &th101, SeverityFilter: "all", Enabled: true},
+		{ID: uuid.New(), ScopeType: "target", TargetID: &t1, ChannelID: chInternal, TelegramThreadID: &th101, SeverityFilter: "critical", Enabled: true}, // duplicate -> deduped keeping "all"
+		{ID: uuid.New(), ScopeType: "target", TargetID: &t1, ChannelID: chClient, SeverityFilter: "critical", Enabled: true},
+		{ID: uuid.New(), ScopeType: "target", TargetID: &t2, ChannelID: chClient, SeverityFilter: "all", Enabled: false}, // disabled -> ignored
+		{ID: uuid.New(), ScopeType: "group", GroupID: &g1, ChannelID: chInternal, TelegramThreadID: &th202, SeverityFilter: "all", Enabled: true},
+		{ID: uuid.New(), ScopeType: "default", ChannelID: chDefault, TelegramThreadID: &th999, SeverityFilter: "inherit", Enabled: true},
+	}
+
+	// 1. Target route overrides Group route and deduplicates (channel, thread)
+	gotTarget := ResolveDeliveryTargets(&t1, &g1, []uuid.UUID{chRule}, nil, routes)
+	if len(gotTarget) != 2 {
+		t.Fatalf("target route count = %d, want 2: %+v", len(gotTarget), gotTarget)
+	}
+	if gotTarget[0].ChannelID != chInternal || gotTarget[0].ThreadIDOverride == nil || *gotTarget[0].ThreadIDOverride != 101 || gotTarget[0].SeverityFilter != "all" {
+		t.Fatalf("unexpected target route[0]: %+v", gotTarget[0])
+	}
+	if gotTarget[1].ChannelID != chClient || gotTarget[1].SeverityFilter != "critical" {
+		t.Fatalf("unexpected target route[1]: %+v", gotTarget[1])
+	}
+
+	// 2. Disabled target route falls through to Group route
+	gotGroup := ResolveDeliveryTargets(&t2, &g1, []uuid.UUID{chRule}, nil, routes)
+	if len(gotGroup) != 1 || gotGroup[0].ChannelID != chInternal || gotGroup[0].ThreadIDOverride == nil || *gotGroup[0].ThreadIDOverride != 202 {
+		t.Fatalf("expected group route thread 202, got %+v", gotGroup)
+	}
+
+	// 3. Unmatched group falls through to legacy Rule channel
+	gotLegacy := ResolveDeliveryTargets(&t2, &g2, []uuid.UUID{chRule}, nil, routes)
+	if len(gotLegacy) != 1 || gotLegacy[0].ChannelID != chRule || gotLegacy[0].SeverityFilter != "inherit" {
+		t.Fatalf("expected legacy rule channel, got %+v", gotLegacy)
+	}
+
+	// 4. Unmatched target/group with no legacy channels falls through to Default route
+	gotDefault := ResolveDeliveryTargets(&t2, &g2, nil, nil, routes)
+	if len(gotDefault) != 1 || gotDefault[0].ChannelID != chDefault || gotDefault[0].ThreadIDOverride == nil || *gotDefault[0].ThreadIDOverride != 999 {
+		t.Fatalf("expected default fallback route thread 999, got %+v", gotDefault)
+	}
+
+	// 5. No routes and no legacy channels returns nil (all enabled channels fallback)
+	gotAll := ResolveDeliveryTargets(&t2, &g2, nil, nil, nil)
+	if gotAll != nil {
+		t.Fatalf("expected nil fallback to all channels, got %+v", gotAll)
+	}
+}
+
+func TestEvaluatorMultiBotTopicRoutingAndReplyIsolation(t *testing.T) {
+	t.Parallel()
+
+	type tgCall struct {
+		path    string
+		chatID  string
+		thread  int64
+		replyTo int64
+		text    string
+	}
+	var mu sync.Mutex
+	var calls []tgCall
+	var nextMsgID int64 = 1000
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		nextMsgID++
+		id := nextMsgID
+		th, _ := body["message_thread_id"].(float64)
+		rep, _ := body["reply_to_message_id"].(float64)
+		chat, _ := body["chat_id"].(string)
+		txt, _ := body["text"].(string)
+		calls = append(calls, tgCall{
+			path:    r.URL.Path,
+			chatID:  chat,
+			thread:  int64(th),
+			replyTo: int64(rep),
+			text:    txt,
+		})
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, id)
+	}))
+	defer srv.Close()
+
+	aesKey := auth.DeriveAESKey("test-aes-secret-topics-32-chars-!!")
+	encInternal, _ := auth.EncryptAESGCM(aesKey, []byte(`{"bot_token":"INT:BOT","chat_id":"-100111"}`))
+	encClient, _ := auth.EncryptAESGCM(aesKey, []byte(`{"bot_token":"CLI:BOT","chat_id":"-100222"}`))
+
+	p1 := uuid.New()
+	gCust := uuid.New()
+	tVIP := uuid.New()
+	chInternal := uuid.New()
+	chClient := uuid.New()
+	th101 := int64(101)
+	th202 := int64(202)
+
+	store := &fakeAlertStore{
+		probes: []db.Probe{{ID: p1, Name: "Probe-JKT", Status: "online"}},
+		groups: []db.TargetGroup{{ID: gCust, Name: "Customer"}},
+		targets: []db.Target{{
+			ID:              tVIP,
+			GroupID:         &gCust,
+			Name:            "VIP-Client-A",
+			Host:            "198.51.100.10",
+			IntervalSec:     5,
+			Enabled:         true,
+			AlertsEnabled:   true,
+			AssignAllProbes: true,
+		}},
+		channels: []db.AlertChannel{
+			{ID: chInternal, Type: "telegram", Name: "Internal NOC Bot", ConfigEncrypted: encInternal, SeverityFilter: "all", Enabled: true},
+			{ID: chClient, Type: "telegram", Name: "Client Bot", ConfigEncrypted: encClient, SeverityFilter: "all", Enabled: true},
+		},
+		routes: []db.NotificationRoute{
+			// 1 bot routed to 2 distinct topics (101 & 202), plus 2nd client bot with critical-only filter!
+			{ID: uuid.New(), ScopeType: "group", GroupID: &gCust, ChannelID: chInternal, TelegramThreadID: &th101, TopicLabel: "Escalation", SeverityFilter: "all", Enabled: true},
+			{ID: uuid.New(), ScopeType: "group", GroupID: &gCust, ChannelID: chInternal, TelegramThreadID: &th202, TopicLabel: "Customer", SeverityFilter: "all", Enabled: true},
+			{ID: uuid.New(), ScopeType: "group", GroupID: &gCust, ChannelID: chClient, SeverityFilter: "critical", Enabled: true},
+		},
+		rules: []db.AlertRule{{
+			ID:              uuid.New(),
+			Name:            "Global Packet Loss",
+			Metric:          "loss_pct",
+			ThresholdValue:  10,
+			DurationSec:     30,
+			QuorumMinProbes: 1,
+			ConfirmSec:      1,
+			RecoverSec:      0,
+			Enabled:         true,
+		}},
+	}
+
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	cache := ingest.NewRollingCache(10 * time.Minute)
+	ev := NewEvaluator(store, cache, nil, NewNotifierWithHTTP(srv.Client(), srv.URL), aesKey, func() time.Time { return now })
+	ev.SetSyncDispatch(true)
+
+	// Phase 1: WARN (20% loss = 1 lost out of 5 samples) -> Internal bot posts to topic 101 AND topic 202; Client bot (critical-only route) gets 0!
+	rtt := int32(10000)
+	for i := 0; i < 5; i++ {
+		ts := now.Add(-time.Duration(i*5) * time.Second)
+		lost := i == 0
+		var rttPtr *int32
+		if !lost {
+			rttPtr = &rtt
+		}
+		cache.Add(p1, tVIP, ts, rttPtr, 0, lost, now)
+	}
+	if err := ev.EvaluateOnce(context.Background()); err != nil {
+		t.Fatalf("eval warn #1: %v", err)
+	}
+	now = now.Add(2 * time.Second)
+	if err := ev.EvaluateOnce(context.Background()); err != nil {
+		t.Fatalf("eval warn #2: %v", err)
+	}
+
+	mu.Lock()
+	if len(calls) != 2 {
+		t.Fatalf("after WARN expected 2 calls (threads 101 & 202 on internal bot only), got %d: %+v", len(calls), calls)
+	}
+	if calls[0].chatID != "-100111" || calls[0].thread != 101 || calls[0].replyTo != 0 {
+		t.Fatalf("unexpected call[0]: %+v", calls[0])
+	}
+	if calls[1].chatID != "-100111" || calls[1].thread != 202 || calls[1].replyTo != 0 {
+		t.Fatalf("unexpected call[1]: %+v", calls[1])
+	}
+	mu.Unlock()
+
+	// Phase 2: Escalate to CRITICAL (100% loss) -> Internal bot replies independently in 101 (to msg 1001) & 202 (to msg 1002); Client bot receives initial FIRING!
+	now = now.Add(40 * time.Second)
+	for i := 0; i < 6; i++ {
+		ts := now.Add(-time.Duration(i*5) * time.Second)
+		cache.Add(p1, tVIP, ts, nil, 0, true, now)
+	}
+	if err := ev.EvaluateOnce(context.Background()); err != nil {
+		t.Fatalf("eval crit #1: %v", err)
+	}
+	now = now.Add(2 * time.Second)
+	if err := ev.EvaluateOnce(context.Background()); err != nil {
+		t.Fatalf("eval crit #2: %v", err)
+	}
+
+	mu.Lock()
+	if len(calls) != 5 {
+		t.Fatalf("after CRITICAL expected 5 total calls (+3), got %d: %+v", len(calls), calls)
+	}
+	// Topic 101 reply targets msg 1001; Topic 202 reply targets msg 1002; Client bot has replyTo=0!
+	if calls[2].thread != 101 || calls[2].replyTo != 1001 {
+		t.Fatalf("topic 101 escalation reply mismatch: %+v (want thread=101 replyTo=1001)", calls[2])
+	}
+	if calls[3].thread != 202 || calls[3].replyTo != 1002 {
+		t.Fatalf("topic 202 escalation reply mismatch: %+v (want thread=202 replyTo=1002)", calls[3])
+	}
+	if calls[4].chatID != "-100222" || calls[4].thread != 0 || calls[4].replyTo != 0 {
+		t.Fatalf("client bot critical delivery mismatch: %+v", calls[4])
+	}
+	mu.Unlock()
+
+	// Phase 3: Recover -> All 3 destinations receive RESOLVED with their own isolated reply_to_message_id (1001, 1002, 1005)!
+	now = now.Add(40 * time.Second)
+	for i := 0; i < 6; i++ {
+		ts := now.Add(-time.Duration(i*5) * time.Second)
+		cache.Add(p1, tVIP, ts, &rtt, 0, false, now)
+	}
+	if err := ev.EvaluateOnce(context.Background()); err != nil {
+		t.Fatalf("eval resolve: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 8 {
+		t.Fatalf("after RESOLVED expected 8 total calls (+3), got %d: %+v", len(calls), calls)
+	}
+	if calls[5].thread != 101 || calls[5].replyTo != 1001 {
+		t.Fatalf("topic 101 resolve reply mismatch: %+v", calls[5])
+	}
+	if calls[6].thread != 202 || calls[6].replyTo != 1002 {
+		t.Fatalf("topic 202 resolve reply mismatch: %+v", calls[6])
+	}
+	if calls[7].chatID != "-100222" || calls[7].replyTo != 1005 {
+		t.Fatalf("client bot resolve reply mismatch: %+v", calls[7])
+	}
+}
+
 
 

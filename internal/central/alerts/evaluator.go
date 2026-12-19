@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"smoker/internal/central/auth"
 	"smoker/internal/central/db"
+	"smoker/internal/central/ha"
 	"smoker/internal/central/ingest"
 	"smoker/internal/central/wshub"
 	"smoker/internal/protocol"
@@ -49,6 +50,11 @@ type AlertSettingsStore interface {
 // GroupStore is an optional extension implemented by db.Store to enrich alerts with target group names.
 type GroupStore interface {
 	ListGroups(ctx context.Context) ([]db.TargetGroup, error)
+}
+
+// NotificationRouteStore is an optional extension implemented by db.Store to resolve topic/channel routes.
+type NotificationRouteStore interface {
+	ListNotificationRoutes(ctx context.Context) ([]db.NotificationRoute, error)
 }
 
 // QuorumEvalResult is pure domain output used both in production and deterministic unit tests.
@@ -144,6 +150,125 @@ func ResolveEffectiveChannelIDs(ruleChannels, groupDefaultChannels []uuid.UUID) 
 	if len(groupDefaultChannels) > 0 {
 		return groupDefaultChannels
 	}
+	return nil
+}
+
+func cloneThreadIDPtr(in *int64) *int64 {
+	if in == nil || *in <= 0 {
+		return nil
+	}
+	v := *in
+	return &v
+}
+
+func dedupeDeliveryTargets(in []ResolvedDeliveryTarget) []ResolvedDeliveryTarget {
+	if len(in) <= 1 {
+		return in
+	}
+	type dKey struct {
+		channelID   uuid.UUID
+		hasOverride bool
+		threadID    int64
+	}
+	idxByKey := make(map[dKey]int, len(in))
+	out := make([]ResolvedDeliveryTarget, 0, len(in))
+	for _, dt := range in {
+		if dt.ChannelID == uuid.Nil {
+			continue
+		}
+		k := dKey{channelID: dt.ChannelID}
+		if dt.ThreadIDOverride != nil && *dt.ThreadIDOverride > 0 {
+			k.hasOverride = true
+			k.threadID = *dt.ThreadIDOverride
+		}
+		if idx, exists := idxByKey[k]; exists {
+			// If duplicate routes point to the same (channel, thread), prefer broader severity ("all" > "inherit" > "critical").
+			if out[idx].SeverityFilter == "critical" && dt.SeverityFilter != "critical" {
+				out[idx].SeverityFilter = dt.SeverityFilter
+			} else if out[idx].SeverityFilter == "inherit" && dt.SeverityFilter == "all" {
+				out[idx].SeverityFilter = "all"
+			}
+			continue
+		}
+		idxByKey[k] = len(out)
+		out = append(out, dt)
+	}
+	return out
+}
+
+// ResolveDeliveryTargets computes deterministic notification destinations in priority order:
+// 1) Enabled Target-scoped notification routes matching targetID
+// 2) Enabled Group-scoped notification routes matching groupID
+// 3) Explicit AlertRule.ChannelIDs or legacy TargetGroup.DefaultChannelIDs
+// 4) Enabled Default-scoped notification routes
+// 5) Empty slice (fallback to all enabled channels).
+func ResolveDeliveryTargets(
+	targetID *uuid.UUID,
+	groupID *uuid.UUID,
+	ruleChannels []uuid.UUID,
+	groupDefaultChannels []uuid.UUID,
+	routes []db.NotificationRoute,
+) []ResolvedDeliveryTarget {
+	if targetID != nil && *targetID != uuid.Nil {
+		var matched []ResolvedDeliveryTarget
+		for _, r := range routes {
+			if !r.Enabled || r.ScopeType != "target" || r.TargetID == nil || *r.TargetID != *targetID {
+				continue
+			}
+			matched = append(matched, ResolvedDeliveryTarget{
+				ChannelID:        r.ChannelID,
+				ThreadIDOverride: cloneThreadIDPtr(r.TelegramThreadID),
+				SeverityFilter:   r.SeverityFilter,
+			})
+		}
+		if len(matched) > 0 {
+			return dedupeDeliveryTargets(matched)
+		}
+	}
+
+	if groupID != nil && *groupID != uuid.Nil {
+		var matched []ResolvedDeliveryTarget
+		for _, r := range routes {
+			if !r.Enabled || r.ScopeType != "group" || r.GroupID == nil || *r.GroupID != *groupID {
+				continue
+			}
+			matched = append(matched, ResolvedDeliveryTarget{
+				ChannelID:        r.ChannelID,
+				ThreadIDOverride: cloneThreadIDPtr(r.TelegramThreadID),
+				SeverityFilter:   r.SeverityFilter,
+			})
+		}
+		if len(matched) > 0 {
+			return dedupeDeliveryTargets(matched)
+		}
+	}
+
+	if legacy := ResolveEffectiveChannelIDs(ruleChannels, groupDefaultChannels); len(legacy) > 0 {
+		out := make([]ResolvedDeliveryTarget, 0, len(legacy))
+		for _, chID := range legacy {
+			out = append(out, ResolvedDeliveryTarget{
+				ChannelID:      chID,
+				SeverityFilter: "inherit",
+			})
+		}
+		return dedupeDeliveryTargets(out)
+	}
+
+	var defaults []ResolvedDeliveryTarget
+	for _, r := range routes {
+		if !r.Enabled || r.ScopeType != "default" {
+			continue
+		}
+		defaults = append(defaults, ResolvedDeliveryTarget{
+			ChannelID:        r.ChannelID,
+			ThreadIDOverride: cloneThreadIDPtr(r.TelegramThreadID),
+			SeverityFilter:   r.SeverityFilter,
+		})
+	}
+	if len(defaults) > 0 {
+		return dedupeDeliveryTargets(defaults)
+	}
+
 	return nil
 }
 
@@ -260,6 +385,7 @@ type Evaluator struct {
 	syncDispatch       bool
 	publicBaseURL      string
 	shareSigningSecret string
+	roleProvider       ha.RoleProvider
 
 	mu         sync.Mutex
 	states     map[alertStateKey]*holddownState
@@ -345,6 +471,22 @@ func (e *Evaluator) buildAlertGraphURL(
 	return base + "/share/" + tok
 }
 
+func (e *Evaluator) SetRoleProvider(rp ha.RoleProvider) {
+	e.mu.Lock()
+	e.roleProvider = rp
+	e.mu.Unlock()
+}
+
+func (e *Evaluator) isPrimary() bool {
+	e.mu.Lock()
+	rp := e.roleProvider
+	e.mu.Unlock()
+	if rp == nil {
+		return true
+	}
+	return rp.IsPrimary()
+}
+
 func (e *Evaluator) Run(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -354,6 +496,10 @@ func (e *Evaluator) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if !e.isPrimary() {
+				e.pruneStates(nil)
+				continue
+			}
 			if err := e.EvaluateOnce(ctx); err != nil {
 				slog.Warn("alert evaluation cycle failed", "err", err)
 			}
@@ -585,6 +731,14 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 			}
 		}
 	}
+	var routes []db.NotificationRoute
+	if rs, ok := e.store.(NotificationRouteStore); ok {
+		if loaded, err := rs.ListNotificationRoutes(ctx); err == nil {
+			routes = loaded
+		} else {
+			slog.Warn("list notification routes failed", "err", err)
+		}
+	}
 
 	openByKey := make(map[alertStateKey]db.Incident, len(openList))
 	for _, inc := range openList {
@@ -607,7 +761,7 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 			key := alertStateKey{ruleID: rule.ID, targetID: uuid.Nil}
 			activeKeys[key] = true
 			existingOpen, isOpen := openByKey[key]
-			e.evalProbeOffline(ctx, rule, probes, key, existingOpen, isOpen, now, effectiveBaseURL, effectiveTimezone, defaultCritSec, defaultWarnSec)
+			e.evalProbeOffline(ctx, rule, probes, routes, key, existingOpen, isOpen, now, effectiveBaseURL, effectiveTimezone, defaultCritSec, defaultWarnSec)
 			continue
 		}
 
@@ -713,12 +867,14 @@ func (e *Evaluator) EvaluateOnce(ctx context.Context) error {
 					groupDefaultChannels = grp.DefaultChannelIDs
 				}
 			}
-			effectiveChannels := ResolveEffectiveChannelIDs(rule.ChannelIDs, groupDefaultChannels)
 			tid := target.ID
+			effectiveChannels := ResolveEffectiveChannelIDs(rule.ChannelIDs, groupDefaultChannels)
+			deliveryTargets := ResolveDeliveryTargets(&tid, target.GroupID, rule.ChannelIDs, groupDefaultChannels, routes)
 			isMuted := target.MutedUntil != nil && now.Before(*target.MutedUntil)
 			e.reconcileIncidentState(ctx, incidentEvalInput{
 				rule:                 rule,
 				channelIDs:           effectiveChannels,
+				deliveryTargets:      deliveryTargets,
 				publicBaseURL:        effectiveBaseURL,
 				alertLinkMode:        effectiveAlertLinkMode,
 				shareLinkTTLHours:    effectiveShareTTLHours,
@@ -788,6 +944,7 @@ func formatTargetProtocol(probeType, portOrPath string) string {
 type incidentEvalInput struct {
 	rule               db.AlertRule
 	channelIDs         []uuid.UUID
+	deliveryTargets    []ResolvedDeliveryTarget
 	publicBaseURL      string
 	alertLinkMode      string
 	shareLinkTTLHours  int
@@ -964,6 +1121,7 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 			DurationSec:      elapsedSec,
 			Timestamp:        now.Format(time.RFC3339),
 			ChannelIDs:       in.channelIDs,
+			DeliveryTargets:  in.deliveryTargets,
 		})
 		if e.hub != nil && in.targetID != nil {
 			e.hub.BroadcastUI("matrix", protocol.LiveEvent{
@@ -1068,6 +1226,7 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 			DurationSec:        durSec,
 			Timestamp:          now.Format(time.RFC3339),
 			ChannelIDs:         in.channelIDs,
+			DeliveryTargets:    in.deliveryTargets,
 		})
 	}
 	if e.hub != nil && in.targetID != nil {
@@ -1083,6 +1242,7 @@ func (e *Evaluator) evalProbeOffline(
 	ctx context.Context,
 	rule db.AlertRule,
 	probes []db.Probe,
+	routes []db.NotificationRoute,
 	key alertStateKey,
 	existingOpen db.Incident,
 	isOpen bool,
@@ -1132,28 +1292,31 @@ func (e *Evaluator) evalProbeOffline(
 		effectiveQuorum = 1
 	}
 
+	deliveryTargets := ResolveDeliveryTargets(nil, nil, rule.ChannelIDs, nil, routes)
+
 	e.reconcileIncidentState(ctx, incidentEvalInput{
 		rule:               rule,
 		channelIDs:         rule.ChannelIDs,
+		deliveryTargets:    deliveryTargets,
 		publicBaseURL:      publicBaseURL,
 		timezone:           timezone,
 		defaultConfirmCrit: defaultCritSec,
 		defaultConfirmWarn: defaultWarnSec,
 		targetID:           nil,
 		targetName:         "Monitoring Probes",
-		key:             key,
-		existingOpen:    existingOpen,
-		isOpen:          isOpen,
-		breached:        len(offlineNames) >= effectiveQuorum,
-		breachingProbes: offlineNames,
-		probeBreakdown:  breakdown,
-		peakVal:         maxOfflineSec,
-		effectiveQuorum: effectiveQuorum,
-		totalProbes:     len(probes),
-		onlineProbes:    onlineCount,
-		canResolve:      true,
-		resolvedSummary: "Probes back online after ",
-		now:             now,
+		key:                key,
+		existingOpen:       existingOpen,
+		isOpen:             isOpen,
+		breached:           len(offlineNames) >= effectiveQuorum,
+		breachingProbes:    offlineNames,
+		probeBreakdown:     breakdown,
+		peakVal:            maxOfflineSec,
+		effectiveQuorum:    effectiveQuorum,
+		totalProbes:        len(probes),
+		onlineProbes:       onlineCount,
+		canResolve:         true,
+		resolvedSummary:    "Probes back online after ",
+		now:                now,
 	})
 }
 
@@ -1184,15 +1347,36 @@ func channelHasPriorDelivery(msg AlertMessage, chKey string) bool {
 		msg.ReplyToByChannel["esc:"+chKey] > 0
 }
 
-func channelAcceptsAlert(ch db.AlertChannel, msg AlertMessage) bool {
+func effectiveSeverityFilter(channelFilter, routeFilter string) string {
+	switch strings.ToLower(strings.TrimSpace(routeFilter)) {
+	case "all":
+		return "all"
+	case "critical":
+		return "critical"
+	default:
+		return channelFilter
+	}
+}
+
+func deliveryStateKey(channelID uuid.UUID, channelDefaultThreadID int64, threadOverride *int64) (effectiveThreadID int64, stateKey string) {
+	effectiveThreadID = channelDefaultThreadID
+	if threadOverride != nil && *threadOverride > 0 {
+		effectiveThreadID = *threadOverride
+		if *threadOverride != channelDefaultThreadID {
+			return effectiveThreadID, fmt.Sprintf("%s#t%d", channelID.String(), effectiveThreadID)
+		}
+	}
+	return effectiveThreadID, channelID.String()
+}
+
+func deliveryAcceptsAlert(severityFilter, chKey string, msg AlertMessage) bool {
 	if msg.Status == "TEST" || msg.Severity == "test" {
 		return true
 	}
-	chKey := ch.ID.String()
 	if (msg.Status == "RESOLVED" || msg.Severity == "ok") && msg.PartialInitialOnly {
 		return channelHasPriorDelivery(msg, chKey)
 	}
-	filter := strings.ToLower(strings.TrimSpace(ch.SeverityFilter))
+	filter := strings.ToLower(strings.TrimSpace(severityFilter))
 	if filter != "critical" {
 		return true
 	}
@@ -1208,6 +1392,16 @@ func channelAcceptsAlert(ch db.AlertChannel, msg AlertMessage) bool {
 	return resolveEffectiveSeverity(msg) == "critical"
 }
 
+func channelAcceptsAlert(ch db.AlertChannel, msg AlertMessage) bool {
+	return deliveryAcceptsAlert(ch.SeverityFilter, ch.ID.String(), msg)
+}
+
+type deliveryPlan struct {
+	channel        db.AlertChannel
+	threadOverride *int64
+	severityFilter string
+}
+
 func (e *Evaluator) sendToMatchingChannels(ctx context.Context, now time.Time, isInitialRetry bool, msg AlertMessage) {
 	channels, err := e.store.ListAlertChannels(ctx)
 	if err != nil {
@@ -1215,11 +1409,45 @@ func (e *Evaluator) sendToMatchingChannels(ctx context.Context, now time.Time, i
 		return
 	}
 
-	var allowed map[uuid.UUID]bool
-	if len(msg.ChannelIDs) > 0 {
-		allowed = make(map[uuid.UUID]bool, len(msg.ChannelIDs))
-		for _, id := range msg.ChannelIDs {
-			allowed[id] = true
+	channelsByID := make(map[uuid.UUID]db.AlertChannel, len(channels))
+	for _, ch := range channels {
+		channelsByID[ch.ID] = ch
+	}
+
+	var plans []deliveryPlan
+	if len(msg.DeliveryTargets) > 0 {
+		plans = make([]deliveryPlan, 0, len(msg.DeliveryTargets))
+		for _, dt := range msg.DeliveryTargets {
+			ch, ok := channelsByID[dt.ChannelID]
+			if !ok || !ch.Enabled {
+				continue
+			}
+			plans = append(plans, deliveryPlan{
+				channel:        ch,
+				threadOverride: dt.ThreadIDOverride,
+				severityFilter: effectiveSeverityFilter(ch.SeverityFilter, dt.SeverityFilter),
+			})
+		}
+	} else {
+		var allowed map[uuid.UUID]bool
+		if len(msg.ChannelIDs) > 0 {
+			allowed = make(map[uuid.UUID]bool, len(msg.ChannelIDs))
+			for _, id := range msg.ChannelIDs {
+				allowed[id] = true
+			}
+		}
+		plans = make([]deliveryPlan, 0, len(channels))
+		for _, ch := range channels {
+			if !ch.Enabled {
+				continue
+			}
+			if allowed != nil && !allowed[ch.ID] {
+				continue
+			}
+			plans = append(plans, deliveryPlan{
+				channel:        ch,
+				severityFilter: ch.SeverityFilter,
+			})
 		}
 	}
 
@@ -1228,20 +1456,50 @@ func (e *Evaluator) sendToMatchingChannels(ctx context.Context, now time.Time, i
 		sevLevel = 2
 	}
 
+	secretsByID := make(map[uuid.UUID]ChannelSecret, len(plans))
+	failedDecrypt := make(map[uuid.UUID]bool)
+	sentDedupe := make(map[string]bool, len(plans))
+
 	newMsgIDs := make(map[string]int64)
 	failed := 0
 
-	for _, ch := range channels {
-		if !ch.Enabled {
-			continue
+	for _, plan := range plans {
+		ch := plan.channel
+		sec, hasSec := secretsByID[ch.ID]
+		if !hasSec {
+			if failedDecrypt[ch.ID] {
+				failed++
+				continue
+			}
+			plain, err := auth.DecryptAESGCM(e.aesKey, ch.ConfigEncrypted)
+			if err != nil {
+				slog.Warn("decrypt channel config failed", "channel_id", ch.ID, "err", err)
+				failedDecrypt[ch.ID] = true
+				failed++
+				continue
+			}
+			if err := json.Unmarshal(plain, &sec); err != nil {
+				failedDecrypt[ch.ID] = true
+				failed++
+				continue
+			}
+			secretsByID[ch.ID] = sec
 		}
-		if allowed != nil && !allowed[ch.ID] {
-			continue
-		}
-		if !channelAcceptsAlert(ch, msg) {
-			continue
-		}
+
+		effectiveThreadID := sec.ThreadID
 		chKey := ch.ID.String()
+		if ch.Type == "telegram" {
+			effectiveThreadID, chKey = deliveryStateKey(ch.ID, sec.ThreadID, plan.threadOverride)
+		}
+
+		if sentDedupe[chKey] {
+			continue
+		}
+		if !deliveryAcceptsAlert(plan.severityFilter, chKey, msg) {
+			continue
+		}
+		sentDedupe[chKey] = true
+
 		firedKey := "fired:" + chKey
 		escKey := "esc:" + chKey
 		sevKey := "sev:" + chKey
@@ -1253,28 +1511,16 @@ func (e *Evaluator) sendToMatchingChannels(ctx context.Context, now time.Time, i
 			sevDone = msg.ReplyToByChannel[sevKey]
 		}
 		perChMsg := msg
-		// If retrying an initial FIRING alert that already succeeded on this channel, skip duplicate send
-		// unless severity escalated from warn -> critical before all channels succeeded.
+		// If retrying an initial FIRING alert that already succeeded on this destination, skip duplicate send
+		// unless severity escalated from warn -> critical before all destinations succeeded.
 		if isInitialRetry && msg.Status == "FIRING" && (replyToID > 0 || firedDone > 0) {
 			if sevLevel <= 1 || sevDone >= 2 {
 				continue
 			}
 			perChMsg.Status = "ESCALATED"
 		}
-		// If retrying an ESCALATED alert that already succeeded on this channel, skip duplicate send.
+		// If retrying an ESCALATED alert that already succeeded on this destination, skip duplicate send.
 		if perChMsg.Status == "ESCALATED" && (escDone > 0 || sevDone >= 2) {
-			continue
-		}
-
-		plain, err := auth.DecryptAESGCM(e.aesKey, ch.ConfigEncrypted)
-		if err != nil {
-			slog.Warn("decrypt channel config failed", "channel_id", ch.ID, "err", err)
-			failed++
-			continue
-		}
-		var sec ChannelSecret
-		if err := json.Unmarshal(plain, &sec); err != nil {
-			failed++
 			continue
 		}
 
@@ -1287,7 +1533,7 @@ func (e *Evaluator) sendToMatchingChannels(ctx context.Context, now time.Time, i
 				effectiveReplyID = 0
 			}
 			var sentID int64
-			sentID, sendErr = e.notifier.SendTelegramWithReply(ctx, sec.BotToken, sec.ChatID, sec.ThreadID, effectiveReplyID, perChMsg)
+			sentID, sendErr = e.notifier.SendTelegramWithReply(ctx, sec.BotToken, sec.ChatID, effectiveThreadID, effectiveReplyID, perChMsg)
 			if sendErr == nil && sentID > 0 && replyToID == 0 && perChMsg.Status != "RESOLVED" {
 				newMsgIDs[chKey] = sentID
 			}
@@ -1298,7 +1544,7 @@ func (e *Evaluator) sendToMatchingChannels(ctx context.Context, now time.Time, i
 		}
 
 		if sendErr != nil {
-			slog.Warn("send alert failed", "channel_type", ch.Type, "channel_id", ch.ID, "err", sendErr)
+			slog.Warn("send alert failed", "channel_type", ch.Type, "channel_id", ch.ID, "thread_id", effectiveThreadID, "err", sendErr)
 			failed++
 			continue
 		}

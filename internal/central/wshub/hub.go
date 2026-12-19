@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"smoker/internal/central/auth"
 	"smoker/internal/central/db"
+	"smoker/internal/central/ha"
 	"smoker/internal/central/ingest"
 	"smoker/internal/protocol"
 )
@@ -54,6 +55,7 @@ type Hub struct {
 	nocTVKioskToken  string
 	allowedOrigins   []string
 	sessionValidator func(auth.Claims) bool
+	roleProvider     ha.RoleProvider
 
 	mu         sync.RWMutex
 	probes     map[uuid.UUID]*probeConn
@@ -105,6 +107,36 @@ func (h *Hub) SetSessionValidator(fn func(auth.Claims) bool) {
 	h.mu.Unlock()
 }
 
+func (h *Hub) SetRoleProvider(rp ha.RoleProvider) {
+	h.mu.Lock()
+	h.roleProvider = rp
+	h.mu.Unlock()
+}
+
+type HubRuntimeStats struct {
+	ConnectedProbes    int
+	ConnectedUIClients int
+}
+
+func (h *Hub) RuntimeStats() HubRuntimeStats {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return HubRuntimeStats{
+		ConnectedProbes:    len(h.probes),
+		ConnectedUIClients: len(h.uiClients),
+	}
+}
+
+func (h *Hub) isPrimary() bool {
+	h.mu.RLock()
+	rp := h.roleProvider
+	h.mu.RUnlock()
+	if rp == nil {
+		return true
+	}
+	return rp.IsPrimary()
+}
+
 func (h *Hub) validateSessionClaims(claims auth.Claims) bool {
 	h.mu.RLock()
 	fn := h.sessionValidator
@@ -141,6 +173,9 @@ func (h *Hub) RunStalenessMonitor(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if !h.isPrimary() {
+				continue
+			}
 			cutoff := time.Now().UTC().Add(-35 * time.Second)
 			staleIDs, err := h.store.MarkStaleProbesOffline(ctx, cutoff)
 			if err != nil {

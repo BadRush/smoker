@@ -618,7 +618,7 @@ export default function MatrixWallPage() {
             key: `probe:${p.id}`,
             probeId: p.id,
             title: p.name,
-            subtitle: [p.location_label, p.isp_asn].filter(Boolean).join(" · ") || undefined,
+            subtitle: p.location_label || undefined,
             badgeClass: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
             targets: probeTargets,
           });

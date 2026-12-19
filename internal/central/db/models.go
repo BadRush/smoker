@@ -22,7 +22,7 @@ type ProbeInUseError struct {
 }
 
 func (e *ProbeInUseError) Error() string {
-	return fmt.Sprintf("probe is the sole assigned probe for active target(s): %s", strings.Join(e.TargetNames, ", "))
+	return fmt.Sprintf("probe is assigned to target(s): %s", strings.Join(e.TargetNames, ", "))
 }
 
 func (e *ProbeInUseError) Unwrap() error {
@@ -37,17 +37,19 @@ type AdminUser struct {
 }
 
 type Probe struct {
-	ID                  uuid.UUID  `json:"id"`
-	Name                string     `json:"name"`
-	LocationLabel       string     `json:"location_label"`
-	ISPAsn              string     `json:"isp_asn"`
-	IsLocal             bool       `json:"is_local"`
-	Status              string     `json:"status"`
-	PendingBacklogCount int64      `json:"pending_backlog_count"`
-	ClockOffsetMs       float64    `json:"clock_offset_ms"`
-	LastSeenAt          *time.Time `json:"last_seen_at"`
-	AgentVersion        string     `json:"agent_version"`
-	CreatedAt           time.Time  `json:"created_at"`
+	ID                   uuid.UUID  `json:"id"`
+	Name                 string     `json:"name"`
+	LocationLabel        string     `json:"location_label"`
+	ISPAsn               string     `json:"isp_asn"`
+	IsLocal              bool       `json:"is_local"`
+	Status               string     `json:"status"`
+	PendingBacklogCount  int64      `json:"pending_backlog_count"`
+	ClockOffsetMs        float64    `json:"clock_offset_ms"`
+	LastSeenAt           *time.Time `json:"last_seen_at"`
+	AgentVersion         string     `json:"agent_version"`
+	AssignedTargetCount  int        `json:"assigned_target_count"`
+	MonitoredTargetCount int        `json:"monitored_target_count"`
+	CreatedAt            time.Time  `json:"created_at"`
 }
 
 type TargetGroup struct {
@@ -109,6 +111,31 @@ type AlertChannel struct {
 	SeverityFilter  string    `json:"severity_filter"`
 	Enabled         bool      `json:"enabled"`
 	CreatedAt       time.Time `json:"created_at"`
+}
+
+type NotificationRoute struct {
+	ID               uuid.UUID  `json:"id"`
+	ScopeType        string     `json:"scope_type"` // "target" | "group" | "default"
+	TargetID         *uuid.UUID `json:"target_id"`
+	GroupID          *uuid.UUID `json:"group_id"`
+	ChannelID        uuid.UUID  `json:"channel_id"`
+	TelegramThreadID *int64     `json:"telegram_thread_id"`
+	TopicLabel       string     `json:"topic_label"`
+	SeverityFilter   string     `json:"severity_filter"` // "inherit" | "all" | "critical"
+	Enabled          bool       `json:"enabled"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+}
+
+type NotificationRouteInput struct {
+	ScopeType        string
+	TargetID         *uuid.UUID
+	GroupID          *uuid.UUID
+	ChannelID        uuid.UUID
+	TelegramThreadID *int64
+	TopicLabel       string
+	SeverityFilter   string
+	Enabled          bool
 }
 
 type Incident struct {
@@ -256,10 +283,11 @@ type SecurityACLUpdateInput struct {
 }
 
 type DeleteChannelResult struct {
-	Deleted           bool     `json:"deleted"`
-	UpdatedGroupCount int      `json:"updated_group_count"`
-	UpdatedRuleCount  int      `json:"updated_rule_count"`
-	DisabledRuleNames []string `json:"disabled_rule_names"`
+	Deleted             bool     `json:"deleted"`
+	UpdatedGroupCount   int      `json:"updated_group_count"`
+	UpdatedRuleCount    int      `json:"updated_rule_count"`
+	AffectedRoutesCount int      `json:"affected_routes_count"`
+	DisabledRuleNames   []string `json:"disabled_rule_names"`
 }
 
 type TVPreset struct {

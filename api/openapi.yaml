@@ -176,6 +176,21 @@ paths:
       responses:
         '204':
           description: Deleted
+  /api/cluster/status:
+    get:
+      operationId: getClusterStatus
+      summary: Admin-only Central runtime, database, probe summary, and HA replication status
+      responses:
+        '200':
+          description: Live cluster status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterStatusResponse'
+        '401':
+          description: Unauthenticated
+        '403':
+          description: Admin role required
   /api/probes:
     get:
       operationId: listProbes
@@ -907,6 +922,94 @@ paths:
                     type: boolean
                   message:
                     type: string
+  /api/alerts/routes:
+    get:
+      operationId: listNotificationRoutes
+      responses:
+        '200':
+          description: Notification routing rules
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/NotificationRoute'
+    post:
+      operationId: createNotificationRoute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotificationRouteInput'
+      responses:
+        '201':
+          description: Created notification route
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationRoute'
+  /api/alerts/routes/{id}:
+    put:
+      operationId: updateNotificationRoute
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotificationRouteInput'
+      responses:
+        '200':
+          description: Updated notification route
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationRoute'
+    delete:
+      operationId: deleteNotificationRoute
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Deleted notification route
+  /api/alerts/routes/{id}/test:
+    post:
+      operationId: testNotificationRoute
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Test sent to route destination and topic
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, message]
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  thread_id:
+                    type: integer
+                    format: int64
   /api/alerts/status:
     put:
       operationId: setAlertingStatus
@@ -1217,6 +1320,96 @@ components:
           type: string
           description: New password (8..72 chars); omit to keep existing
         clear_sub_user: { type: boolean }
+    ClusterHAReplica:
+      type: object
+      required: [application_name, client_addr, state, sync_state, replay_lag_bytes, replay_lag_ms, write_lag_ms]
+      properties:
+        application_name: { type: string }
+        client_addr: { type: string }
+        state: { type: string }
+        sync_state: { type: string }
+        replay_lag_bytes: { type: integer }
+        replay_lag_ms: { type: integer }
+        write_lag_ms: { type: integer }
+    ClusterHASlot:
+      type: object
+      required: [slot_name, active, restart_lsn, wal_retained_bytes, safe_wal_size_bytes]
+      properties:
+        slot_name: { type: string }
+        active: { type: boolean }
+        restart_lsn: { type: string }
+        wal_retained_bytes: { type: integer }
+        safe_wal_size_bytes: { type: integer }
+    ClusterStatusResponse:
+      type: object
+      required: [collected_at, ha, central, database, probes, targets]
+      properties:
+        collected_at: { type: string, format: date-time }
+        ha:
+          type: object
+          required: [mode, role, in_recovery, advisory_lock_held, advisory_lock_key, max_slot_wal_keep_mb, replicas, slots]
+          properties:
+            mode: { type: string, enum: [standalone, active_passive] }
+            role: { type: string, enum: [primary, standby] }
+            in_recovery: { type: boolean }
+            advisory_lock_held: { type: boolean }
+            advisory_lock_key: { type: string }
+            db_bind_addr: { type: string }
+            db_port: { type: integer }
+            peer_cidr: { type: string }
+            max_slot_wal_keep_mb: { type: integer }
+            replicas:
+              type: array
+              items:
+                $ref: '#/components/schemas/ClusterHAReplica'
+            slots:
+              type: array
+              items:
+                $ref: '#/components/schemas/ClusterHASlot'
+        central:
+          type: object
+          required: [uptime_sec, go_version, goroutines, mem_alloc_bytes, cache_backend, ws_connected_probes, ws_connected_clients, ingress_mode, domain, tls_mode]
+          properties:
+            uptime_sec: { type: integer }
+            go_version: { type: string }
+            goroutines: { type: integer }
+            mem_alloc_bytes: { type: integer }
+            cache_backend: { type: string }
+            ws_connected_probes: { type: integer }
+            ws_connected_clients: { type: integer }
+            ingress_mode: { type: string }
+            domain: { type: string }
+            tls_mode: { type: string }
+            app_port: { type: integer }
+        database:
+          type: object
+          required: [pg_version, db_size_bytes, samples_table_bytes, pool_acquired, pool_idle, pool_total, pool_max, raw_retention_days, agg_retention_days]
+          properties:
+            pg_version: { type: string }
+            db_size_bytes: { type: integer }
+            samples_table_bytes: { type: integer }
+            pool_acquired: { type: integer }
+            pool_idle: { type: integer }
+            pool_total: { type: integer }
+            pool_max: { type: integer }
+            raw_retention_days: { type: integer }
+            agg_retention_days: { type: integer }
+        probes:
+          type: object
+          required: [total, online, offline, backlog_rows, worst_clock_skew_ms]
+          properties:
+            total: { type: integer }
+            online: { type: integer }
+            offline: { type: integer }
+            backlog_rows: { type: integer }
+            worst_clock_skew_ms: { type: number }
+        targets:
+          type: object
+          required: [total, enabled, open_incidents]
+          properties:
+            total: { type: integer }
+            enabled: { type: integer }
+            open_incidents: { type: integer }
     Probe:
       type: object
       required: [id, name, location_label, isp_asn, is_local, status, pending_backlog_count, clock_offset_ms, agent_version, created_at]
@@ -1231,6 +1424,8 @@ components:
         clock_offset_ms: { type: number }
         last_seen_at: { type: string, format: date-time, nullable: true }
         agent_version: { type: string }
+        assigned_target_count: { type: integer }
+        monitored_target_count: { type: integer }
         created_at: { type: string, format: date-time }
     CreateProbeRequest:
       type: object
@@ -1590,9 +1785,36 @@ components:
         deleted: { type: boolean }
         updated_group_count: { type: integer }
         updated_rule_count: { type: integer }
+        affected_routes_count: { type: integer }
         disabled_rule_names:
           type: array
           items: { type: string }
+    NotificationRoute:
+      type: object
+      required: [id, scope_type, channel_id, topic_label, severity_filter, enabled, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        scope_type: { type: string, enum: [target, group, default] }
+        target_id: { type: string, format: uuid, nullable: true }
+        group_id: { type: string, format: uuid, nullable: true }
+        channel_id: { type: string, format: uuid }
+        telegram_thread_id: { type: integer, format: int64, nullable: true }
+        topic_label: { type: string }
+        severity_filter: { type: string, enum: [inherit, all, critical] }
+        enabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    NotificationRouteInput:
+      type: object
+      properties:
+        scope_type: { type: string, enum: [target, group, default] }
+        target_id: { type: string, format: uuid, nullable: true }
+        group_id: { type: string, format: uuid, nullable: true }
+        channel_id: { type: string, format: uuid }
+        telegram_thread_id: { type: integer, format: int64, nullable: true }
+        topic_label: { type: string }
+        severity_filter: { type: string, enum: [inherit, all, critical] }
+        enabled: { type: boolean }
     SystemSettings:
       type: object
       required: [raw_retention_days, agg_retention_days, default_quorum_min, updated_at]

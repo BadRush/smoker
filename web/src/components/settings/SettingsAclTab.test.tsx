@@ -172,6 +172,7 @@ describe("useSession post-login routing", () => {
     expect(resolvePostLoginRoute("operator", "/tv", "/alerts")).toBe("/alerts");
 
     expect(isAdminOnlyRoute("/")).toBe(true);
+    expect(isAdminOnlyRoute("/cluster")).toBe(true);
     expect(isAdminOnlyRoute("/probes")).toBe(true);
     expect(isAdminOnlyRoute("/settings")).toBe(true);
     expect(isAdminOnlyRoute("/targets")).toBe(false);

@@ -150,6 +150,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/cluster/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin-only Central runtime, database, probe summary, and HA replication status */
+        get: operations["getClusterStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/probes": {
         parameters: {
             query?: never;
@@ -534,6 +551,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/alerts/routes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listNotificationRoutes"];
+        put?: never;
+        post: operations["createNotificationRoute"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/alerts/routes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["updateNotificationRoute"];
+        post?: never;
+        delete: operations["deleteNotificationRoute"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/alerts/routes/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["testNotificationRoute"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/alerts/status": {
         parameters: {
             query?: never;
@@ -753,6 +818,77 @@ export interface components {
             sub_password?: string;
             clear_sub_user?: boolean;
         };
+        ClusterHAReplica: {
+            application_name: string;
+            client_addr: string;
+            state: string;
+            sync_state: string;
+            replay_lag_bytes: number;
+            replay_lag_ms: number;
+            write_lag_ms: number;
+        };
+        ClusterHASlot: {
+            slot_name: string;
+            active: boolean;
+            restart_lsn: string;
+            wal_retained_bytes: number;
+            safe_wal_size_bytes: number;
+        };
+        ClusterStatusResponse: {
+            /** Format: date-time */
+            collected_at: string;
+            ha: {
+                /** @enum {string} */
+                mode: "standalone" | "active_passive";
+                /** @enum {string} */
+                role: "primary" | "standby";
+                in_recovery: boolean;
+                advisory_lock_held: boolean;
+                advisory_lock_key: string;
+                db_bind_addr?: string;
+                db_port?: number;
+                peer_cidr?: string;
+                max_slot_wal_keep_mb: number;
+                replicas: components["schemas"]["ClusterHAReplica"][];
+                slots: components["schemas"]["ClusterHASlot"][];
+            };
+            central: {
+                uptime_sec: number;
+                go_version: string;
+                goroutines: number;
+                mem_alloc_bytes: number;
+                cache_backend: string;
+                ws_connected_probes: number;
+                ws_connected_clients: number;
+                ingress_mode: string;
+                domain: string;
+                tls_mode: string;
+                app_port?: number;
+            };
+            database: {
+                pg_version: string;
+                db_size_bytes: number;
+                samples_table_bytes: number;
+                pool_acquired: number;
+                pool_idle: number;
+                pool_total: number;
+                pool_max: number;
+                raw_retention_days: number;
+                agg_retention_days: number;
+            };
+            probes: {
+                total: number;
+                online: number;
+                offline: number;
+                backlog_rows: number;
+                worst_clock_skew_ms: number;
+            };
+            targets: {
+                total: number;
+                enabled: number;
+                open_incidents: number;
+            };
+        };
         Probe: {
             /** Format: uuid */
             id: string;
@@ -767,6 +903,8 @@ export interface components {
             /** Format: date-time */
             last_seen_at?: string | null;
             agent_version: string;
+            assigned_target_count?: number;
+            monitored_target_count?: number;
             /** Format: date-time */
             created_at: string;
         };
@@ -1087,7 +1225,46 @@ export interface components {
             deleted: boolean;
             updated_group_count: number;
             updated_rule_count: number;
+            affected_routes_count?: number;
             disabled_rule_names: string[];
+        };
+        NotificationRoute: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            scope_type: "target" | "group" | "default";
+            /** Format: uuid */
+            target_id?: string | null;
+            /** Format: uuid */
+            group_id?: string | null;
+            /** Format: uuid */
+            channel_id: string;
+            /** Format: int64 */
+            telegram_thread_id?: number | null;
+            topic_label: string;
+            /** @enum {string} */
+            severity_filter: "inherit" | "all" | "critical";
+            enabled: boolean;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        NotificationRouteInput: {
+            /** @enum {string} */
+            scope_type?: "target" | "group" | "default";
+            /** Format: uuid */
+            target_id?: string | null;
+            /** Format: uuid */
+            group_id?: string | null;
+            /** Format: uuid */
+            channel_id?: string;
+            /** Format: int64 */
+            telegram_thread_id?: number | null;
+            topic_label?: string;
+            /** @enum {string} */
+            severity_filter?: "inherit" | "all" | "critical";
+            enabled?: boolean;
         };
         SystemSettings: {
             raw_retention_days: number;
@@ -1516,6 +1693,40 @@ export interface operations {
         responses: {
             /** @description Deleted */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getClusterStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live cluster status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterStatusResponse"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Admin role required */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2410,6 +2621,123 @@ export interface operations {
                     "application/json": {
                         ok: boolean;
                         message: string;
+                    };
+                };
+            };
+        };
+    };
+    listNotificationRoutes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Notification routing rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationRoute"][];
+                };
+            };
+        };
+    };
+    createNotificationRoute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationRouteInput"];
+            };
+        };
+        responses: {
+            /** @description Created notification route */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationRoute"];
+                };
+            };
+        };
+    };
+    updateNotificationRoute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationRouteInput"];
+            };
+        };
+        responses: {
+            /** @description Updated notification route */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationRoute"];
+                };
+            };
+        };
+    };
+    deleteNotificationRoute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted notification route */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    testNotificationRoute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Test sent to route destination and topic */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        message: string;
+                        /** Format: int64 */
+                        thread_id?: number;
                     };
                 };
             };

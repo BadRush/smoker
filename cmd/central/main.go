@@ -16,6 +16,7 @@ import (
 	"smoker/internal/central/cache"
 	"smoker/internal/central/config"
 	"smoker/internal/central/db"
+	"smoker/internal/central/ha"
 	"smoker/internal/central/httpapi"
 	"smoker/internal/central/ingest"
 	"smoker/internal/central/ingress"
@@ -43,22 +44,11 @@ func main() {
 	}
 	defer pool.Close()
 
-	if err := db.RunMigrations(ctx, pool); err != nil {
-		slog.Error("database migration failed", "err", err)
-		os.Exit(1)
-	}
-
 	store := db.NewStore(pool)
-	if err := store.EnsureBootstrap(ctx, cfg); err != nil {
-		slog.Error("bootstrap failed", "err", err)
-		os.Exit(1)
-	}
+	haCoord := ha.NewCoordinator(cfg.HAMode, ha.NewPGLeaseBackend(pool))
 
 	rollingCache := ingest.NewRollingCache(10 * time.Minute)
 	ingestor := ingest.NewIngestor(pool, rollingCache)
-	if err := ingestor.WarmCache(ctx); err != nil {
-		slog.Warn("warm cache failed", "err", err)
-	}
 
 	seriesCache := cache.NewService(
 		cache.NewResilientCache(ctx, cfg.RedisURL, cache.NewMemoryCache(256, 32<<20)),
@@ -69,6 +59,8 @@ func main() {
 	hub := wshub.NewHub(store, ingestor, cfg.JWTSecret)
 	hub.SetNocTVAllowUnauth(cfg.NocTVAllowUnauth)
 	hub.SetNocTVKioskToken(cfg.NocTVKioskToken)
+	hub.SetRoleProvider(haCoord)
+
 	allowedWebhookCIDRs, err := alerts.ParseWebhookPrivateCIDRs(cfg.WebhookAllowPrivateCIDRs)
 	if err != nil {
 		slog.Error("invalid WEBHOOK_ALLOW_PRIVATE_CIDRS configuration", "err", err)
@@ -79,19 +71,12 @@ func main() {
 	evaluator := alerts.NewEvaluator(store, rollingCache, hub, notifier, aesKey, nil)
 	evaluator.SetPublicBaseURL(cfg.PublicBaseURL)
 	evaluator.SetShareSigningSecret(cfg.JWTSecret)
+	evaluator.SetRoleProvider(haCoord)
 
 	trustedProxies := auth.DefaultTrustedProxyMatcher()
 	aclEval := auth.NewACLEvaluator()
-	if aclSt, err := store.GetSecurityACLSettings(ctx); err == nil {
-		if err := aclEval.SetPolicy(ingress.ACLPolicyFromSettings(aclSt)); err != nil {
-			slog.Warn("invalid persisted IP ACL policy ignored", "err", err)
-		}
-	} else {
-		slog.Warn("load security ACL settings failed", "err", err)
-	}
 	edgeClient := ingress.NewCaddyClient(cfg.GatewayAdminURL)
 	ingressMgr := ingress.NewManager(store, edgeClient, aesKey, cfg.GatewayPublicPortsEnabled, cfg.AppPort, cfg.LocalGatewayPort)
-	ingressMgr.SetCachedACL(aclEval.Policy())
 	ingressMgr.OnSync(func(st db.IngressSettings) {
 		if len(st.TrustedProxyCIDRs) > 0 {
 			_ = trustedProxies.SetCIDRs(st.TrustedProxyCIDRs)
@@ -106,20 +91,8 @@ func main() {
 		hub.SetAllowedOrigins(allowedHosts)
 		evaluator.SetPublicBaseURL(ingress.EffectivePublicBaseURL(st, "", cfg.PublicBaseURL))
 	})
-	ingressMgr.StartStartupReconciler(ctx)
 
-	var bgWG sync.WaitGroup
-	bgWG.Add(2)
-	go func() {
-		defer bgWG.Done()
-		hub.RunStalenessMonitor(ctx)
-	}()
-	go func() {
-		defer bgWG.Done()
-		evaluator.Run(ctx)
-	}()
-
-	router := httpapi.NewRouter(httpapi.Dependencies{
+	apiSrv, router := httpapi.NewServer(httpapi.Dependencies{
 		Config:         cfg,
 		Store:          store,
 		Cache:          rollingCache,
@@ -130,8 +103,69 @@ func main() {
 		Ingress:        ingressMgr,
 		TrustedProxies: trustedProxies,
 		ACLEvaluator:   aclEval,
+		HARole:         haCoord,
 		AESKey:         aesKey,
 	})
+
+	promotePrimary := func(pCtx context.Context) error {
+		if err := db.RunMigrations(pCtx, pool); err != nil {
+			return err
+		}
+		if err := store.EnsureBootstrap(pCtx, cfg); err != nil {
+			return err
+		}
+		if err := ingestor.WarmCache(pCtx); err != nil {
+			slog.Warn("warm cache failed", "err", err)
+		}
+		seriesCache.Invalidate(pCtx)
+		apiSrv.ReloadRuntimeState(pCtx)
+		if aclSt, err := store.GetSecurityACLSettings(pCtx); err == nil {
+			if err := aclEval.SetPolicy(ingress.ACLPolicyFromSettings(aclSt)); err != nil {
+				slog.Warn("invalid persisted IP ACL policy ignored", "err", err)
+			}
+			ingressMgr.SetCachedACL(aclEval.Policy())
+		}
+		if err := ingressMgr.ReconcileOnce(pCtx); err != nil {
+			slog.Warn("ingress reconcile on promote deferred", "err", err)
+		}
+		return nil
+	}
+
+	if haCoord.Mode() == ha.ModeStandalone {
+		if err := promotePrimary(ctx); err != nil {
+			slog.Error("database migration or bootstrap failed", "err", err)
+			os.Exit(1)
+		}
+	} else {
+		haCoord.SetCallbacks(promotePrimary, func() {
+			hub.Close()
+		})
+		if err := haCoord.EvaluateOnce(ctx); err != nil {
+			slog.Warn("initial HA role check deferred; booting in standby", "err", err)
+		}
+		if aclSt, err := store.GetSecurityACLSettings(ctx); err == nil {
+			if err := aclEval.SetPolicy(ingress.ACLPolicyFromSettings(aclSt)); err != nil {
+				slog.Warn("invalid persisted IP ACL policy ignored", "err", err)
+			}
+			ingressMgr.SetCachedACL(aclEval.Policy())
+		}
+	}
+	ingressMgr.StartStartupReconciler(ctx)
+
+	var bgWG sync.WaitGroup
+	bgWG.Add(3)
+	go func() {
+		defer bgWG.Done()
+		haCoord.Run(ctx)
+	}()
+	go func() {
+		defer bgWG.Done()
+		hub.RunStalenessMonitor(ctx)
+	}()
+	go func() {
+		defer bgWG.Done()
+		evaluator.Run(ctx)
+	}()
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -144,7 +178,7 @@ func main() {
 	}
 
 	go func() {
-		slog.Info("smoker central starting", "listen_addr", cfg.ListenAddr)
+		slog.Info("smoker central starting", "listen_addr", cfg.ListenAddr, "ha_mode", haCoord.Mode(), "ha_role", haCoord.Role())
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("http server stopped unexpectedly", "err", err)
 			stop()

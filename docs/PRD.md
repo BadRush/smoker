@@ -3,7 +3,7 @@
 - **Product:** Smoker — Distributed Multi-Probe SmokePing & Auto-MTR Platform
 - **Status:** As-Built Specification (v1.2+) & Roadmap (Waves 2–4)
 - **Architecture Style:** Single-Node Stateful Modular Monolith (Go Central + Distributed Outbound Go Probes + TimescaleDB PG16 + Next.js 15 PWA + Embedded Caddy 2 Gateway)
-- **Related Docs:** [README](../README.md) · [Security Policy](../SECURITY.md) · [OpenAPI 3.1 Spec](../api/openapi.yaml) · [Remote Probe Guide](probe-install.md)
+- **Related Docs:** [README](../README.md) · [High Availability Guide](ha-deployment.md) · [Security Policy](../SECURITY.md) · [OpenAPI 3.1 Spec](../api/openapi.yaml) · [Remote Probe Guide](probe-install.md)
 
 ---
 
@@ -87,9 +87,10 @@ Network Operations Centers (NOCs), ISPs, and infrastructure teams face recurring
 - Live domain/TLS management at `/settings?tab=domain`: ACME HTTP-01, Cloudflare DNS-01, Custom PEM, Internal CA, Strict Domain-Only blocking (`403` on raw IP/foreign `Host`), `308` alias redirects, HTTP/3, OWASP headers + CSP, and kernel-bound loopback (`127.0.0.1:18080`) for `smoker-probe-local` and emergency SSH recovery.
 - Zone-scoped IPv4/IPv6 CIDR allowlists (`/settings?tab=acl`) enforced in Caddy L7 and Central middleware across Web UI/API, TV Display (`follow_web`/`custom`/`open`), Probe WS (`any`/`custom`), and Public Share toggle with self-lockout protection.
 
-### 3.8 Deployment & Upgrade Automation (`scripts/`)
-- `scripts/setup.sh`: Interactive and non-interactive wizard for Central (`direct`, `domain`, `nginx`, `tunnel`) and Remote Probes (single or multi-instance / `macvlan`).
-- `scripts/update.sh`: Role auto-detection, self re-exec after `git pull`, pre-update `.env` + TimescaleDB `pg_dump` backups, topology overlay preservation (`docker-compose.domain.yml`, `--profile tunnel`), and `/readyz` + web healthcheck verification.
+### 3.8 Deployment, HA & Upgrade Automation (`scripts/`)
+- `scripts/setup.sh`: Interactive and non-interactive wizard for Central (`standalone`, `primary`, or `standby` HA architecture; `direct`, `domain`, `nginx`, or `tunnel` access) and Remote Probes (single/multi-instance, `macvlan`, and optional comma-separated `CENTRAL_URLS` failover).
+- `scripts/ha-*.sh`: Active-Passive Warm Standby lifecycle scripts (`ha-init-primary.sh`, `ha-init-standby.sh`, `ha-promote.sh`, `ha-status.sh`) pairing PG16 streaming replication (`max_slot_wal_keep_size=4096MB`) with Central's `pg_is_in_recovery()` + session advisory lock fencing and role-aware `/readyz` (`200` Primary vs. `503` Standby).
+- `scripts/update.sh`: Role auto-detection, self re-exec after `git pull`, pre-update `.env` + TimescaleDB `pg_dump` backups (skipped cleanly on Standby), topology/HA overlay preservation (`docker-compose.domain.yml`, `docker-compose.ha-*.yml`, `--profile tunnel`, `--profile standby-probe`), and role-aware `/readyz` vs. `/healthz` verification.
 
 ---
 

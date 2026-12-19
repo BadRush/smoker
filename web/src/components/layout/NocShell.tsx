@@ -11,7 +11,7 @@ import {
   Keyboard,
   LogOut,
   Menu,
-  Radio,
+  Server,
   Settings,
   Tv,
   X,
@@ -33,7 +33,7 @@ interface NocShellProps {
 
 const NAV_ITEMS = [
   { href: "/", label: "Dashboard", icon: Grid3X3 },
-  { href: "/probes", label: "Probes", icon: Radio },
+  { href: "/cluster", label: "Cluster", icon: Server },
   { href: "/targets", label: "Targets", icon: Crosshair },
   { href: "/alerts", label: "Alerts", icon: Bell },
   { href: "/settings", label: "Settings", icon: Settings },
@@ -128,6 +128,8 @@ export function NocShell({
                 const active =
                   item.href === "/"
                     ? pathname === "/"
+                    : item.href === "/cluster"
+                    ? pathname.startsWith("/cluster") || pathname.startsWith("/probes")
                     : pathname.startsWith(item.href);
                 const Icon = item.icon;
                 return (
@@ -218,6 +220,8 @@ export function NocShell({
               const active =
                 item.href === "/"
                   ? pathname === "/"
+                  : item.href === "/cluster"
+                  ? pathname.startsWith("/cluster") || pathname.startsWith("/probes")
                   : pathname.startsWith(item.href);
               const Icon = item.icon;
               return (

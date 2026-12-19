@@ -18,7 +18,8 @@ services:
       smoker_macvlan:
         ipv4_address: ${PROBE_MACVLAN_IP:?PROBE_MACVLAN_IP is required}
     environment:
-      CENTRAL_URL: ${CENTRAL_URL:?CENTRAL_URL is required (e.g. wss://smoker.example.com/ws/probe or ws://10.x.x.x:8080/ws/probe)}
+      CENTRAL_URL: ${CENTRAL_URL:-}
+      CENTRAL_URLS: ${CENTRAL_URLS:-}
       PROBE_TOKEN: ${PROBE_TOKEN:?PROBE_TOKEN is required}
       PROBE_TLS_INSECURE_SKIP_VERIFY: ${PROBE_TLS_INSECURE_SKIP_VERIFY:-false}
       SOURCE_IP: ${SOURCE_IP:-}

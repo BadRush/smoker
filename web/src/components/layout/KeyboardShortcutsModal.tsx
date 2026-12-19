@@ -42,7 +42,7 @@ const SHORTCUT_SECTIONS: ShortcutSection[] = [
   {
     title: "Targets, Probes & Alerts",
     items: [
-      { keys: ["n"], description: "New Target (/targets) or Register Probe (/probes)" },
+      { keys: ["n"], description: "New Target (/targets) or Register Probe (/cluster?tab=probes)" },
       { keys: ["Esc"], description: "Close modal or cancel inline rule / channel edit" },
     ],
   },

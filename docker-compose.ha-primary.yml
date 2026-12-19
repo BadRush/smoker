@@ -1,0 +1,34 @@
+# Opt-in Compose overlay for HA Primary node (VM A / Proxmox A).
+# Enables PostgreSQL streaming replication (bounded slot WAL cap) and Active-Passive advisory lease fencing.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.ha-primary.yml up -d
+services:
+  db:
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - wal_keep_size=1024MB
+      - -c
+      - max_slot_wal_keep_size=4096MB
+      - -c
+      - hot_standby=on
+      - -c
+      - listen_addresses=*
+    ports:
+      - "${HA_DB_BIND_ADDR:-127.0.0.1}:${HA_DB_PORT:-5432}:5432"
+
+  central:
+    environment:
+      HA_MODE: active_passive
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s

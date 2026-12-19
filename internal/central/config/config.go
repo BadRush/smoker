@@ -32,6 +32,10 @@ type CentralConfig struct {
 	LocalGatewayPort          int
 	RedisURL                  string
 	WebhookAllowPrivateCIDRs  []string
+	HAMode                    string // standalone | active_passive
+	HADBBindAddr              string
+	HADBPort                  int
+	HAPeerCIDR                string
 }
 
 // NormalizeAccessMode maps legacy and current access mode names into canonical ingress modes.
@@ -74,6 +78,10 @@ func LoadCentral() (CentralConfig, error) {
 		LocalGatewayPort:          getEnvIntDefault("LOCAL_GATEWAY_PORT", 18080),
 		RedisURL:                  strings.TrimSpace(os.Getenv("REDIS_URL")),
 		WebhookAllowPrivateCIDRs:  splitCSVEnv(os.Getenv("WEBHOOK_ALLOW_PRIVATE_CIDRS")),
+		HAMode:                    strings.ToLower(getEnvDefault("HA_MODE", "standalone")),
+		HADBBindAddr:              strings.TrimSpace(getEnvDefault("HA_DB_BIND_ADDR", "127.0.0.1")),
+		HADBPort:                  getEnvIntDefault("HA_DB_PORT", 5432),
+		HAPeerCIDR:                strings.TrimSpace(os.Getenv("HA_PEER_CIDR")),
 	}
 
 	if cfg.DatabaseURL == "" {

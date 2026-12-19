@@ -56,3 +56,34 @@ func TestLoadProbeSourceIPParsing(t *testing.T) {
 		t.Fatalf("expected error for IPv4 literal in SOURCE_IP6")
 	}
 }
+
+func TestLoadProbeCentralURLsFailoverList(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PROBE_TOKEN", "smk_test_token")
+	t.Setenv("DATA_DIR", dir)
+	t.Setenv("SOURCE_IP", "")
+	t.Setenv("SOURCE_IP4", "")
+	t.Setenv("SOURCE_IP6", "")
+
+	// CENTRAL_URLS alone works without CENTRAL_URL
+	t.Setenv("CENTRAL_URL", "")
+	t.Setenv("CENTRAL_URLS", "wss://primary.example.com/ws/probe, wss://standby.example.com/ws/probe , wss://primary.example.com/ws/probe")
+	cfg, err := LoadProbe()
+	if err != nil {
+		t.Fatalf("LoadProbe with CENTRAL_URLS failed: %v", err)
+	}
+	if len(cfg.CentralURLs) != 2 || cfg.CentralURL != "wss://primary.example.com/ws/probe" || cfg.CentralURLs[1] != "wss://standby.example.com/ws/probe" {
+		t.Fatalf("unexpected CentralURLs: primary=%q list=%v", cfg.CentralURL, cfg.CentralURLs)
+	}
+
+	// CENTRAL_URL prepended before CENTRAL_URLS when distinct
+	t.Setenv("CENTRAL_URL", "wss://canonical.example.com/ws/probe")
+	t.Setenv("CENTRAL_URLS", "ws://127.0.0.1:18080/ws/probe,wss://canonical.example.com/ws/probe")
+	cfg, err = LoadProbe()
+	if err != nil {
+		t.Fatalf("LoadProbe combined failed: %v", err)
+	}
+	if len(cfg.CentralURLs) != 2 || cfg.CentralURLs[0] != "wss://canonical.example.com/ws/probe" || cfg.CentralURLs[1] != "ws://127.0.0.1:18080/ws/probe" {
+		t.Fatalf("unexpected combined CentralURLs: %v", cfg.CentralURLs)
+	}
+}

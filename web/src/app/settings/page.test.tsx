@@ -6,6 +6,7 @@ import SettingsPage from "./page";
 import type {
   AlertChannel,
   AlertRule,
+  NotificationRoute,
   Probe,
   SystemSettings,
   Target,
@@ -155,6 +156,22 @@ const TARGETS: Target[] = [
   },
 ];
 
+const ROUTES: NotificationRoute[] = [
+  {
+    id: "rt-core-backbone",
+    scope_type: "group",
+    target_id: null,
+    group_id: "g-core",
+    channel_id: "ch-noc",
+    telegram_thread_id: 101,
+    topic_label: "Backbone",
+    severity_filter: "all",
+    enabled: true,
+    created_at: "2026-11-20T00:00:00Z",
+    updated_at: "2026-11-20T00:00:00Z",
+  },
+];
+
 const RULES: AlertRule[] = [
   {
     id: "r-excl",
@@ -199,6 +216,7 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
   let reqLog: Array<{ method: string; url: string; body: unknown }> = [];
   let settingsState: SystemSettings;
   let channelsState: AlertChannel[];
+  let routesState: NotificationRoute[];
   let rulesState: AlertRule[];
   let groupsState: TargetGroup[];
   let targetsState: Target[];
@@ -210,6 +228,7 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
     reqLog = [];
     settingsState = { ...BASE_SETTINGS };
     channelsState = [...CHANNELS];
+    routesState = [...ROUTES];
     rulesState = [...RULES];
     groupsState = [...GROUPS];
     targetsState = [...TARGETS];
@@ -265,15 +284,54 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
           }
           if (method === "DELETE" && url === "/api/alerts/channels/ch-noc") {
             channelsState = channelsState.filter((c) => c.id !== "ch-noc");
+            routesState = routesState.filter((r) => r.channel_id !== "ch-noc");
             return new Response(
               JSON.stringify({
                 deleted: true,
                 updated_group_count: 1,
                 updated_rule_count: 1,
+                affected_routes_count: 1,
                 disabled_rule_names: ["Exclusive Core Rule"],
               }),
               { status: 200 }
             );
+          }
+          if (method === "POST" && url === "/api/alerts/routes") {
+            const created: NotificationRoute = {
+              id: "rt-new-1",
+              scope_type: body.scope_type,
+              target_id: body.target_id ?? null,
+              group_id: body.group_id ?? null,
+              channel_id: body.channel_id,
+              telegram_thread_id: body.telegram_thread_id ?? null,
+              topic_label: body.topic_label ?? "",
+              severity_filter: body.severity_filter ?? "inherit",
+              enabled: body.enabled ?? true,
+              created_at: "2026-12-19T00:00:00Z",
+              updated_at: "2026-12-19T00:00:00Z",
+            };
+            routesState = [...routesState, created];
+            return new Response(JSON.stringify(created), { status: 201 });
+          }
+          if (method === "POST" && url.endsWith("/test") && url.startsWith("/api/alerts/routes/")) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                message: "Test notification delivered to NOC Forum · #Backbone (thread:101)",
+                thread_id: 101,
+              }),
+              { status: 200 }
+            );
+          }
+          if (method === "PUT" && url.startsWith("/api/alerts/routes/")) {
+            const id = url.split("/").pop() ?? "";
+            routesState = routesState.map((r) => (r.id === id ? { ...r, ...body } : r));
+            return new Response(JSON.stringify(routesState.find((r) => r.id === id) ?? ROUTES[0]), { status: 200 });
+          }
+          if (method === "DELETE" && url.startsWith("/api/alerts/routes/")) {
+            const id = url.split("/").pop() ?? "";
+            routesState = routesState.filter((r) => r.id !== id);
+            return new Response(null, { status: 204 });
           }
           if (method === "POST" && url === "/api/alerts/rules") {
             return new Response(JSON.stringify(rulesState[0]), { status: 201 });
@@ -321,6 +379,9 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
         }
         if (url === "/api/alerts/channels") {
           return new Response(JSON.stringify(channelsState), { status: 200 });
+        }
+        if (url === "/api/alerts/routes") {
+          return new Response(JSON.stringify(routesState), { status: 200 });
         }
         if (url === "/api/alerts/rules") {
           return new Response(JSON.stringify(rulesState), { status: 200 });
@@ -432,13 +493,17 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
     }
   });
 
-  it("Tab 2 (Notifications): saves Default Alert Policy, validates Telegram thread_id, and displays Safe Delete Channel dialog warning about exclusive rules", async () => {
+  it("Tab 2 (Notifications): renders wide layout, saves Default Alert Policy, manages Channels & Telegram Topic Routes via modals, tests a route, and warns about route + rule impact on Safe Delete Channel", async () => {
     const user = userEvent.setup();
     render(<SettingsPage />);
 
+    // Settings uses full wide shell width (no max-w-5xl cap)
+    const wideContainer = await screen.findByTestId("settings-wide-container");
+    expect(wideContainer.className).not.toContain("max-w-5xl");
+
     await user.click(await screen.findByTestId("settings-tab-notifications"));
 
-    // Save default policy
+    // Save default policy in compact top bar
     const critInput = await screen.findByLabelText("Down Confirm (s)");
     await user.clear(critInput);
     await user.type(critInput, "15");
@@ -456,7 +521,9 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
       });
     });
 
-    // Telegram thread_id validation + creation
+    // Open Add Channel modal -> Telegram thread_id validation + creation
+    await user.click(screen.getByTestId("add-channel-btn"));
+    expect(await screen.findByTestId("channel-modal")).toBeInTheDocument();
     await user.type(screen.getByLabelText("Channel name"), "NOC Ops");
     await user.type(screen.getByLabelText("Telegram bot token"), "123:ABC");
     await user.type(screen.getByLabelText("Telegram chat ID"), "-100123");
@@ -479,9 +546,47 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
       });
     });
 
-    // Safe Delete Channel modal warns about Exclusive Core Rule auto-disable & Core BGP group cleanup
+    // Test existing Telegram Topic route (#Backbone · thread:101)
+    expect(screen.getByTestId("route-row-rt-core-backbone")).toHaveTextContent("Backbone · thread:101");
+    await user.click(screen.getByRole("button", { name: "Test route Core BGP to NOC Forum" }));
+    await waitFor(() => {
+      expect(reqLog).toContainEqual({
+        method: "POST",
+        url: "/api/alerts/routes/rt-core-backbone/test",
+        body: null,
+      });
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent("thread:101");
+
+    // Add a second route for Group Backup Transit -> Telegram topic #Customer (thread 202, Critical Only)
+    await user.click(screen.getByTestId("add-route-btn"));
+    expect(await screen.findByTestId("route-modal")).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Route scope type"), "group");
+    await user.selectOptions(screen.getByLabelText("Route target group"), "g-backup");
+    await user.selectOptions(screen.getByLabelText("Route destination channel"), "ch-noc");
+    await user.type(screen.getByLabelText("Route topic thread ID"), "202");
+    await user.type(screen.getByLabelText("Route topic label"), "Customer");
+    await user.selectOptions(screen.getByLabelText("Route severity filter"), "critical");
+    await user.click(screen.getByRole("button", { name: "Save Route" }));
+    await waitFor(() => {
+      expect(reqLog).toContainEqual({
+        method: "POST",
+        url: "/api/alerts/routes",
+        body: expect.objectContaining({
+          scope_type: "group",
+          group_id: "g-backup",
+          channel_id: "ch-noc",
+          telegram_thread_id: 202,
+          topic_label: "Customer",
+          severity_filter: "critical",
+        }),
+      });
+    });
+
+    // Safe Delete Channel modal warns about affected routes, Exclusive Core Rule auto-disable & Core BGP group cleanup
     await user.click(screen.getByRole("button", { name: "Delete channel NOC Forum" }));
     const dialog = await screen.findByTestId("safe-delete-channel-dialog");
+    expect(dialog).toHaveTextContent("alert route(s)");
     expect(dialog).toHaveTextContent("Exclusive Core Rule");
     expect(dialog).toHaveTextContent("Core BGP");
 

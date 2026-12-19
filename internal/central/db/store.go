@@ -300,10 +300,30 @@ func (s *Store) UpdateAdminPassword(ctx context.Context, username, newHash strin
 
 func (s *Store) ListProbes(ctx context.Context) ([]Probe, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, location_label, isp_asn, is_local, status,
-		       pending_backlog_count, clock_offset_ms, last_seen_at, agent_version, created_at
-		FROM probes
-		ORDER BY is_local DESC, created_at ASC
+		WITH global_targets AS (
+			SELECT COUNT(*)::int AS cnt
+			FROM targets
+			WHERE enabled = TRUE AND assign_all_probes = TRUE
+		),
+		assigned_counts AS (
+			SELECT
+				pta.probe_id,
+				COUNT(*)::int AS assigned_cnt,
+				COUNT(*) FILTER (WHERE t.enabled = TRUE)::int AS enabled_assigned_cnt
+			FROM probe_target_assignments pta
+			JOIN targets t ON t.id = pta.target_id
+			WHERE t.assign_all_probes = FALSE
+			GROUP BY pta.probe_id
+		)
+		SELECT p.id, p.name, p.location_label, p.isp_asn, p.is_local, p.status,
+		       p.pending_backlog_count, p.clock_offset_ms, p.last_seen_at, p.agent_version,
+		       COALESCE(ac.assigned_cnt, 0) AS assigned_target_count,
+		       (COALESCE(ac.enabled_assigned_cnt, 0) + gt.cnt) AS monitored_target_count,
+		       p.created_at
+		FROM probes p
+		CROSS JOIN global_targets gt
+		LEFT JOIN assigned_counts ac ON ac.probe_id = p.id
+		ORDER BY p.is_local DESC, p.created_at ASC
 	`)
 	if err != nil {
 		return nil, err
@@ -315,7 +335,8 @@ func (s *Store) ListProbes(ctx context.Context) ([]Probe, error) {
 		var p Probe
 		if err := rows.Scan(
 			&p.ID, &p.Name, &p.LocationLabel, &p.ISPAsn, &p.IsLocal, &p.Status,
-			&p.PendingBacklogCount, &p.ClockOffsetMs, &p.LastSeenAt, &p.AgentVersion, &p.CreatedAt,
+			&p.PendingBacklogCount, &p.ClockOffsetMs, &p.LastSeenAt, &p.AgentVersion,
+			&p.AssignedTargetCount, &p.MonitoredTargetCount, &p.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -396,15 +417,10 @@ func (s *Store) DeleteProbe(ctx context.Context, id uuid.UUID) error {
 	rows, err := tx.Query(ctx, `
 		SELECT t.name
 		FROM targets t
-		WHERE t.enabled = TRUE
-		  AND t.assign_all_probes = FALSE
+		WHERE t.assign_all_probes = FALSE
 		  AND EXISTS (
 			SELECT 1 FROM probe_target_assignments pta
 			WHERE pta.target_id = t.id AND pta.probe_id = $1
-		  )
-		  AND NOT EXISTS (
-			SELECT 1 FROM probe_target_assignments pta2
-			WHERE pta2.target_id = t.id AND pta2.probe_id <> $1
 		  )
 		ORDER BY t.name ASC
 	`, id)
@@ -1308,6 +1324,13 @@ func (s *Store) DeleteAlertChannel(ctx context.Context, id uuid.UUID) (DeleteCha
 		res.UpdatedRuleCount++
 	}
 
+	// 3. Count notification_routes referencing this channel (cascade deleted with alert_channels).
+	var routeCount int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM notification_routes WHERE channel_id = $1`, id).Scan(&routeCount); err != nil {
+		return res, mapPGError(err)
+	}
+	res.AffectedRoutesCount = routeCount
+
 	tag, err := tx.Exec(ctx, `DELETE FROM alert_channels WHERE id = $1`, id)
 	if err != nil {
 		return res, mapPGError(err)
@@ -1320,6 +1343,126 @@ func (s *Store) DeleteAlertChannel(ctx context.Context, id uuid.UUID) (DeleteCha
 	}
 	res.Deleted = true
 	return res, nil
+}
+
+func normalizeRouteSeverityFilter(f string) string {
+	switch strings.ToLower(strings.TrimSpace(f)) {
+	case "all":
+		return "all"
+	case "critical":
+		return "critical"
+	default:
+		return "inherit"
+	}
+}
+
+func (s *Store) ListNotificationRoutes(ctx context.Context) ([]NotificationRoute, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, scope_type, target_id, group_id, channel_id,
+		       telegram_thread_id, COALESCE(topic_label, ''), COALESCE(severity_filter, 'inherit'),
+		       enabled, created_at, updated_at
+		FROM notification_routes
+		ORDER BY
+			CASE scope_type WHEN 'target' THEN 0 WHEN 'group' THEN 1 ELSE 2 END ASC,
+			created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]NotificationRoute, 0)
+	for rows.Next() {
+		var nr NotificationRoute
+		if err := rows.Scan(
+			&nr.ID, &nr.ScopeType, &nr.TargetID, &nr.GroupID, &nr.ChannelID,
+			&nr.TelegramThreadID, &nr.TopicLabel, &nr.SeverityFilter,
+			&nr.Enabled, &nr.CreatedAt, &nr.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		nr.SeverityFilter = normalizeRouteSeverityFilter(nr.SeverityFilter)
+		out = append(out, nr)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetNotificationRoute(ctx context.Context, id uuid.UUID) (NotificationRoute, error) {
+	var nr NotificationRoute
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, scope_type, target_id, group_id, channel_id,
+		       telegram_thread_id, COALESCE(topic_label, ''), COALESCE(severity_filter, 'inherit'),
+		       enabled, created_at, updated_at
+		FROM notification_routes
+		WHERE id = $1
+	`, id).Scan(
+		&nr.ID, &nr.ScopeType, &nr.TargetID, &nr.GroupID, &nr.ChannelID,
+		&nr.TelegramThreadID, &nr.TopicLabel, &nr.SeverityFilter,
+		&nr.Enabled, &nr.CreatedAt, &nr.UpdatedAt,
+	)
+	nr.SeverityFilter = normalizeRouteSeverityFilter(nr.SeverityFilter)
+	return nr, mapPGError(err)
+}
+
+func (s *Store) CreateNotificationRoute(ctx context.Context, in NotificationRouteInput) (NotificationRoute, error) {
+	id := newUUIDv7()
+	sf := normalizeRouteSeverityFilter(in.SeverityFilter)
+	var nr NotificationRoute
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO notification_routes (
+			id, scope_type, target_id, group_id, channel_id,
+			telegram_thread_id, topic_label, severity_filter, enabled
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, scope_type, target_id, group_id, channel_id,
+		          telegram_thread_id, COALESCE(topic_label, ''), COALESCE(severity_filter, 'inherit'),
+		          enabled, created_at, updated_at
+	`, id, in.ScopeType, in.TargetID, in.GroupID, in.ChannelID,
+		in.TelegramThreadID, strings.TrimSpace(in.TopicLabel), sf, in.Enabled).Scan(
+		&nr.ID, &nr.ScopeType, &nr.TargetID, &nr.GroupID, &nr.ChannelID,
+		&nr.TelegramThreadID, &nr.TopicLabel, &nr.SeverityFilter,
+		&nr.Enabled, &nr.CreatedAt, &nr.UpdatedAt,
+	)
+	nr.SeverityFilter = normalizeRouteSeverityFilter(nr.SeverityFilter)
+	return nr, mapPGError(err)
+}
+
+func (s *Store) UpdateNotificationRoute(ctx context.Context, id uuid.UUID, in NotificationRouteInput) (NotificationRoute, error) {
+	sf := normalizeRouteSeverityFilter(in.SeverityFilter)
+	var nr NotificationRoute
+	err := s.pool.QueryRow(ctx, `
+		UPDATE notification_routes
+		SET scope_type = $2,
+		    target_id = $3,
+		    group_id = $4,
+		    channel_id = $5,
+		    telegram_thread_id = $6,
+		    topic_label = $7,
+		    severity_filter = $8,
+		    enabled = $9,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, scope_type, target_id, group_id, channel_id,
+		          telegram_thread_id, COALESCE(topic_label, ''), COALESCE(severity_filter, 'inherit'),
+		          enabled, created_at, updated_at
+	`, id, in.ScopeType, in.TargetID, in.GroupID, in.ChannelID,
+		in.TelegramThreadID, strings.TrimSpace(in.TopicLabel), sf, in.Enabled).Scan(
+		&nr.ID, &nr.ScopeType, &nr.TargetID, &nr.GroupID, &nr.ChannelID,
+		&nr.TelegramThreadID, &nr.TopicLabel, &nr.SeverityFilter,
+		&nr.Enabled, &nr.CreatedAt, &nr.UpdatedAt,
+	)
+	nr.SeverityFilter = normalizeRouteSeverityFilter(nr.SeverityFilter)
+	return nr, mapPGError(err)
+}
+
+func (s *Store) DeleteNotificationRoute(ctx context.Context, id uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM notification_routes WHERE id = $1`, id)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func scanIncidentRows(rows interface {

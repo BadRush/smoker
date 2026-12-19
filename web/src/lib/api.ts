@@ -2,6 +2,9 @@ import type { components } from "./api-schema";
 
 export type Probe = components["schemas"]["Probe"];
 export type CreateProbeResponse = components["schemas"]["CreateProbeResponse"];
+export type ClusterStatus = components["schemas"]["ClusterStatusResponse"];
+export type ClusterHAReplica = components["schemas"]["ClusterHAReplica"];
+export type ClusterHASlot = components["schemas"]["ClusterHASlot"];
 export type TargetGroup = components["schemas"]["TargetGroup"];
 export type Target = components["schemas"]["Target"];
 export type TargetInput = components["schemas"]["TargetInput"];
@@ -19,6 +22,8 @@ export type AlertChannel = components["schemas"]["AlertChannel"];
 export type AlertChannelInput = components["schemas"]["AlertChannelInput"];
 export type AlertChannelUpdateInput = components["schemas"]["AlertChannelUpdateInput"];
 export type DeleteAlertChannelResponse = components["schemas"]["DeleteAlertChannelResponse"];
+export type NotificationRoute = components["schemas"]["NotificationRoute"];
+export type NotificationRouteInput = components["schemas"]["NotificationRouteInput"];
 export type Incident = components["schemas"]["Incident"];
 export type SystemSettings = components["schemas"]["SystemSettings"];
 export type SystemSettingsInput = components["schemas"]["SystemSettingsInput"];

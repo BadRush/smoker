@@ -1,0 +1,71 @@
+# Opt-in Compose overlay for HA Warm Standby node (VM B / Proxmox B or VPS).
+# - Central boots in strict Standby mode (/healthz=200 for container liveness, /readyz=503 for LB gate)
+# - Disables probe-local (LOCAL_PROBE_AUTO_ENROLL=false) so VM A's vantage point is never mixed with Facility B
+# - Optional: enable --profile standby-probe to run a dedicated Facility-B remote probe on this standby host
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.ha-standby.yml up -d
+services:
+  db:
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - wal_keep_size=1024MB
+      - -c
+      - max_slot_wal_keep_size=4096MB
+      - -c
+      - hot_standby=on
+      - -c
+      - listen_addresses=*
+    ports:
+      - "${HA_DB_BIND_ADDR:-127.0.0.1}:${HA_DB_PORT:-5432}:5432"
+
+  central:
+    environment:
+      HA_MODE: active_passive
+      LOCAL_PROBE_AUTO_ENROLL: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  probe-local:
+    profiles: ["disabled-on-standby"]
+
+  # Optional dedicated probe for Facility B: monitors from VM B while VM A is Primary,
+  # and seamlessly switches to local loopback (127.0.0.1:18080) if VM B promotes to Primary.
+  probe-standby:
+    build:
+      context: .
+      dockerfile: deploy/docker/probe.Dockerfile
+    container_name: smoker-probe-standby
+    profiles: ["standby-probe"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    network_mode: host
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    environment:
+      CENTRAL_URLS: ${STANDBY_PROBE_CENTRAL_URLS:-}
+      PROBE_TOKEN: ${STANDBY_PROBE_TOKEN:-}
+      PROBE_TLS_INSECURE_SKIP_VERIFY: ${PROBE_TLS_INSECURE_SKIP_VERIFY:-false}
+      DATA_DIR: /data
+      MAX_BUFFER_MB: "1024"
+      MAX_BUFFER_HOURS: "168"
+    volumes:
+      - probe_standby_data:/data
+
+volumes:
+  probe_standby_data:

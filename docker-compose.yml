@@ -55,6 +55,10 @@ services:
       LOCAL_GATEWAY_PORT: ${LOCAL_GATEWAY_PORT:-18080}
       REDIS_URL: ${REDIS_URL:-}
       WEBHOOK_ALLOW_PRIVATE_CIDRS: ${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
+      HA_MODE: ${HA_MODE:-standalone}
+      HA_DB_BIND_ADDR: ${HA_DB_BIND_ADDR:-127.0.0.1}
+      HA_DB_PORT: ${HA_DB_PORT:-5432}
+      HA_PEER_CIDR: ${HA_PEER_CIDR:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz || exit 1"]
       interval: 10s

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"strings"
@@ -135,31 +136,77 @@ func (c *Client) Run(ctx context.Context) {
 		}
 	}()
 
+	urls := c.centralURLs()
+	urlIdx := 0
+	triedInRound := 0
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		err := c.connectAndServe(ctx)
+		targetURL := urls[urlIdx]
+		started := time.Now()
+		err := c.connectAndServeURL(ctx, targetURL)
 		if ctx.Err() != nil {
 			return
 		}
+		// Reset backoff whenever a session remained stable, avoiding permanent 30s delays after recovery.
+		if time.Since(started) >= 10*time.Second {
+			backoff = time.Second
+			triedInRound = 0
+		}
+
+		var wait time.Duration
+		if len(urls) > 1 {
+			urlIdx = (urlIdx + 1) % len(urls)
+			triedInRound++
+			if triedInRound < len(urls) {
+				wait = 500 * time.Millisecond
+			} else {
+				triedInRound = 0
+				wait = addJitter(backoff)
+				backoff = min(backoff*2, 30*time.Second)
+			}
+		} else {
+			wait = addJitter(backoff)
+			backoff = min(backoff*2, 30*time.Second)
+		}
+
 		if err != nil {
-			slog.Warn("uplink disconnected", "err", err, "retry_in", backoff.String())
+			slog.Warn("uplink disconnected", "url", targetURL, "next_url", urls[urlIdx], "err", err, "retry_in", wait.String())
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backoff):
-		}
-		backoff *= 2
-		if backoff > 30*time.Second {
-			backoff = 30 * time.Second
+		case <-time.After(wait):
 		}
 	}
 }
 
-func (c *Client) connectAndServe(parentCtx context.Context) error {
+func (c *Client) centralURLs() []string {
+	if len(c.cfg.CentralURLs) > 0 {
+		return c.cfg.CentralURLs
+	}
+	if strings.TrimSpace(c.cfg.CentralURL) != "" {
+		return []string{strings.TrimSpace(c.cfg.CentralURL)}
+	}
+	return nil
+}
+
+func addJitter(base time.Duration) time.Duration {
+	if base <= 0 {
+		return time.Second
+	}
+	// +/-20% jitter avoids synchronized thundering-herd reconnects across probe fleets on Central failover.
+	spread := int64(base) / 5
+	if spread <= 0 {
+		return base
+	}
+	offset := rand.Int64N(spread*2+1) - spread
+	return time.Duration(int64(base) + offset)
+}
+
+func (c *Client) connectAndServeURL(parentCtx context.Context, targetURL string) error {
 	dialCtx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 	defer cancel()
 
@@ -177,10 +224,10 @@ func (c *Client) connectAndServe(parentCtx context.Context) error {
 		dialOpts.HTTPClient = &http.Client{Transport: tr}
 	}
 
-	conn, resp, err := websocket.Dial(dialCtx, c.cfg.CentralURL, dialOpts)
+	conn, resp, err := websocket.Dial(dialCtx, targetURL, dialOpts)
 	if err != nil {
 		if resp != nil {
-			slog.Warn("uplink ws handshake rejected", "status", resp.StatusCode, "url", c.cfg.CentralURL)
+			slog.Warn("uplink ws handshake rejected", "status", resp.StatusCode, "url", targetURL)
 		}
 		return err
 	}
@@ -189,10 +236,14 @@ func (c *Client) connectAndServe(parentCtx context.Context) error {
 	c.setConn(conn)
 	defer func() {
 		c.clearConn(conn)
+		c.pingSend.Range(func(k, _ any) bool {
+			c.pingSend.Delete(k)
+			return true
+		})
 		_ = conn.Close(websocket.StatusNormalClosure, "bye")
 	}()
 
-	slog.Info("connected to smoker central", "url", c.cfg.CentralURL)
+	slog.Info("connected to smoker central", "url", targetURL)
 
 	hostname, _ := os.Hostname()
 	_ = c.writeFrame(parentCtx, conn, protocol.MsgHello, protocol.HelloPayload{

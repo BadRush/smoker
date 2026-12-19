@@ -358,44 +358,51 @@ func (n *Notifier) pacerForChat(chatID string) *chatPacer {
 	return p
 }
 
+type ResolvedDeliveryTarget struct {
+	ChannelID        uuid.UUID
+	ThreadIDOverride *int64 // nil = inherit channel's default thread_id
+	SeverityFilter   string // "inherit" | "all" | "critical"
+}
+
 type AlertMessage struct {
-	IncidentID         uuid.UUID        `json:"incident_id,omitempty"`
-	IncidentSeverity   string           `json:"incident_severity,omitempty"`
-	Status             string           `json:"status"`   // FIRING | ESCALATED | RESOLVED | TEST
-	Severity           string           `json:"severity"` // critical | warn | ok | test
-	RuleName           string           `json:"rule_name"`
-	TargetID           *uuid.UUID       `json:"target_id,omitempty"`
-	TargetName         string           `json:"target_name"`
-	TargetHost         string           `json:"target_host,omitempty"`
-	TargetProtocol     string           `json:"target_protocol,omitempty"`
-	GroupName          string           `json:"group_name,omitempty"`
-	Metric             string           `json:"metric"`
-	Value              float64          `json:"value"`
-	PeakValue          float64          `json:"peak_value,omitempty"`
-	Threshold          float64          `json:"threshold"`
-	QuorumCount        int              `json:"quorum_count"`
-	QuorumRequired     int              `json:"quorum_required"`
-	TotalProbes        int              `json:"total_probes,omitempty"`
-	OnlineProbes       int              `json:"online_probes,omitempty"`
-	AffectedProbes     []string         `json:"affected_probes"`
-	ProbeBreakdown     []ProbeAlertStat `json:"probe_breakdown,omitempty"`
-	CurrentProbes      []ProbeAlertStat `json:"current_probes,omitempty"`
-	MTRBottleneck      string           `json:"mtr_bottleneck,omitempty"`
-	IsReminder         bool             `json:"is_reminder,omitempty"`
-	DashboardBaseURL   string           `json:"-"`
-	GraphURL           string           `json:"-"`
-	Timezone           string           `json:"-"`
-	FleetSummary       string           `json:"fleet_summary,omitempty"`
-	ChannelSummary     string           `json:"channel_summary,omitempty"`
-	ReplyToMsgID       int64            `json:"reply_to_message_id,omitempty"`
-	ReplyToByChannel   map[string]int64 `json:"-"`
-	PartialInitialOnly bool             `json:"-"`
-	Summary            string           `json:"summary"`
-	StartedAt          string           `json:"started_at,omitempty"`
-	ResolvedAt         string           `json:"resolved_at,omitempty"`
-	DurationSec        int64            `json:"duration_sec,omitempty"`
-	Timestamp          string           `json:"timestamp"`
-	ChannelIDs         []uuid.UUID      `json:"channel_ids,omitempty"`
+	IncidentID         uuid.UUID                `json:"incident_id,omitempty"`
+	IncidentSeverity   string                   `json:"incident_severity,omitempty"`
+	Status             string                   `json:"status"`   // FIRING | ESCALATED | RESOLVED | TEST
+	Severity           string                   `json:"severity"` // critical | warn | ok | test
+	RuleName           string                   `json:"rule_name"`
+	TargetID           *uuid.UUID               `json:"target_id,omitempty"`
+	TargetName         string                   `json:"target_name"`
+	TargetHost         string                   `json:"target_host,omitempty"`
+	TargetProtocol     string                   `json:"target_protocol,omitempty"`
+	GroupName          string                   `json:"group_name,omitempty"`
+	Metric             string                   `json:"metric"`
+	Value              float64                  `json:"value"`
+	PeakValue          float64                  `json:"peak_value,omitempty"`
+	Threshold          float64                  `json:"threshold"`
+	QuorumCount        int                      `json:"quorum_count"`
+	QuorumRequired     int                      `json:"quorum_required"`
+	TotalProbes        int                      `json:"total_probes,omitempty"`
+	OnlineProbes       int                      `json:"online_probes,omitempty"`
+	AffectedProbes     []string                 `json:"affected_probes"`
+	ProbeBreakdown     []ProbeAlertStat         `json:"probe_breakdown,omitempty"`
+	CurrentProbes      []ProbeAlertStat         `json:"current_probes,omitempty"`
+	MTRBottleneck      string                   `json:"mtr_bottleneck,omitempty"`
+	IsReminder         bool                     `json:"is_reminder,omitempty"`
+	DashboardBaseURL   string                   `json:"-"`
+	GraphURL           string                   `json:"-"`
+	Timezone           string                   `json:"-"`
+	FleetSummary       string                   `json:"fleet_summary,omitempty"`
+	ChannelSummary     string                   `json:"channel_summary,omitempty"`
+	ReplyToMsgID       int64                    `json:"reply_to_message_id,omitempty"`
+	ReplyToByChannel   map[string]int64         `json:"-"`
+	PartialInitialOnly bool                     `json:"-"`
+	Summary            string                   `json:"summary"`
+	StartedAt          string                   `json:"started_at,omitempty"`
+	ResolvedAt         string                   `json:"resolved_at,omitempty"`
+	DurationSec        int64                    `json:"duration_sec,omitempty"`
+	Timestamp          string                   `json:"timestamp"`
+	ChannelIDs         []uuid.UUID              `json:"channel_ids,omitempty"`
+	DeliveryTargets    []ResolvedDeliveryTarget `json:"-"`
 }
 
 func (n *Notifier) SendTelegram(ctx context.Context, botToken, chatID string, threadID int64, msg AlertMessage) error {

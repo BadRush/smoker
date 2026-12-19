@@ -678,7 +678,7 @@ func (s *Server) handleDeleteProbe(w http.ResponseWriter, r *http.Request) {
 		var inUse *db.ProbeInUseError
 		if errors.As(err, &inUse) {
 			writeProblem(w, r, http.StatusConflict, "probe_in_use",
-				"Cannot delete probe because it is the sole assigned probe for active target(s): "+strings.Join(inUse.TargetNames, ", "))
+				"Cannot remove probe while explicitly assigned to target(s): "+strings.Join(inUse.TargetNames, ", "))
 			return
 		}
 		handleStoreErr(w, r, err)

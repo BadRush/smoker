@@ -11,7 +11,8 @@
 
 ## Features
 
-- **Multi-Probe Telemetry (IPv4 & IPv6):** Monitor targets via ICMP, TCP, HTTP, and DNS from the built-in local probe and remote agents. Probes connect outbound-only over WebSocket (`/ws/probe`) with a local SQLite WAL buffer so uplink outages never leave gaps.
+- **Multi-Probe Telemetry (IPv4 & IPv6):** Monitor targets via ICMP, TCP, HTTP, and DNS from the built-in local probe and remote agents. Probes connect outbound-only over WebSocket (`/ws/probe`, with optional multi-URL `CENTRAL_URLS` failover) with a local SQLite WAL buffer so uplink outages never leave gaps.
+- **High Availability Ready (Active-Passive):** Optional warm-standby replication across two Proxmox hosts or facilities (`./scripts/setup.sh --ha primary|standby`) using PG16 streaming replication, PostgreSQL advisory lease fencing, role-aware `/readyz` (`200` Primary / `503` Standby), and single-IP ISP DNS compatibility.
 - **SmokePing-Style Charts & PNG Evidence:** Dual-axis uPlot graphs showing quantile smoke clouds, median RTT, threshold lines, right-axis packet loss bars, and outage gaps. Supports drag-to-zoom, mobile pinch/scrub (PWA), custom 24h ranges, and one-click `@2x` PNG clipboard copy with a custom brand watermark.
 - **NOC TV Wallboard (`/tv`):** Fullscreen kiosk display with `7:3` auto-fit grids (`1024×768` up to `4K` and `9:16` portrait), `Ctrl+Scroll` proportional zoom, Slides or Scroll flow, server-side presets, Spotlight mode, and optional kiosk token auth.
 - **Auto & On-Demand MTR:** Automatically captures traceroutes on packet loss or high latency with anti-spam cooldowns; authenticated admins and operators can also trigger manual MTRs from `/` or `/tv`.
@@ -76,7 +77,7 @@ Or deploy non-interactively:
 ./scripts/setup.sh --role probe --central-url "wss://smoker.example.com/ws/probe" --probe-token "<PROBE_TOKEN>" --yes
 ```
 
-For multi-instance probes on a single host (`--instance`, `--source-ip`, or Docker `macvlan`), see [`docs/probe-install.md`](docs/probe-install.md).
+For multi-instance probes on a single host (`--instance`, `--source-ip`, or Docker `macvlan`), see [`docs/probe-install.md`](docs/probe-install.md). For Active-Passive High Availability (`--ha primary|standby`), see [`docs/ha-deployment.md`](docs/ha-deployment.md).
 
 ---
 
@@ -113,12 +114,13 @@ See [`.env.example`](.env.example) for the full list. Review these before going 
 | `PUBLIC_BASE_URL` | *(empty)* | Base URL used for graph & share links in Telegram alerts |
 | `REDIS_URL` | *(empty)* | Optional Redis cache (`redis://redis:6379/0` with `docker compose --profile redis up -d`) |
 | `WEBHOOK_ALLOW_PRIVATE_CIDRS` | *(empty)* | Optional private CIDRs allowed for outbound webhooks (loopback, metadata, and Docker hosts stay blocked) |
+| `HA_MODE` / `HA_ROLE` | `standalone` | `standalone` or `active_passive` (`primary` / `standby`) — see [`docs/ha-deployment.md`](docs/ha-deployment.md) |
 
 ---
 
 ## Web UI & Keyboard Shortcuts
 
-- **Main routes:** `/` (Dashboard), `/tv` or `/display` (NOC TV Wallboard), `/share/[token]` (Read-Only Share), `/targets`, `/probes`, `/alerts`, and `/settings` (General, Notifications, Rules, Groups, TV & Security, Domain & Proxy, Access Control).
+- **Main routes:** `/` (Dashboard), `/cluster` (Status, Probes & HA Monitor; `/probes` redirects to `/cluster?tab=probes`), `/tv` or `/display` (NOC TV Wallboard), `/share/[token]` (Read-Only Share), `/targets`, `/alerts`, and `/settings` (General, Notifications, Rules, Groups, TV & Security, Domain & Proxy, Access Control).
 - Press **`?`** anywhere for the full cheatsheet.
 
 | Scope | Key | Action |
@@ -156,6 +158,7 @@ make verify     # Full Compose, build, Go, and Web verification
 ## Documentation & License
 
 - [Product Requirements Document & Roadmap](docs/PRD.md)
+- [High Availability (Active-Passive) Deployment Guide](docs/ha-deployment.md)
 - [Remote Probe & Multi-Instance Guide](docs/probe-install.md)
 - [OpenAPI 3.1 Specification](api/openapi.yaml)
 - [Security Policy](SECURITY.md)
