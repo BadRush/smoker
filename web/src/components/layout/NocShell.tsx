@@ -65,12 +65,13 @@ export function NocShell({
   useEffect(() => {
     if (
       session.loaded &&
+      session.authenticated &&
       session.role !== "admin" &&
       isAdminOnlyRoute(pathname)
     ) {
       router.replace("/tv");
     }
-  }, [session.loaded, session.role, pathname, router]);
+  }, [session.loaded, session.authenticated, session.role, pathname, router]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

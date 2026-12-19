@@ -108,6 +108,8 @@ import {
 import { useLiveSocket, type LiveEventMessage } from "@/lib/useLiveSocket";
 import { useViewport } from "@/lib/useViewport";
 
+let sharedAlertAudioCtx: AudioContext | null = null;
+
 function playAlertChime() {
   if (typeof window === "undefined") return;
   const AudioCtx =
@@ -116,7 +118,13 @@ function playAlertChime() {
       .webkitAudioContext;
   if (!AudioCtx) return;
   try {
-    const ctx = new AudioCtx();
+    if (!sharedAlertAudioCtx || sharedAlertAudioCtx.state === "closed") {
+      sharedAlertAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAlertAudioCtx;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = "sine";
@@ -133,6 +141,69 @@ function playAlertChime() {
   }
 }
 
+const TvHeaderClock = React.memo(function TvHeaderClock() {
+  const [clockText, setClockText] = useState<string>("");
+  useEffect(() => {
+    const updateClock = () => {
+      setClockText(
+        formatDateTime24(new Date(), { includeYear: false, includeSeconds: true })
+      );
+    };
+    updateClock();
+    const timer = setInterval(updateClock, 1000);
+    return () => clearInterval(timer);
+  }, []);
+  if (!clockText) return null;
+  return (
+    <div
+      data-testid="tv-header-clock"
+      className="hidden xl:block border-l border-border pl-2.5 text-xs font-mono tabular-nums text-zinc-300 whitespace-nowrap shrink-0"
+    >
+      {clockText}
+    </div>
+  );
+});
+
+const TvSlideCountdown = React.memo(function TvSlideCountdown({
+  rotateSec,
+  active,
+  resetToken,
+  onAdvance,
+}: {
+  rotateSec: number;
+  active: boolean;
+  resetToken: number;
+  onAdvance: () => void;
+}) {
+  const [countdown, setCountdown] = useState(rotateSec);
+  const onAdvanceRef = useRef(onAdvance);
+  onAdvanceRef.current = onAdvance;
+
+  useEffect(() => {
+    setCountdown(rotateSec);
+    if (!active || rotateSec <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          onAdvanceRef.current();
+          return rotateSec;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [rotateSec, active, resetToken]);
+
+  if (!active || rotateSec <= 0) return null;
+  return (
+    <span className="hidden sm:inline text-[10px] text-zinc-400">
+      · {countdown}s
+    </span>
+  );
+});
+
 interface FocalTargetCardProps {
   item: TargetHealthSummary;
   layout: TvGridLayout;
@@ -143,7 +214,7 @@ interface FocalTargetCardProps {
   seriesLoading?: boolean;
   probeMap: Map<string, string>;
   groupMap: Map<string, string>;
-  seriesByTarget: Record<string, ProbeSeries[]>;
+  targetSeries?: ProbeSeries[];
   selectedProbeId?: string;
   onSelectProbe: (targetId: string, probeId: string) => void;
   onZoomTarget: (targetId: string) => void;
@@ -151,7 +222,9 @@ interface FocalTargetCardProps {
   isMobile?: boolean;
 }
 
-function FocalTargetCard({
+const EMPTY_TARGET_SERIES: ProbeSeries[] = [];
+
+const FocalTargetCard = React.memo(function FocalTargetCard({
   item,
   layout,
   range,
@@ -161,7 +234,7 @@ function FocalTargetCard({
   seriesLoading = false,
   probeMap,
   groupMap,
-  seriesByTarget,
+  targetSeries = EMPTY_TARGET_SERIES,
   selectedProbeId,
   onSelectProbe,
   onZoomTarget,
@@ -174,35 +247,49 @@ function FocalTargetCard({
   const groupName = target.group_id ? groupMap.get(target.group_id) : null;
   const protoMeta = getProtocolFamilyMeta(target.probe_type);
   const cleanTitle = formatCleanTargetTitle(target.name, target.probe_type);
-  const targetSeries = seriesByTarget[target.id] ?? [];
-  const seriesMap = new Map(targetSeries.map((s) => [s.probe_id, s]));
-  const focalCell = item.focalProbeId
-    ? cells.find((c) => c.probe_id === item.focalProbeId) ?? null
-    : selectFocalProbeCell(cells, selectedProbeId);
+  const focalCell = useMemo(
+    () =>
+      item.focalProbeId
+        ? cells.find((c) => c.probe_id === item.focalProbeId) ?? null
+        : selectFocalProbeCell(cells, selectedProbeId),
+    [item.focalProbeId, cells, selectedProbeId]
+  );
   const focalProbeLabel =
     item.focalProbeName ??
     (focalCell ? probeMap.get(focalCell.probe_id) ?? "Probe" : "Probe");
-  const rawFocalSeries = focalCell
-    ? mergeProbeSeriesWithCell(
-        seriesMap.get(focalCell.probe_id),
-        focalCell,
-        focalProbeLabel,
-        range,
-        Boolean(customWindow)
-      )
-    : null;
-  const focalSeries = rawFocalSeries
-    ? {
-        ...rawFocalSeries,
-        location_label:
-          rawFocalSeries.location_label || item.focalProbeLocation || "",
-      }
-    : null;
+  const isCustomWindow = Boolean(customWindow);
+  const focalSeries = useMemo(() => {
+    if (!focalCell) return null;
+    const matchedSeries = targetSeries.find((s) => s.probe_id === focalCell.probe_id);
+    const rawFocalSeries = mergeProbeSeriesWithCell(
+      matchedSeries,
+      focalCell,
+      focalProbeLabel,
+      range,
+      isCustomWindow
+    );
+    if (!rawFocalSeries) return null;
+    return {
+      ...rawFocalSeries,
+      location_label:
+        rawFocalSeries.location_label || item.focalProbeLocation || "",
+    };
+  }, [
+    focalCell,
+    targetSeries,
+    focalProbeLabel,
+    range,
+    isCustomWindow,
+    item.focalProbeLocation,
+  ]);
 
   const chartRef = useRef<SmokeChartPanelHandle | null>(null);
   const [isChartZoomed, setIsChartZoomed] = useState(false);
   const [exportState, setExportState] = useState<ExportButtonState>("idle");
   const hasChartData = Boolean(focalSeries && focalSeries.timestamps.length > 0);
+  const handleZoomClick = useCallback(() => {
+    onZoomTarget(target.id);
+  }, [onZoomTarget, target.id]);
 
   const cardBorderClass = isHighlight
     ? isImpaired
@@ -444,7 +531,7 @@ function FocalTargetCard({
               series: focalSeries,
             })}
             showThresholdMeta={Boolean(isHighlight)}
-            onZoomClick={() => onZoomTarget(target.id)}
+            onZoomClick={handleZoomClick}
             onZoomStateChange={setIsChartZoomed}
             onExportStateChange={setExportState}
           />
@@ -452,7 +539,7 @@ function FocalTargetCard({
       </div>
     </article>
   );
-}
+});
 
 export default function NocTvWallboardPage() {
   const [cfg, setCfg] = useState<TvWallConfig>(DEFAULT_TV_CONFIG);
@@ -480,7 +567,7 @@ export default function NocTvWallboardPage() {
   const activeBucketSec = bucketSecByRange[activeSeriesKey] ?? null;
   const [error, setError] = useState<string | null>(null);
   const [pageIdx, setPageIdx] = useState(0);
-  const [countdown, setCountdown] = useState(DEFAULT_TV_CONFIG.rotateSec);
+  const [countdownResetToken, setCountdownResetToken] = useState(0);
   const [paused, setPaused] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"presets" | "layout" | "filters" | "alerts">("presets");
@@ -489,7 +576,6 @@ export default function NocTvWallboardPage() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [clockText, setClockText] = useState<string>("");
   const [simTargetId, setSimTargetId] = useState<string>("");
   const [simRunning, setSimRunning] = useState<boolean>(false);
   const [selectedProbeByTarget, setSelectedProbeByTarget] = useState<Record<string, string>>({});
@@ -521,6 +607,8 @@ export default function NocTvWallboardPage() {
   const mainRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const wheelAccumRef = useRef<number>(0);
+  const wheelLastTsRef = useRef<number>(0);
+  const seriesAbortRef = useRef<AbortController | null>(null);
   const gridZoomRef = useRef<number>(cfg.gridZoom);
   const zoomHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevImpairedIdsRef = useRef<Set<string>>(new Set());
@@ -638,7 +726,7 @@ export default function NocTvWallboardPage() {
       ? parseTvConfig(window.location.search)
       : stored ?? DEFAULT_TV_CONFIG;
     setCfg(initial);
-    setCountdown(initial.rotateSec);
+    setCountdownResetToken((t) => t + 1);
     setUrlHydrated(true);
   }, []);
 
@@ -709,7 +797,7 @@ export default function NocTvWallboardPage() {
     setCustomWindow(null);
     const nextCfg = sanitizeTvConfig(preset.config);
     setCfg(nextCfg);
-    setCountdown(nextCfg.rotateSec);
+    setCountdownResetToken((t) => t + 1);
     setPageIdx(0);
     setActivePresetSlug(preset.slug);
     if (typeof window !== "undefined") {
@@ -775,6 +863,7 @@ export default function NocTvWallboardPage() {
           );
         }
         kioskKeyRef.current = "";
+        setKioskKey("");
       }
       if (snap.brand_name !== undefined) {
         saveEvidenceBrandName(snap.brand_name);
@@ -814,7 +903,8 @@ export default function NocTvWallboardPage() {
       setAuthGateRequired(false);
       setAuthGateDetail("");
       setKioskInput("");
-      setKioskKey(cleanKey);
+      kioskKeyRef.current = "";
+      setKioskKey("");
       void loadTvPresets();
     } catch (err) {
       setKioskErr(
@@ -834,18 +924,6 @@ export default function NocTvWallboardPage() {
     }, 5000);
     return () => clearInterval(poll);
   }, [urlHydrated, authGateRequired, loadTvMatrix, loadTvPresets]);
-
-  // Live 24h + short date clock ticker (single-line NOC format: "19 Nov · 16:57:57")
-  useEffect(() => {
-    const updateClock = () => {
-      setClockText(
-        formatDateTime24(new Date(), { includeYear: false, includeSeconds: true })
-      );
-    };
-    updateClock();
-    const timer = setInterval(updateClock, 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   const handleLiveEvent = useCallback(
     (ev: LiveEventMessage) => {
@@ -917,6 +995,7 @@ export default function NocTvWallboardPage() {
   useLiveSocket(["matrix"], handleLiveEvent, {
     scope: "tv",
     kioskKey: kioskKey || undefined,
+    enabled: urlHydrated && !authGateRequired && Boolean(data),
   });
 
   const groupMap = useMemo(() => {
@@ -1169,7 +1248,7 @@ export default function NocTvWallboardPage() {
       partitioned.highlightSlideIdx !== null
     ) {
       setPageIdx(partitioned.highlightSlideIdx);
-      setCountdown(cfg.rotateSec);
+      setCountdownResetToken((t) => t + 1);
     }
   }, [
     data,
@@ -1202,7 +1281,10 @@ export default function NocTvWallboardPage() {
         items
           .map(
             (it) =>
-              it.focalProbeId ?? selectFocalProbeCell(it.cells)?.probe_id ?? ""
+              it.focalProbeId ??
+              selectFocalProbeCell(it.cells, selectedProbeByTarget[it.target.id])
+                ?.probe_id ??
+              ""
           )
           .filter(Boolean)
       )
@@ -1211,10 +1293,20 @@ export default function NocTvWallboardPage() {
       visibleIdsKey: targetIds.join(","),
       visibleProbeIdsKey: probeIds.join(","),
     };
-  }, [effectiveFlow, activeSlide.kind, activeSlide.items, partitioned.allSummaries]);
+  }, [
+    effectiveFlow,
+    activeSlide.kind,
+    activeSlide.items,
+    partitioned.allSummaries,
+    selectedProbeByTarget,
+  ]);
 
   const loadVisibleSeries = useCallback(async (showSpinner = true) => {
     if (!urlHydrated || !visibleIdsKey) return;
+    seriesAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    seriesAbortRef.current = abortCtrl;
+
     const reqId = ++seriesReqSeqRef.current;
     if (showSpinner) {
       setSeriesLoading(true);
@@ -1228,14 +1320,39 @@ export default function NocTvWallboardPage() {
     const probeQuery = visibleProbeIdsKey
       ? `&probe_ids=${encodeURIComponent(visibleProbeIdsKey)}`
       : "";
+    const allIds = visibleIdsKey.split(",").filter(Boolean);
+    const chunks: string[][] = [];
+    for (let i = 0; i < allIds.length; i += 24) {
+      chunks.push(allIds.slice(i, i + 24));
+    }
     try {
-      const res = await apiRequest<BatchSeriesResponse>(
-        `/api/tv/series?${rangeQuery}&density=compact&ids=${encodeURIComponent(visibleIdsKey)}${probeQuery}`
+      const responses = await Promise.all(
+        chunks.map((chunkIds) =>
+          apiRequest<BatchSeriesResponse>(
+            `/api/tv/series?${rangeQuery}&density=compact&ids=${encodeURIComponent(
+              chunkIds.join(",")
+            )}${probeQuery}`,
+            { signal: abortCtrl.signal }
+          )
+        )
       );
+      if (abortCtrl.signal.aborted || reqId !== seriesReqSeqRef.current) {
+        return;
+      }
+      const combinedTargets: Record<string, ProbeSeries[]> = {};
+      let latestBucketSec: number | null = null;
+      for (const res of responses) {
+        if (typeof res.bucket_sec === "number" && res.bucket_sec > 0) {
+          latestBucketSec = res.bucket_sec;
+        }
+        for (const [tid, incoming] of Object.entries(res.targets ?? {})) {
+          combinedTargets[tid] = incoming;
+        }
+      }
       setSeriesByRange((prev) => {
         const prevForRange = prev[requestedKey] ?? {};
         const nextForRange: Record<string, ProbeSeries[]> = { ...prevForRange };
-        for (const [tid, incoming] of Object.entries(res.targets ?? {})) {
+        for (const [tid, incoming] of Object.entries(combinedTargets)) {
           const existing = prevForRange[tid];
           if (!existing || existing.length === 0) {
             nextForRange[tid] = incoming;
@@ -1255,20 +1372,26 @@ export default function NocTvWallboardPage() {
           [requestedKey]: nextForRange,
         };
       });
-      if (typeof res.bucket_sec === "number" && res.bucket_sec > 0) {
+      if (latestBucketSec !== null) {
         setBucketSecByRange((prev) => ({
           ...prev,
-          [requestedKey]: res.bucket_sec,
+          [requestedKey]: latestBucketSec,
         }));
       }
     } catch {
-      // Fall back gracefully to live rolling cache if batch series fetch temporarily fails
+      // Fall back gracefully to live rolling cache if batch series fetch temporarily fails or is aborted
     } finally {
       if (reqId === seriesReqSeqRef.current) {
         setSeriesLoading(false);
       }
     }
   }, [urlHydrated, visibleIdsKey, visibleProbeIdsKey, cfg.range, customWindow]);
+
+  useEffect(() => {
+    return () => {
+      seriesAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!urlHydrated || !visibleIdsKey) return;
@@ -1313,7 +1436,7 @@ export default function NocTvWallboardPage() {
       if (mode !== "clear") {
         if (cfg.spotlightMode !== "off" && nextPart.highlightSlideIdx !== null) {
           setPageIdx(nextPart.highlightSlideIdx);
-          setCountdown(cfg.rotateSec);
+          setCountdownResetToken((t) => t + 1);
           setShowDrawer(false);
         } else {
           setImpairedOnly(true);
@@ -1331,24 +1454,10 @@ export default function NocTvWallboardPage() {
     }
   }
 
-  // Carousel rotation timer across slides (automatically paused while Zoom Modal is open)
-  useEffect(() => {
-    if (cfg.rotateSec <= 0 || paused || zoomTargetId !== null || totalSlides <= 1) {
-      setCountdown(cfg.rotateSec);
-      return;
-    }
-    setCountdown(cfg.rotateSec);
-    const timer = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          setPageIdx((p) => (p + 1) % totalSlides);
-          return cfg.rotateSec;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [cfg.rotateSec, paused, zoomTargetId, totalSlides]);
+  const handleAdvanceSlide = useCallback(() => {
+    if (totalSlides <= 1) return;
+    setPageIdx((p) => (p + 1) % totalSlides);
+  }, [totalSlides]);
 
   const flashZoomHud = useCallback((label: string) => {
     setZoomHudLabel(label);
@@ -1424,13 +1533,17 @@ export default function NocTvWallboardPage() {
         scrollMode: effectiveFlow === "scroll",
         maxItems,
       });
-      gridZoomRef.current = gridZoom;
-      updateConfig((prev) => ({ ...prev, gridZoom }));
-      flashZoomHud(
+      const hudText =
         effectiveFlow === "scroll"
           ? `Zoom ${step.cols} col (${step.aspectRatio}:1)`
-          : `Zoom ${step.cols}×${step.rows} (${step.capacity}/screen)`
-      );
+          : `Zoom ${step.cols}×${step.rows} (${step.capacity}/screen)`;
+      if (gridZoom === gridZoomRef.current) {
+        flashZoomHud(hudText);
+        return;
+      }
+      gridZoomRef.current = gridZoom;
+      updateConfig((prev) => ({ ...prev, gridZoom }), false);
+      flashZoomHud(hudText);
     },
     [
       activeSlide.kind,
@@ -1452,8 +1565,12 @@ export default function NocTvWallboardPage() {
   );
 
   const handleResetGridZoom = useCallback(() => {
+    if (gridZoomRef.current === 0) {
+      flashZoomHud("Zoom: Auto Best-Fit");
+      return;
+    }
     gridZoomRef.current = 0;
-    updateConfig((prev) => (prev.gridZoom === 0 ? prev : { ...prev, gridZoom: 0 }));
+    updateConfig((prev) => (prev.gridZoom === 0 ? prev : { ...prev, gridZoom: 0 }), false);
     flashZoomHud("Zoom: Auto Best-Fit");
   }, [updateConfig, flashZoomHud]);
 
@@ -1463,12 +1580,34 @@ export default function NocTvWallboardPage() {
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
-      if (authGateRequired || zoomTargetId !== null || showDrawer || showShortcuts) {
+      if (
+        authGateRequired ||
+        zoomTargetId !== null ||
+        showDrawer ||
+        showPresetPalette ||
+        showShortcuts
+      ) {
         return;
       }
       e.preventDefault();
       if (isMobile) return;
-      wheelAccumRef.current += e.deltaY;
+      const deltaPx =
+        e.deltaMode === 1
+          ? e.deltaY * 40
+          : e.deltaMode === 2
+          ? e.deltaY * Math.max(300, stageBox.height)
+          : e.deltaY;
+      if (deltaPx === 0) return;
+      const nowMs = Date.now();
+      if (
+        nowMs - wheelLastTsRef.current > 250 ||
+        (wheelAccumRef.current !== 0 &&
+          Math.sign(deltaPx) !== Math.sign(wheelAccumRef.current))
+      ) {
+        wheelAccumRef.current = 0;
+      }
+      wheelLastTsRef.current = nowMs;
+      wheelAccumRef.current += deltaPx;
       if (Math.abs(wheelAccumRef.current) < 35) return;
       const dir: -1 | 1 = wheelAccumRef.current < 0 ? -1 : 1;
       wheelAccumRef.current = 0;
@@ -1482,8 +1621,10 @@ export default function NocTvWallboardPage() {
     authGateRequired,
     zoomTargetId,
     showDrawer,
+    showPresetPalette,
     showShortcuts,
     isMobile,
+    stageBox.height,
     handleStepGridZoom,
   ]);
 
@@ -1528,11 +1669,14 @@ export default function NocTvWallboardPage() {
     setCustomWindow(null);
     setSearchQuery("");
     setImpairedOnly(false);
+    setSelectedProbeByTarget({});
+    setPaused(false);
+    setRangeVersion((v) => v + 1);
     setActivePresetSlug(null);
     gridZoomRef.current = 0;
     const resetCfg = { ...DEFAULT_TV_CONFIG };
     setCfg(resetCfg);
-    setCountdown(resetCfg.rotateSec);
+    setCountdownResetToken((t) => t + 1);
     setPageIdx(0);
     flashZoomHud("Display settings reset");
     if (typeof window !== "undefined") {
@@ -1549,6 +1693,7 @@ export default function NocTvWallboardPage() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (authGateRequired) return;
       const inInput = isEditableTarget(e.target);
       const hasModifier = e.ctrlKey || e.metaKey || e.altKey;
       const isCtrlF = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f";
@@ -1661,25 +1806,23 @@ export default function NocTvWallboardPage() {
 
       if (lower === "m") {
         e.preventDefault();
-        updateConfig((prev) => {
-          const nextSound = !prev.sound;
-          flashZoomHud(nextSound ? "Audio chime: On" : "Audio chime: Muted");
-          return { ...prev, sound: nextSound };
-        }, false);
+        const nextSound = !cfg.sound;
+        updateConfig((prev) => ({ ...prev, sound: nextSound }), false);
+        flashZoomHud(nextSound ? "Audio chime: On" : "Audio chime: Muted");
         return;
       }
 
       if (e.key === "ArrowRight" && totalSlides > 1) {
         e.preventDefault();
         setPageIdx((p) => (p + 1) % totalSlides);
-        setCountdown(cfg.rotateSec);
+        setCountdownResetToken((t) => t + 1);
         return;
       }
 
       if (e.key === "ArrowLeft" && totalSlides > 1) {
         e.preventDefault();
         setPageIdx((p) => (p - 1 + totalSlides) % totalSlides);
-        setCountdown(cfg.rotateSec);
+        setCountdownResetToken((t) => t + 1);
         return;
       }
 
@@ -1718,6 +1861,7 @@ export default function NocTvWallboardPage() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    authGateRequired,
     zoomTargetId,
     showSearch,
     searchQuery,
@@ -1729,6 +1873,7 @@ export default function NocTvWallboardPage() {
     totalSlides,
     effectiveFlow,
     cfg.rotateSec,
+    cfg.sound,
     partitioned.pinnedAlerts.length,
     impairedOnly,
     updateConfig,
@@ -2000,7 +2145,7 @@ export default function NocTvWallboardPage() {
               onClick={() => {
                 if (partitioned.highlightSlideIdx !== null) {
                   setPageIdx(partitioned.highlightSlideIdx);
-                  setCountdown(cfg.rotateSec);
+                  setCountdownResetToken((t) => t + 1);
                 }
               }}
               className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-mono font-semibold whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
@@ -2052,7 +2197,7 @@ export default function NocTvWallboardPage() {
         </div>
 
         {/* Zone 2 (Center): Graph Time Range + Saved Preset Switcher (desktop >= 1024px) */}
-        {!isCompactTopbar && (
+        {!isCompactTopbar && !authGateRequired && (
           <div className="flex items-center gap-2 min-w-0 shrink">
             <TimeRangePicker
               compact
@@ -2104,21 +2249,25 @@ export default function NocTvWallboardPage() {
                 type="button"
                 onClick={() => {
                   setPageIdx((p) => (p + 1) % totalSlides);
-                  setCountdown(cfg.rotateSec);
+                  setCountdownResetToken((t) => t + 1);
                 }}
                 aria-label="Next TV Display slide"
                 title="Next slide"
                 className="flex h-full items-center gap-1 px-2 text-[11px] font-mono tabular-nums text-zinc-200 hover:bg-white/5 hover:text-white whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400"
               >
                 <span>{slidePillLabel}</span>
-                {cfg.rotateSec > 0 &&
-                  totalSlides > 1 &&
-                  !paused &&
-                  effectiveFlow === "slides" && (
-                    <span className="hidden sm:inline text-[10px] text-zinc-400">
-                      · {countdown}s
-                    </span>
-                  )}
+                <TvSlideCountdown
+                  rotateSec={cfg.rotateSec}
+                  active={
+                    cfg.rotateSec > 0 &&
+                    totalSlides > 1 &&
+                    !paused &&
+                    zoomTargetId === null &&
+                    effectiveFlow === "slides"
+                  }
+                  resetToken={countdownResetToken}
+                  onAdvance={handleAdvanceSlide}
+                />
               </button>
 
               {totalSlides > 1 && effectiveFlow === "slides" && (
@@ -2159,6 +2308,7 @@ export default function NocTvWallboardPage() {
           )}
 
           {/* Compact 3-Icon Action Group (Option A: Search + Fullscreen + Configure TV) */}
+          {!authGateRequired && (
           <div className="inline-flex h-7 items-center rounded-md border border-border bg-elevated overflow-hidden shrink-0">
             <button
               type="button"
@@ -2227,6 +2377,7 @@ export default function NocTvWallboardPage() {
               <Settings2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             </button>
           </div>
+          )}
 
           {isRestrictedUser ? (
             <div className="inline-flex items-center gap-1">
@@ -2252,14 +2403,7 @@ export default function NocTvWallboardPage() {
             </Link>
           )}
 
-          {clockText && (
-            <div
-              data-testid="tv-header-clock"
-              className="hidden xl:block border-l border-border pl-2.5 text-xs font-mono tabular-nums text-zinc-300 whitespace-nowrap shrink-0"
-            >
-              {clockText}
-            </div>
-          )}
+          <TvHeaderClock />
         </div>
       </header>
 
@@ -2607,7 +2751,7 @@ export default function NocTvWallboardPage() {
                   seriesLoading={seriesLoading}
                   probeMap={probeMap}
                   groupMap={groupMap}
-                  seriesByTarget={seriesByTarget}
+                  targetSeries={seriesByTarget[item.target.id]}
                   selectedProbeId={selectedProbeByTarget[item.target.id]}
                   onSelectProbe={handleSelectProbe}
                   onZoomTarget={handleOpenZoomTarget}
@@ -2714,7 +2858,7 @@ export default function NocTvWallboardPage() {
                           seriesLoading={seriesLoading}
                           probeMap={probeMap}
                           groupMap={groupMap}
-                          seriesByTarget={seriesByTarget}
+                          targetSeries={seriesByTarget[item.target.id]}
                           selectedProbeId={selectedProbeByTarget[item.target.id]}
                           onSelectProbe={handleSelectProbe}
                           onZoomTarget={handleOpenZoomTarget}
@@ -2769,7 +2913,7 @@ export default function NocTvWallboardPage() {
                           seriesLoading={seriesLoading}
                           probeMap={probeMap}
                           groupMap={groupMap}
-                          seriesByTarget={seriesByTarget}
+                          targetSeries={seriesByTarget[item.target.id]}
                           selectedProbeId={selectedProbeByTarget[item.target.id]}
                           onSelectProbe={handleSelectProbe}
                           onZoomTarget={handleOpenZoomTarget}
@@ -2821,7 +2965,7 @@ export default function NocTvWallboardPage() {
                   seriesLoading={seriesLoading}
                   probeMap={probeMap}
                   groupMap={groupMap}
-                  seriesByTarget={seriesByTarget}
+                  targetSeries={seriesByTarget[item.target.id]}
                   selectedProbeId={selectedProbeByTarget[item.target.id]}
                   onSelectProbe={handleSelectProbe}
                   onZoomTarget={handleOpenZoomTarget}
@@ -3012,7 +3156,7 @@ export default function NocTvWallboardPage() {
           cfg.probes.length +
           cfg.groups.length +
           (cfg.probeDisplayMode === "per-target" ? 1 : 0) +
-          (cfg.groupByProbe ? 1 : 0);
+          (cfg.probeDisplayMode === "per-probe" && cfg.groupByProbe ? 1 : 0);
 
         return (
         <div
@@ -3277,9 +3421,10 @@ export default function NocTvWallboardPage() {
                       type="button"
                       aria-pressed={cfg.orientation === ori}
                       data-testid={`tv-drawer-layout-ori-${ori}`}
-                      onClick={() =>
-                        updateConfig((prev) => ({ ...prev, orientation: ori }))
-                      }
+                      onClick={() => {
+                        gridZoomRef.current = 0;
+                        updateConfig((prev) => ({ ...prev, orientation: ori, gridZoom: 0 }));
+                      }}
                       className={`rounded-md border px-3 py-2 text-xs ${
                         cfg.orientation === ori
                           ? "border-emerald-500 bg-emerald-500 font-semibold text-zinc-950"
@@ -3303,14 +3448,15 @@ export default function NocTvWallboardPage() {
                   testIdPrefix="tv-drawer-layout"
                   preset={cfg.layoutMode}
                   customCols={cfg.customCols}
-                  onSelectPreset={(layoutMode, cols) =>
+                  onSelectPreset={(layoutMode, cols) => {
+                    gridZoomRef.current = 0;
                     updateConfig((prev) => ({
                       ...prev,
                       layoutMode,
                       customCols: cols !== undefined ? cols : prev.customCols,
                       gridZoom: 0,
-                    }))
-                  }
+                    }));
+                  }}
                 />
                 {cfg.layoutMode === "single-row" && (
                   <div
@@ -3325,9 +3471,10 @@ export default function NocTvWallboardPage() {
                         type="button"
                         aria-pressed={cfg.customCols === cnt}
                         data-testid={`tv-drawer-layout-rowcols-${cnt}`}
-                        onClick={() =>
-                          updateConfig((prev) => ({ ...prev, customCols: cnt }))
-                        }
+                        onClick={() => {
+                          gridZoomRef.current = 0;
+                          updateConfig((prev) => ({ ...prev, customCols: cnt, gridZoom: 0 }));
+                        }}
                         className={`rounded border px-2 py-0.5 font-mono text-[10px] ${
                           cfg.customCols === cnt
                             ? "border-cyan-500 bg-cyan-500 font-semibold text-zinc-950"
@@ -3352,9 +3499,10 @@ export default function NocTvWallboardPage() {
                       type="button"
                       aria-pressed={cfg.flowMode === fm.id}
                       data-testid={`tv-drawer-layout-flow-${fm.id}`}
-                      onClick={() =>
-                        updateConfig((prev) => ({ ...prev, flowMode: fm.id }))
-                      }
+                      onClick={() => {
+                        gridZoomRef.current = 0;
+                        updateConfig((prev) => ({ ...prev, flowMode: fm.id, gridZoom: 0 }));
+                      }}
                       className={`rounded border px-2 py-1 text-[11px] font-mono ${
                         cfg.flowMode === fm.id
                           ? "border-cyan-500 bg-cyan-500 font-semibold text-zinc-950"
@@ -3374,15 +3522,18 @@ export default function NocTvWallboardPage() {
                   allowAutoWidth={false}
                   showRowCardWidth={cfg.layoutMode === "single-row"}
                   rowCardWidth={cfg.rowCardWidth}
-                  onChangeRowCardWidth={(rowCardWidth) =>
-                    updateConfig((prev) => ({ ...prev, rowCardWidth }))
-                  }
+                  onChangeRowCardWidth={(rowCardWidth) => {
+                    gridZoomRef.current = 0;
+                    updateConfig((prev) => ({ ...prev, rowCardWidth, gridZoom: 0 }));
+                  }}
                   chartHeight={cfg.chartHeight}
-                  onChangeChartHeight={(chartHeight) =>
-                    updateConfig((prev) => ({ ...prev, chartHeight }))
-                  }
+                  onChangeChartHeight={(chartHeight) => {
+                    gridZoomRef.current = 0;
+                    updateConfig((prev) => ({ ...prev, chartHeight, gridZoom: 0 }));
+                  }}
                   compact
-                  onReset={() =>
+                  onReset={() => {
+                    gridZoomRef.current = 0;
                     updateConfig((prev) => ({
                       ...prev,
                       layoutMode: DEFAULT_TV_CONFIG.layoutMode,
@@ -3392,8 +3543,8 @@ export default function NocTvWallboardPage() {
                       rowCardWidth: DEFAULT_TV_CONFIG.rowCardWidth,
                       chartHeight: DEFAULT_TV_CONFIG.chartHeight,
                       gridZoom: DEFAULT_TV_CONFIG.gridZoom,
-                    }))
-                  }
+                    }));
+                  }}
                 />
               </div>
 

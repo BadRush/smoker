@@ -225,7 +225,7 @@ describe("AlertsPage operational incidents & target/group maintenance mute", () 
         if (url === "/api/groups") {
           return new Response(JSON.stringify(GROUPS), { status: 200 });
         }
-        return new Response(JSON.stringify({ username: "admin" }), { status: 200 });
+        return new Response(JSON.stringify({ username: "admin", role: "admin" }), { status: 200 });
       })
     );
 
@@ -314,7 +314,12 @@ describe("AlertsPage operational incidents & target/group maintenance mute", () 
     window.history.replaceState(null, "", "/alerts?target_id=t-single&metric=latency_p95&threshold=22");
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(JSON.stringify([]), { status: 200 }))
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === "/api/auth/me") {
+          return new Response(JSON.stringify({ username: "admin", role: "admin" }), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      })
     );
 
     render(<AlertsPage />);

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -68,7 +69,12 @@ func main() {
 	hub := wshub.NewHub(store, ingestor, cfg.JWTSecret)
 	hub.SetNocTVAllowUnauth(cfg.NocTVAllowUnauth)
 	hub.SetNocTVKioskToken(cfg.NocTVKioskToken)
-	notifier := alerts.NewNotifier()
+	allowedWebhookCIDRs, err := alerts.ParseWebhookPrivateCIDRs(cfg.WebhookAllowPrivateCIDRs)
+	if err != nil {
+		slog.Error("invalid WEBHOOK_ALLOW_PRIVATE_CIDRS configuration", "err", err)
+		os.Exit(1)
+	}
+	notifier := alerts.NewNotifierWithAllowedPrivateCIDRs(allowedWebhookCIDRs)
 	aesKey := auth.DeriveAESKey(cfg.AppEncryptionKey)
 	evaluator := alerts.NewEvaluator(store, rollingCache, hub, notifier, aesKey, nil)
 	evaluator.SetPublicBaseURL(cfg.PublicBaseURL)
@@ -102,8 +108,16 @@ func main() {
 	})
 	ingressMgr.StartStartupReconciler(ctx)
 
-	go hub.RunStalenessMonitor(ctx)
-	go evaluator.Run(ctx)
+	var bgWG sync.WaitGroup
+	bgWG.Add(2)
+	go func() {
+		defer bgWG.Done()
+		hub.RunStalenessMonitor(ctx)
+	}()
+	go func() {
+		defer bgWG.Done()
+		evaluator.Run(ctx)
+	}()
 
 	router := httpapi.NewRouter(httpapi.Dependencies{
 		Config:         cfg,
@@ -143,5 +157,21 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("http shutdown failed", "err", err)
+	}
+	if err := hub.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("websocket hub shutdown timed out", "err", err)
+	}
+	bgDone := make(chan struct{})
+	go func() {
+		bgWG.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+	case <-shutdownCtx.Done():
+		slog.Warn("background worker shutdown timed out")
+	}
+	if err := evaluator.Wait(shutdownCtx); err != nil {
+		slog.Warn("in-flight alert dispatch drain timed out", "err", err)
 	}
 }

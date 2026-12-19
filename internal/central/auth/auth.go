@@ -135,7 +135,7 @@ func SignSessionToken(secret, username string, ttl time.Duration, now time.Time)
 func SignRoleSessionToken(secret, username, role string, sessionVersion int, ttl time.Duration, now time.Time) (string, error) {
 	normRole := NormalizeRole(role)
 	if normRole == "" {
-		normRole = RoleAdmin
+		return "", fmt.Errorf("invalid session role %q", role)
 	}
 	if sessionVersion < 1 {
 		sessionVersion = 1
@@ -178,13 +178,11 @@ func VerifyRoleSessionToken(secret, tokenStr string) (Claims, error) {
 	if !ok || strings.TrimSpace(claims.Username) == "" {
 		return zero, ErrUnauthorized
 	}
-	if claims.Role == "" {
-		claims.Role = RoleAdmin
-	} else if NormalizeRole(claims.Role) == "" {
+	normRole := NormalizeRole(claims.Role)
+	if normRole == "" {
 		return zero, ErrUnauthorized
-	} else {
-		claims.Role = NormalizeRole(claims.Role)
 	}
+	claims.Role = normRole
 	if claims.SessionVersion < 1 {
 		claims.SessionVersion = 1
 	}
@@ -201,19 +199,12 @@ func UsernameFromCtx(ctx context.Context) string {
 }
 
 func WithRole(ctx context.Context, role string) context.Context {
-	norm := NormalizeRole(role)
-	if norm == "" {
-		norm = RoleAdmin
-	}
-	return context.WithValue(ctx, roleCtxKey, norm)
+	return context.WithValue(ctx, roleCtxKey, NormalizeRole(role))
 }
 
 func RoleFromCtx(ctx context.Context) string {
 	v, _ := ctx.Value(roleCtxKey).(string)
-	if v == "" {
-		return RoleAdmin
-	}
-	return v
+	return NormalizeRole(v)
 }
 
 // DefaultTrustedProxyCIDRs returns RFC 1918 / loopback / ULA prefixes used by Docker bridge networks and local reverse proxies.

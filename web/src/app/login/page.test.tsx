@@ -43,7 +43,7 @@ describe("LoginPage", () => {
     window.history.replaceState(null, "", "/login?next=%2F%3Fzoom%3Dt-1");
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(JSON.stringify({ username: "admin" }), { status: 200 }))
+      vi.fn(async () => new Response(JSON.stringify({ username: "admin", role: "admin" }), { status: 200 }))
     );
 
     const user = userEvent.setup();

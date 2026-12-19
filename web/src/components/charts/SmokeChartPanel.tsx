@@ -105,7 +105,7 @@ type HoverState =
   | { kind: "gap"; ts: number }
   | null;
 
-export const SmokeChartPanel = forwardRef<
+export const SmokeChartPanel = React.memo(forwardRef<
   SmokeChartPanelHandle,
   SmokeChartPanelProps
 >(function SmokeChartPanel(
@@ -1557,4 +1557,4 @@ export const SmokeChartPanel = forwardRef<
       )}
     </section>
   );
-});
+}));

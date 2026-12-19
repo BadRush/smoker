@@ -67,5 +67,6 @@ func main() {
 	client.Run(ctx)
 
 	scheduler.StopAll()
+	client.DrainAndFlush()
 	slog.Info("smoker probe stopped cleanly")
 }

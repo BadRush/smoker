@@ -1,5 +1,4 @@
-import createClient from "openapi-fetch";
-import type { components, paths } from "./api-schema";
+import type { components } from "./api-schema";
 
 export type Probe = components["schemas"]["Probe"];
 export type CreateProbeResponse = components["schemas"]["CreateProbeResponse"];
@@ -55,22 +54,31 @@ export class ApiError extends Error {
   }
 }
 
-export const client = createClient<paths>({
-  baseUrl: "/",
-  credentials: "include",
-});
-
 export async function apiRequest<T>(
   url: string,
   init?: RequestInit
 ): Promise<T> {
+  const mergedHeaders: Record<string, string> = {};
+  if (!(init?.body instanceof FormData)) {
+    mergedHeaders["Content-Type"] = "application/json";
+  }
+  if (init?.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((v, k) => {
+        mergedHeaders[k] = v;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [k, v] of init.headers) {
+        mergedHeaders[k] = v;
+      }
+    } else {
+      Object.assign(mergedHeaders, init.headers);
+    }
+  }
   const res = await fetch(url, {
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
     ...init,
+    credentials: init?.credentials ?? "include",
+    headers: mergedHeaders,
   });
 
   if (res.status === 204) {

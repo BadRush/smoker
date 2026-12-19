@@ -83,3 +83,65 @@ func TestSQLiteBufferStoreAndForward(t *testing.T) {
 		t.Fatalf("CountSamples() after retention = %d, %v; want 1", cnt, err)
 	}
 }
+
+func TestSQLiteBufferRetentionPreservesLiveRowsWhenFreelistExists(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "ringbuffer.db")
+
+	buf, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+	defer buf.Close()
+
+	// Verify PRAGMA auto_vacuum is INCREMENTAL (2).
+	var autoVac int
+	if err := buf.db.QueryRowContext(ctx, `PRAGMA auto_vacuum;`).Scan(&autoVac); err != nil || autoVac != 2 {
+		t.Fatalf("PRAGMA auto_vacuum = %d (err=%v), want 2 (INCREMENTAL)", autoVac, err)
+	}
+
+	// Grow the database file well over 1 MB (> 15,000 rows), then ack almost all rows leaving 25 live rows.
+	now := time.Now().UTC()
+	rtt := int32(9500)
+	batch := make([]protocol.SampleRecord, 500)
+	for round := 0; round < 35; round++ {
+		for i := range batch {
+			batch[i] = protocol.SampleRecord{
+				TimestampNs: now.Add(-time.Duration(35-round) * time.Second).UnixNano(),
+				TargetID:    "11111111-1111-1111-1111-111111111111",
+				RTTUs:       &rtt,
+				JitterUs:    250,
+				IsLoss:      false,
+			}
+		}
+		if err := buf.EnqueueSamples(ctx, batch); err != nil {
+			t.Fatalf("EnqueueSamples round %d failed: %v", round, err)
+		}
+	}
+
+	// Ack all but the newest 25 rows.
+	total, err := buf.CountSamples(ctx)
+	if err != nil || total != 17500 {
+		t.Fatalf("CountSamples = %d (err=%v), want 17500", total, err)
+	}
+	maxID, _, err := buf.PeekSamples(ctx, 17475)
+	if err != nil {
+		t.Fatalf("PeekSamples failed: %v", err)
+	}
+	if err := buf.AckSamplesUpTo(ctx, maxID); err != nil {
+		t.Fatalf("AckSamplesUpTo failed: %v", err)
+	}
+
+	// Repeated EnforceRetention(maxMB=1) calls must NOT keep deleting the remaining 25 live rows
+	// even though the file previously exceeded 1 MB.
+	for i := 0; i < 10; i++ {
+		if err := buf.EnforceRetention(ctx, 24, 1, now); err != nil {
+			t.Fatalf("EnforceRetention iter %d failed: %v", i, err)
+		}
+	}
+	remaining, err := buf.CountSamples(ctx)
+	if err != nil || remaining != 25 {
+		t.Fatalf("remaining live samples after 10 EnforceRetention cycles = %d (err=%v), want 25", remaining, err)
+	}
+}

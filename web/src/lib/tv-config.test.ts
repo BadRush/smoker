@@ -729,5 +729,15 @@ describe("tv-config helpers", () => {
     const qs = serializeTvConfig(parsedZoom);
     expect(qs).toContain("gridZoom=4");
     expect(qs).not.toMatch(/(?:^|&)zoom=/);
+
+    // 4K viewport must cap zoom step capacity at 64 to stay consistent with clampGridZoom
+    const steps4k = computeProportionalZoomSteps({
+      width: 3840,
+      height: 2160,
+      maxItems: 100,
+      scrollMode: false,
+    });
+    expect(steps4k.length).toBeGreaterThan(0);
+    expect(steps4k.every((s) => s.capacity <= 64)).toBe(true);
   });
 });

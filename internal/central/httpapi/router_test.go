@@ -2475,3 +2475,89 @@ func TestTVSeriesCompactDensityProbeFilterCacheAndGzip(t *testing.T) {
 		t.Fatalf("expected cache MISS after simulation invalidation: code=%d hdr=%q calls=%d", rec3.Code, rec3.Header().Get("X-Smoker-Cache"), store.batchSeriesCalls)
 	}
 }
+
+func TestWebhookChannelBlocksSSRFAndSanitizesTestErrors(t *testing.T) {
+	t.Parallel()
+
+	pwHash, err := auth.HashPassword("secret1234")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	store := &fakeStore{adminHash: pwHash}
+	cache := ingest.NewRollingCache(10 * time.Minute)
+	aesKey := auth.DeriveAESKey("router-ssrf-test-encryption-key-32b")
+
+	// Mock upstream webhook returning a secret internal error banner.
+	badHook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("INTERNAL_SECRET_TOKEN_LEAK"))
+	}))
+	defer badHook.Close()
+
+	router := NewRouter(Dependencies{
+		Config: config.CentralConfig{
+			JWTSecret:        "router-ssrf-test-jwt-secret-32-chars",
+			AppEncryptionKey: "router-ssrf-test-encryption-key-32b",
+		},
+		Store:    store,
+		Cache:    cache,
+		Notifier: alerts.NewNotifier(),
+		AESKey:   aesKey,
+	})
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"admin","password":"secret1234"}`))
+	loginRec := httptest.NewRecorder()
+	router.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("admin login failed: %d", loginRec.Code)
+	}
+	adminCookie := loginRec.Result().Cookies()[0]
+
+	// 1. Creating a webhook channel targeting internal Caddy Admin or metadata IP MUST be blocked with 400.
+	for _, blockedURL := range []string{
+		"http://gateway:2019/load",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1:8080/api/settings",
+		"http://10.0.0.5:5678/webhook",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/alerts/channels", bytes.NewBufferString(
+			`{"name":"Blocked","type":"webhook","webhook_url":"`+blockedURL+`"}`,
+		))
+		req.AddCookie(adminCookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("create webhook %q got %d (%s), want 400", blockedURL, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Testing a failing webhook via custom test notifier MUST NOT leak raw upstream body to client.
+	routerTestHook := NewRouter(Dependencies{
+		Config: config.CentralConfig{
+			JWTSecret:        "router-ssrf-test-jwt-secret-32-chars",
+			AppEncryptionKey: "router-ssrf-test-encryption-key-32b",
+		},
+		Store:    store,
+		Cache:    cache,
+		Notifier: alerts.NewNotifierWithHTTP(badHook.Client(), badHook.URL),
+		AESKey:   aesKey,
+	})
+	enc, _ := auth.EncryptAESGCM(aesKey, []byte(`{"webhook_url":"`+badHook.URL+`"}`))
+	ch, err := store.CreateAlertChannel(context.Background(), "webhook", "Failing Hook", enc, badHook.URL, "all", true)
+	if err != nil {
+		t.Fatalf("CreateAlertChannel failed: %v", err)
+	}
+	testReq := httptest.NewRequest(http.MethodPost, "/api/alerts/channels/"+ch.ID.String()+"/test", nil)
+	testReq.AddCookie(adminCookie)
+	testRec := httptest.NewRecorder()
+	routerTestHook.ServeHTTP(testRec, testReq)
+	if testRec.Code != http.StatusBadGateway {
+		t.Fatalf("test failing webhook got %d (%s), want 502", testRec.Code, testRec.Body.String())
+	}
+	if strings.Contains(testRec.Body.String(), "INTERNAL_SECRET_TOKEN_LEAK") {
+		t.Fatalf("test webhook response leaked raw upstream body: %s", testRec.Body.String())
+	}
+	if !strings.Contains(testRec.Body.String(), "HTTP 500") {
+		t.Fatalf("expected sanitized HTTP 500 detail, got: %s", testRec.Body.String())
+	}
+}

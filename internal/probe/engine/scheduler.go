@@ -152,6 +152,8 @@ type Scheduler struct {
 
 	mu      sync.Mutex
 	workers map[string]targetWorker
+	wg      sync.WaitGroup
+	mtrWG   sync.WaitGroup
 }
 
 func NewScheduler(icmpProber *ICMPProber, clk *clock.Tracker, onSample SampleHandler, onAutoMTR AutoMTRHandler) *Scheduler {
@@ -194,17 +196,35 @@ func (s *Scheduler) ApplyConfig(parentCtx context.Context, targets []protocol.Ta
 		}
 		ctx, cancel := context.WithCancel(parentCtx)
 		s.workers[id] = targetWorker{cfg: t, ctx: ctx, cancel: cancel}
-		go s.runTargetLoop(ctx, t)
+		s.wg.Add(1)
+		go func(wCtx context.Context, target protocol.TargetConfig) {
+			defer s.wg.Done()
+			s.runTargetLoop(wCtx, target)
+		}(ctx, t)
 	}
 }
 
 func (s *Scheduler) StopAll() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for id, w := range s.workers {
 		w.cancel()
 		delete(s.workers, id)
 	}
+	s.mu.Unlock()
+
+	waitWithTimeout := func(wg *sync.WaitGroup, timeout time.Duration) {
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(timeout):
+		}
+	}
+	waitWithTimeout(&s.wg, 5*time.Second)
+	waitWithTimeout(&s.mtrWG, 2*time.Second)
 }
 
 func computeTargetStagger(targetID string, interval time.Duration) time.Duration {
@@ -293,7 +313,9 @@ func (s *Scheduler) runTargetLoop(ctx context.Context, t protocol.TargetConfig) 
 			hasPrevRTT = false
 			if t.AutoMTROnLoss && s.onAutoMTR != nil {
 				if shouldRun, reason := tracker.record(true, false, t.MTRLossThreshold, now); shouldRun {
+					s.mtrWG.Add(1)
 					go func(targetID, host, probeType, trigReason string) {
+						defer s.mtrWG.Done()
 						if mtrErr := s.onAutoMTR(targetID, host, probeType, trigReason); mtrErr != nil {
 							tracker.markFailed(time.Now())
 						}
@@ -333,7 +355,9 @@ func (s *Scheduler) runTargetLoop(ctx context.Context, t protocol.TargetConfig) 
 			}
 
 			if shouldRun, reason := tracker.record(false, isHighLat, t.MTRLossThreshold, now); shouldRun && t.AutoMTROnLoss && s.onAutoMTR != nil {
+				s.mtrWG.Add(1)
 				go func(targetID, host, probeType, trigReason string) {
+					defer s.mtrWG.Done()
 					if mtrErr := s.onAutoMTR(targetID, host, probeType, trigReason); mtrErr != nil {
 						tracker.markFailed(time.Now())
 					}

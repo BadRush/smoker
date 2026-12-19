@@ -364,7 +364,7 @@ describe("SettingsPage 5-tab Unified Settings Hub", () => {
         if (url === "/api/tv/presets") {
           return new Response(JSON.stringify(presetsState), { status: 200 });
         }
-        return new Response(JSON.stringify({ username: "admin" }), { status: 200 });
+        return new Response(JSON.stringify({ username: "admin", role: "admin" }), { status: 200 });
       })
     );
   });

@@ -177,5 +177,9 @@ describe("useSession post-login routing", () => {
     expect(isAdminOnlyRoute("/targets")).toBe(false);
     expect(isAdminOnlyRoute("/alerts")).toBe(false);
     expect(isAdminOnlyRoute("/tv")).toBe(false);
+
+    // Fail-closed: undefined role must never default to admin access.
+    expect(resolvePostLoginRoute(undefined, undefined, "/")).toBe("/tv");
+    expect(resolvePostLoginRoute(undefined, undefined, "/settings")).toBe("/tv");
   });
 });

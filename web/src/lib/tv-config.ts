@@ -856,6 +856,7 @@ export function computeProportionalZoomSteps(input: {
   for (let cols = 1; cols <= maxCols; cols++) {
     for (let rows = 1; rows <= maxRows; rows++) {
       const capacity = cols * rows;
+      if (capacity > 64) continue;
       const cardWidth =
         cols === 1
           ? safeW

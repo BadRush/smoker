@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -44,39 +47,280 @@ type chatPacer struct {
 	nextAllowedAt time.Time
 }
 
+// ErrWebhookBlocked is returned when a webhook destination resolves to a disallowed host or IP range.
+var ErrWebhookBlocked = errors.New("webhook target address is blocked by security policy")
+
+// WebhookStatusError captures a non-2xx webhook HTTP response so internal logs keep diagnostics
+// while API responses expose only the status code without reflecting raw upstream banners.
+type WebhookStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *WebhookStatusError) Error() string {
+	if e.Body != "" {
+		return fmt.Sprintf("webhook status %d: %s", e.StatusCode, e.Body)
+	}
+	return fmt.Sprintf("webhook status %d", e.StatusCode)
+}
+
+// PublicWebhookDeliveryError converts a webhook delivery failure into a safe client-facing error string.
+func PublicWebhookDeliveryError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ErrWebhookBlocked) {
+		return "Webhook target address is blocked by security policy"
+	}
+	var stErr *WebhookStatusError
+	if errors.As(err, &stErr) {
+		return fmt.Sprintf("Webhook endpoint returned HTTP %d", stErr.StatusCode)
+	}
+	return "Webhook delivery failed (network or timeout error)"
+}
+
+var (
+	webhookAlwaysBlockedHosts = map[string]struct{}{
+		"localhost":                {},
+		"gateway":                  {},
+		"smoker-gateway":           {},
+		"central":                  {},
+		"smoker-central":           {},
+		"db":                       {},
+		"smoker-db":                {},
+		"web":                      {},
+		"smoker-web":               {},
+		"redis":                    {},
+		"smoker-redis":             {},
+		"cloudflared":              {},
+		"smoker-cloudflared":       {},
+		"metadata":                 {},
+		"metadata.google.internal": {},
+	}
+
+	webhookDefaultBlockedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / shared space
+		netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+		netip.MustParsePrefix("198.18.0.0/15"),   // Benchmark / inter-network testing
+		netip.MustParsePrefix("240.0.0.0/4"),     // Reserved
+		netip.MustParsePrefix("255.255.255.255/32"),
+		netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
+		netip.MustParsePrefix("100::/64"),        // Discard-only prefix
+	}
+)
+
+// ParseWebhookPrivateCIDRs parses comma/list entries of private CIDRs or single IPs into netip.Prefix slices.
+func ParseWebhookPrivateCIDRs(raw []string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			if strings.Contains(trimmed, "/") {
+				p, err := netip.ParsePrefix(trimmed)
+				if err != nil {
+					return nil, fmt.Errorf("invalid CIDR %q: %w", trimmed, err)
+				}
+				out = append(out, p.Masked())
+				continue
+			}
+			addr, err := netip.ParseAddr(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("invalid IP %q: %w", trimmed, err)
+			}
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return out, nil
+}
+
+func isBlockedWebhookHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return true
+	}
+	if _, blocked := webhookAlwaysBlockedHosts[h]; blocked {
+		return true
+	}
+	if strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".localdomain") {
+		return true
+	}
+	return false
+}
+
+func isAllowedWebhookIP(ip netip.Addr, allowedPrivate []netip.Prefix) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	// Always reject loopback, link-local (including cloud metadata 169.254.169.254), multicast, and unspecified.
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	isNonPublic := ip.IsPrivate()
+	if !isNonPublic {
+		for _, p := range webhookDefaultBlockedPrefixes {
+			if p.Contains(ip) {
+				isNonPublic = true
+				break
+			}
+		}
+	}
+	if !isNonPublic {
+		return true
+	}
+	for _, allow := range allowedPrivate {
+		if allow.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateWebhookURL statically validates webhook scheme, hostname, and literal IP against SSRF rules.
+func ValidateWebhookURL(rawURL string, allowedPrivate []netip.Prefix) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("valid http(s) webhook_url is required")
+	}
+	host := u.Hostname()
+	if isBlockedWebhookHostname(host) {
+		return fmt.Errorf("%w: host %q is not permitted", ErrWebhookBlocked, host)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !isAllowedWebhookIP(ip, allowedPrivate) {
+			return fmt.Errorf("%w: IP %s is not permitted", ErrWebhookBlocked, ip.String())
+		}
+	}
+	return nil
+}
+
+func buildSafeWebhookHTTPClient(allowedPrivate []netip.Prefix) *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		Proxy:               nil,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+		ForceAttemptHTTP2:   true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if isBlockedWebhookHostname(host) {
+				return nil, fmt.Errorf("%w: host %q is not permitted", ErrWebhookBlocked, host)
+			}
+			var addrs []netip.Addr
+			if ip, err := netip.ParseAddr(host); err == nil {
+				addrs = []netip.Addr{ip}
+			} else {
+				resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+				if err != nil {
+					return nil, err
+				}
+				for _, r := range resolved {
+					if a, ok := netip.AddrFromSlice(r.IP); ok {
+						addrs = append(addrs, a.Unmap())
+					}
+				}
+			}
+			if len(addrs) == 0 {
+				return nil, fmt.Errorf("webhook host %q resolved to no addresses", host)
+			}
+			// Fail-closed: every resolved address must satisfy policy to defeat mixed-record DNS rebinding.
+			for _, ip := range addrs {
+				if !isAllowedWebhookIP(ip, allowedPrivate) {
+					return nil, fmt.Errorf("%w: host %q resolved to disallowed IP %s", ErrWebhookBlocked, host, ip.String())
+				}
+			}
+			var lastErr error
+			for _, ip := range addrs {
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("%w: too many redirects", ErrWebhookBlocked)
+			}
+			if err := ValidateWebhookURL(req.URL.String(), allowedPrivate); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+}
+
 type Notifier struct {
-	client          *http.Client
-	telegramBaseURL string
-	minChatInterval time.Duration
-	nowFn           func() time.Time
-	afterFn         func(time.Duration) <-chan time.Time
+	client               *http.Client
+	webhookClient        *http.Client
+	webhookAllowPrivate  []netip.Prefix
+	enforceWebhookPolicy bool
+	telegramBaseURL      string
+	minChatInterval      time.Duration
+	nowFn                func() time.Time
+	afterFn              func(time.Duration) <-chan time.Time
 
 	chatMu    sync.Mutex
 	chatLocks map[string]*chatPacer
 }
 
 func NewNotifier() *Notifier {
+	return NewNotifierWithAllowedPrivateCIDRs(nil)
+}
+
+func NewNotifierWithAllowedPrivateCIDRs(allowedPrivate []netip.Prefix) *Notifier {
+	copied := append([]netip.Prefix(nil), allowedPrivate...)
 	return &Notifier{
 		client: &http.Client{
 			Timeout: 10 * time.Second,
 		},
-		telegramBaseURL: "https://api.telegram.org",
-		minChatInterval: 80 * time.Millisecond,
-		nowFn:           time.Now,
-		afterFn:         time.After,
-		chatLocks:       make(map[string]*chatPacer),
+		webhookClient:        buildSafeWebhookHTTPClient(copied),
+		webhookAllowPrivate:  copied,
+		enforceWebhookPolicy: true,
+		telegramBaseURL:      "https://api.telegram.org",
+		minChatInterval:      80 * time.Millisecond,
+		nowFn:                time.Now,
+		afterFn:              time.After,
+		chatLocks:            make(map[string]*chatPacer),
 	}
 }
 
 func NewNotifierWithHTTP(client *http.Client, telegramBaseURL string) *Notifier {
 	return &Notifier{
-		client:          client,
-		telegramBaseURL: strings.TrimRight(telegramBaseURL, "/"),
-		minChatInterval: 20 * time.Millisecond,
-		nowFn:           time.Now,
-		afterFn:         time.After,
-		chatLocks:       make(map[string]*chatPacer),
+		client:               client,
+		webhookClient:        client,
+		enforceWebhookPolicy: false,
+		telegramBaseURL:      strings.TrimRight(telegramBaseURL, "/"),
+		minChatInterval:      20 * time.Millisecond,
+		nowFn:                time.Now,
+		afterFn:              time.After,
+		chatLocks:            make(map[string]*chatPacer),
 	}
+}
+
+// AllowedWebhookPrivateCIDRs returns the configured allowlist of private webhook CIDRs.
+func (n *Notifier) AllowedWebhookPrivateCIDRs() []netip.Prefix {
+	if n == nil || len(n.webhookAllowPrivate) == 0 {
+		return nil
+	}
+	return append([]netip.Prefix(nil), n.webhookAllowPrivate...)
 }
 
 func (n *Notifier) now() time.Time {
@@ -1141,6 +1385,11 @@ func (n *Notifier) SendWebhook(ctx context.Context, webhookURL string, msg Alert
 	if webhookURL == "" {
 		return fmt.Errorf("webhook_url required")
 	}
+	if n.enforceWebhookPolicy {
+		if err := ValidateWebhookURL(webhookURL, n.webhookAllowPrivate); err != nil {
+			return err
+		}
+	}
 
 	sev := resolveEffectiveSeverity(msg)
 	color := 0xF59E0B // Amber (WARN)
@@ -1216,7 +1465,11 @@ func (n *Notifier) SendWebhook(ctx context.Context, webhookURL string, msg Alert
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := n.client.Do(req)
+	httpClient := n.webhookClient
+	if httpClient == nil {
+		httpClient = n.client
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1224,7 +1477,11 @@ func (n *Notifier) SendWebhook(ctx context.Context, webhookURL string, msg Alert
 
 	if resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("webhook status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return &WebhookStatusError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(respBody)),
+		}
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
 }

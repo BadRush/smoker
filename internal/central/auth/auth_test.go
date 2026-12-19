@@ -1,11 +1,14 @@
 package auth
 
 import (
+	"context"
 	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestShouldUseSecureCookie(t *testing.T) {
@@ -219,5 +222,50 @@ func TestRoleSessionTokenAndACLEvaluator(t *testing.T) {
 	loopReq.Header.Set(LoopbackBypassHeader, "1")
 	if !acl.AllowRequest(loopReq, trusted) {
 		t.Fatalf("expected trusted loopback bypass header to pass ACL")
+	}
+}
+
+func TestRoleAuthFailClosed(t *testing.T) {
+	t.Parallel()
+
+	if got := RoleFromCtx(context.Background()); got != "" {
+		t.Fatalf("RoleFromCtx(empty) = %q, want empty string (fail-closed)", got)
+	}
+	if got := RoleFromCtx(WithRole(context.Background(), "")); got != "" {
+		t.Fatalf("RoleFromCtx(WithRole empty) = %q, want empty string", got)
+	}
+	if got := RoleFromCtx(WithRole(context.Background(), "superuser")); got != "" {
+		t.Fatalf("RoleFromCtx(WithRole invalid) = %q, want empty string", got)
+	}
+	if got := RoleFromCtx(WithRole(context.Background(), RoleOperator)); got != RoleOperator {
+		t.Fatalf("RoleFromCtx(WithRole operator) = %q, want operator", got)
+	}
+
+	secret := "test-fail-closed-jwt-secret-min-32-chars"
+	now := time.Now().UTC()
+	if _, err := SignRoleSessionToken(secret, "admin", "", 1, time.Hour, now); err == nil {
+		t.Fatalf("expected SignRoleSessionToken to reject empty role")
+	}
+	if _, err := SignRoleSessionToken(secret, "admin", "invalid-role", 1, time.Hour, now); err == nil {
+		t.Fatalf("expected SignRoleSessionToken to reject invalid role")
+	}
+
+	// Legacy or crafted JWT missing the role claim MUST be rejected (no fail-open to admin).
+	missingRoleTok := jwt.NewWithClaims(jwt.SigningMethodHS256, Claims{
+		Username:       "admin",
+		Role:           "",
+		SessionVersion: 1,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   "admin",
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+		},
+	})
+	signed, err := missingRoleTok.SignedString([]byte(secret))
+	if err != nil {
+		t.Fatalf("sign legacy token: %v", err)
+	}
+	if _, err := VerifyRoleSessionToken(secret, signed); err == nil {
+		t.Fatalf("expected VerifyRoleSessionToken to reject JWT missing role claim")
 	}
 }

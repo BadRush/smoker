@@ -91,7 +91,7 @@ describe("TargetsPage search, filters, and pagination", () => {
         if (url === "/api/probes") {
           return new Response(JSON.stringify(PROBES), { status: 200 });
         }
-        return new Response(JSON.stringify({ username: "admin" }), { status: 200 });
+        return new Response(JSON.stringify({ username: "admin", role: "admin" }), { status: 200 });
       })
     );
   });
@@ -228,7 +228,7 @@ describe("TargetsPage search, filters, and pagination", () => {
         if (url === "/api/probes") {
           return new Response(JSON.stringify(PROBES), { status: 200 });
         }
-        return new Response(JSON.stringify({ username: "admin" }), { status: 200 });
+        return new Response(JSON.stringify({ username: "admin", role: "admin" }), { status: 200 });
       })
     );
 
@@ -325,7 +325,7 @@ describe("TargetsPage search, filters, and pagination", () => {
             { status: 200 }
           );
         }
-        return new Response(JSON.stringify({ username: "admin" }), { status: 200 });
+        return new Response(JSON.stringify({ username: "admin", role: "admin" }), { status: 200 });
       })
     );
 
@@ -413,7 +413,7 @@ describe("TargetsPage search, filters, and pagination", () => {
         if (url === "/api/alerts/rules") {
           return new Response(JSON.stringify([]), { status: 200 });
         }
-        return new Response(JSON.stringify({ username: "admin" }), { status: 200 });
+        return new Response(JSON.stringify({ username: "admin", role: "admin" }), { status: 200 });
       })
     );
 

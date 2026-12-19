@@ -1089,4 +1089,152 @@ describe("NocTvWallboardPage layout controls", () => {
     await user.keyboard("s");
     expect(screen.queryByRole("dialog", { name: "TV Display Configuration" })).not.toBeInTheDocument();
   });
+
+  it("fetches DB series for clicked probe chip in per-target mode (F1), chunks >24 targets (F2), handles Firefox DOM_DELTA_LINE zoom & layout reset (F5/F8), and locks shortcuts/controls on 401 Auth Gate (F6)", async () => {
+    const user = userEvent.setup();
+
+    // Part A: per-target mode probe chip click triggers /api/tv/series including the selected probe_id
+    window.history.replaceState(null, "", "/tv?probeMode=per-target&flow=scroll");
+    const requestedSeriesUrls: string[] = [];
+    const multiTargets = Array.from({ length: 26 }, (_, idx) => ({
+      id: `t-${String(idx + 1).padStart(2, "0")}`,
+      name: `Edge Node ${idx + 1}`,
+      host: `10.0.0.${idx + 1}`,
+      probe_type: "icmp" as const,
+      port_or_path: "",
+      interval_sec: 5,
+      timeout_ms: 1000,
+      enabled: true,
+      auto_mtr_on_loss: true,
+      mtr_loss_threshold: 3,
+      assign_all_probes: true,
+      probe_ids: ["p-1", "p-2"],
+      pinned_on_tv: false,
+      latency_warn_ms: 50,
+      alerts_enabled: true,
+    }));
+    const multiCells = multiTargets.flatMap((t) => [
+      {
+        target_id: t.id,
+        probe_id: "p-1",
+        p50_ms: 12,
+        p95_ms: 18,
+        jitter_ms: 1.1,
+        loss_pct: 0,
+        sample_count: 10,
+        last_seen_at: new Date().toISOString(),
+        status: "ok" as const,
+        sparkline: [{ ts: 1700000000, min: 10, p50: 12, p95: 18, loss: 0 }],
+      },
+      {
+        target_id: t.id,
+        probe_id: "p-2",
+        p50_ms: 9,
+        p95_ms: 14,
+        jitter_ms: 0.8,
+        loss_pct: 0,
+        sample_count: 10,
+        last_seen_at: new Date().toISOString(),
+        status: "ok" as const,
+        sparkline: [{ ts: 1700000000, min: 8, p50: 9, p95: 14, loss: 0 }],
+      },
+    ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/api/tv/matrix")) {
+          return new Response(
+            JSON.stringify({
+              generated_at: new Date().toISOString(),
+              probes: [
+                { id: "p-1", name: "JKT Core", location_label: "Jakarta", isp_asn: "AS1", is_local: true, status: "online", pending_backlog_count: 0, clock_offset_ms: 0, agent_version: "1.0" },
+                { id: "p-2", name: "SGP Edge", location_label: "Singapore", isp_asn: "AS2", is_local: false, status: "online", pending_backlog_count: 0, clock_offset_ms: 0, agent_version: "1.0" },
+              ],
+              groups: [],
+              targets: multiTargets,
+              cells: multiCells,
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.startsWith("/api/tv/series")) {
+          requestedSeriesUrls.push(url);
+          return new Response(
+            JSON.stringify({ range: "3h", bucket_sec: 15, targets: {} }),
+            { status: 200 }
+          );
+        }
+        if (url.startsWith("/api/tv/presets")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      })
+    );
+
+    const { unmount } = render(<NocTvWallboardPage />);
+    await waitFor(() => {
+      expect(screen.getAllByTestId("tv-target-card")).toHaveLength(26);
+    });
+
+    // F2: 26 targets in scroll mode MUST be chunked into <= 24 UUIDs per request
+    await waitFor(() => {
+      expect(requestedSeriesUrls.length).toBeGreaterThanOrEqual(2);
+    });
+    for (const u of requestedSeriesUrls) {
+      const idsParam = new URL(u, "http://localhost").searchParams.get("ids") ?? "";
+      expect(idsParam.split(",").filter(Boolean).length).toBeLessThanOrEqual(24);
+    }
+
+    // F1: Clicking probe chip p-2 ("SGP Edge") requests probe_ids containing p-2
+    const beforeCount = requestedSeriesUrls.length;
+    const sgpChips = screen.getAllByRole("button", { name: /SGP Edge/i });
+    await user.click(sgpChips[0]);
+    await waitFor(() => {
+      const after = requestedSeriesUrls.slice(beforeCount);
+      expect(after.some((u) => u.includes("p-2"))).toBe(true);
+    });
+
+    // F5 + F8: Single Firefox line-mode Ctrl+Wheel (deltaMode=1, deltaY=-3) steps zoom,
+    // and changing Flow Mode in Layout tab automatically clears gridZoom to 0.
+    const mainStage = screen.getByTestId("tv-cards-grid").closest("main");
+    expect(mainStage).not.toBeNull();
+    fireEvent.wheel(mainStage!, { ctrlKey: true, deltaY: -3, deltaMode: 1 });
+    await waitFor(() => {
+      expect(window.location.search).toContain("gridZoom=");
+    });
+    await user.keyboard("s");
+    await user.click(await screen.findByTestId("tv-drawer-tab-layout"));
+    await user.click(screen.getByTestId("tv-drawer-layout-flow-slides"));
+    await waitFor(() => {
+      expect(window.location.search).not.toContain("gridZoom=");
+    });
+    unmount();
+
+    // Part B (F6): Locked 401 Auth Gate hides Settings button and blocks 's'/'p' keyboard shortcuts
+    window.history.replaceState(null, "", "/tv");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/api/tv/matrix")) {
+          return new Response(
+            JSON.stringify({ detail: "TV Kiosk token required" }),
+            { status: 401 }
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 401 });
+      })
+    );
+    render(<NocTvWallboardPage />);
+    await waitFor(() => {
+      expect(screen.getByText(/TV Kiosk token required/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: "Configure TV Display" })).not.toBeInTheDocument();
+    await user.keyboard("s");
+    expect(screen.queryByRole("dialog", { name: "TV Display Configuration" })).not.toBeInTheDocument();
+    await user.keyboard("p");
+    expect(screen.queryByTestId("tv-preset-palette")).not.toBeInTheDocument();
+  });
 });

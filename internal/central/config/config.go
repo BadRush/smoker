@@ -31,6 +31,7 @@ type CentralConfig struct {
 	AppPort                   int
 	LocalGatewayPort          int
 	RedisURL                  string
+	WebhookAllowPrivateCIDRs  []string
 }
 
 // NormalizeAccessMode maps legacy and current access mode names into canonical ingress modes.
@@ -72,6 +73,7 @@ func LoadCentral() (CentralConfig, error) {
 		AppPort:                   getEnvIntDefault("APP_PORT", 8080),
 		LocalGatewayPort:          getEnvIntDefault("LOCAL_GATEWAY_PORT", 18080),
 		RedisURL:                  strings.TrimSpace(os.Getenv("REDIS_URL")),
+		WebhookAllowPrivateCIDRs:  splitCSVEnv(os.Getenv("WEBHOOK_ALLOW_PRIVATE_CIDRS")),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -117,4 +119,19 @@ func getEnvIntDefault(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func splitCSVEnv(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

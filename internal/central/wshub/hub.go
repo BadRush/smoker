@@ -59,6 +59,7 @@ type Hub struct {
 	probes     map[uuid.UUID]*probeConn
 	uiClients  map[*uiClient]struct{}
 	configVer  atomic.Int64
+	activeWG   sync.WaitGroup
 }
 
 func NewHub(store *db.Store, ingestor *ingest.Ingestor, jwtSecret string) *Hub {
@@ -194,6 +195,9 @@ func (h *Hub) HandleProbeWS(w http.ResponseWriter, r *http.Request) {
 		send:  make(chan []byte, 64),
 	}
 
+	h.activeWG.Add(1)
+	defer h.activeWG.Done()
+
 	h.registerProbe(pc)
 	defer h.unregisterProbe(pc)
 
@@ -240,11 +244,13 @@ func (h *Hub) HandleProbeWS(w http.ResponseWriter, r *http.Request) {
 
 func (h *Hub) registerProbe(pc *probeConn) {
 	h.mu.Lock()
-	if old, ok := h.probes[pc.probe.ID]; ok {
-		_ = old.conn.Close(websocket.StatusNormalClosure, "replaced by new connection")
-	}
+	old := h.probes[pc.probe.ID]
 	h.probes[pc.probe.ID] = pc
 	h.mu.Unlock()
+
+	if old != nil && old != pc {
+		_ = old.conn.Close(websocket.StatusNormalClosure, "replaced by new connection")
+	}
 
 	_ = h.store.UpdateProbePresence(context.Background(), pc.probe.ID, "online", pc.probe.PendingBacklogCount, pc.probe.ClockOffsetMs, pc.probe.AgentVersion, time.Now().UTC())
 	h.BroadcastUI("matrix", protocol.LiveEvent{
@@ -633,6 +639,9 @@ func (h *Hub) HandleLiveWS(w http.ResponseWriter, r *http.Request) {
 		subs: initialSubs,
 	}
 
+	h.activeWG.Add(1)
+	defer h.activeWG.Done()
+
 	h.mu.Lock()
 	h.uiClients[client] = struct{}{}
 	h.mu.Unlock()
@@ -709,6 +718,47 @@ func (h *Hub) BroadcastUI(channel string, event protocol.LiveEvent) {
 		case c.send <- raw:
 		default:
 		}
+	}
+}
+
+// Close terminates all active probe and UI WebSocket connections cleanly.
+func (h *Hub) Close() {
+	h.mu.RLock()
+	probeConns := make([]*websocket.Conn, 0, len(h.probes))
+	for _, pc := range h.probes {
+		if pc != nil && pc.conn != nil {
+			probeConns = append(probeConns, pc.conn)
+		}
+	}
+	uiConns := make([]*websocket.Conn, 0, len(h.uiClients))
+	for c := range h.uiClients {
+		if c != nil && c.conn != nil {
+			uiConns = append(uiConns, c.conn)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, c := range probeConns {
+		_ = c.Close(websocket.StatusGoingAway, "server shutting down")
+	}
+	for _, c := range uiConns {
+		_ = c.Close(websocket.StatusGoingAway, "server shutting down")
+	}
+}
+
+// Shutdown closes all WebSocket connections and waits for active handlers to unwind until ctx expires.
+func (h *Hub) Shutdown(ctx context.Context) error {
+	h.Close()
+	done := make(chan struct{})
+	go func() {
+		h.activeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

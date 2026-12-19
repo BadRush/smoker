@@ -35,15 +35,26 @@ func Open(dbPath string) (*SQLiteBuffer, error) {
 	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA auto_vacuum=INCREMENTAL;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
 		"PRAGMA temp_store=MEMORY;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("exec %s: %w", p, err)
+		}
+	}
+
+	// On pre-existing databases created without incremental auto_vacuum, run a one-time VACUUM
+	// so future EnforceRetention runs can reclaim freed pages via PRAGMA incremental_vacuum.
+	var autoVac int
+	if err := db.QueryRow(`PRAGMA auto_vacuum;`).Scan(&autoVac); err == nil && autoVac != 2 {
+		if _, err := db.Exec(`PRAGMA auto_vacuum=INCREMENTAL; VACUUM;`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("enable incremental auto_vacuum: %w", err)
 		}
 	}
 
@@ -263,7 +274,32 @@ func (b *SQLiteBuffer) AckMTR(ctx context.Context, id int64) error {
 	return nil
 }
 
-// EnforceRetention trims samples older than maxHours and keeps total DB file size within maxMB.
+// effectiveUsedBytes returns active (non-freelist) SQLite page bytes plus the WAL file size.
+// Measuring active pages prevents a one-time file growth spike from permanently triggering
+// ring-buffer deletion when deleted pages remain on SQLite's freelist.
+func (b *SQLiteBuffer) effectiveUsedBytes(ctx context.Context) (usedBytes int64, freelistCount int64, ok bool) {
+	var pageCount, pageSize int64
+	if err := b.db.QueryRowContext(ctx, `PRAGMA page_count;`).Scan(&pageCount); err != nil {
+		return 0, 0, false
+	}
+	if err := b.db.QueryRowContext(ctx, `PRAGMA freelist_count;`).Scan(&freelistCount); err != nil {
+		return 0, 0, false
+	}
+	if err := b.db.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize); err != nil {
+		return 0, 0, false
+	}
+	activePages := pageCount - freelistCount
+	if activePages < 0 {
+		activePages = 0
+	}
+	used := activePages * pageSize
+	if walInfo, err := os.Stat(b.dbPath + "-wal"); err == nil && walInfo.Size() > 0 {
+		used += walInfo.Size()
+	}
+	return used, freelistCount, true
+}
+
+// EnforceRetention trims samples older than maxHours and keeps active DB+WAL usage within maxMB.
 func (b *SQLiteBuffer) EnforceRetention(ctx context.Context, maxHours int, maxMB int, now time.Time) error {
 	if maxHours > 0 {
 		cutoffNs := now.Add(-time.Duration(maxHours) * time.Hour).UnixNano()
@@ -275,22 +311,40 @@ func (b *SQLiteBuffer) EnforceRetention(ctx context.Context, maxHours int, maxMB
 		}
 	}
 
+	// Reclaim already-freed pages and checkpoint stale WAL frames BEFORE checking maxMB
+	// so recently-acked backfill bursts in the WAL never falsely evict live samples.
+	_, _ = b.db.ExecContext(ctx, `PRAGMA incremental_vacuum(256);`)
+	_, _ = b.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
+
+	trimmed := false
 	if maxMB > 0 {
 		limitBytes := int64(maxMB) * 1024 * 1024
-		if info, err := os.Stat(b.dbPath); err == nil && info.Size() > limitBytes {
+		usedBytes, _, ok := b.effectiveUsedBytes(ctx)
+		if !ok {
+			if info, err := os.Stat(b.dbPath); err == nil {
+				usedBytes = info.Size()
+				ok = true
+			}
+		}
+		if ok && usedBytes > limitBytes {
 			// Drop oldest 10% of rows to keep ring-buffer bounded
-			_, _ = b.db.ExecContext(ctx, `
+			if _, err := b.db.ExecContext(ctx, `
 				DELETE FROM pending_samples
 				WHERE id IN (
 					SELECT id FROM pending_samples ORDER BY id ASC LIMIT (
 						SELECT MAX(1, COUNT(*) / 10) FROM pending_samples
 					)
 				)
-			`)
+			`); err == nil {
+				trimmed = true
+			}
 		}
 	}
 
-	_, _ = b.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE);`)
+	if trimmed {
+		_, _ = b.db.ExecContext(ctx, `PRAGMA incremental_vacuum(512);`)
+		_, _ = b.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
+	}
 	b.syncCounts(ctx)
 	return nil
 }

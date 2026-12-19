@@ -261,8 +261,9 @@ type Evaluator struct {
 	publicBaseURL      string
 	shareSigningSecret string
 
-	mu     sync.Mutex
-	states map[alertStateKey]*holddownState
+	mu         sync.Mutex
+	states     map[alertStateKey]*holddownState
+	dispatchWG sync.WaitGroup
 }
 
 func NewEvaluator(store AlertStore, cache *ingest.RollingCache, hub *wshub.Hub, notifier *Notifier, aesKey []byte, nowFn func() time.Time) *Evaluator {
@@ -360,15 +361,97 @@ func (e *Evaluator) Run(ctx context.Context) {
 	}
 }
 
-func (e *Evaluator) stateFor(key alertStateKey) *holddownState {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+func (e *Evaluator) stateForLocked(key alertStateKey) *holddownState {
 	st, ok := e.states[key]
 	if !ok {
 		st = &holddownState{}
 		e.states[key] = st
 	}
 	return st
+}
+
+func (e *Evaluator) resetRecover(key alertStateKey) {
+	e.mu.Lock()
+	if st, ok := e.states[key]; ok {
+		st.recoverSince = nil
+	}
+	e.mu.Unlock()
+}
+
+func (e *Evaluator) resetPendingAndEscalate(key alertStateKey) {
+	e.mu.Lock()
+	if st, ok := e.states[key]; ok {
+		st.pendingSince = nil
+		st.escalateSince = nil
+	}
+	e.mu.Unlock()
+}
+
+func (e *Evaluator) resetPending(key alertStateKey) {
+	e.mu.Lock()
+	if st, ok := e.states[key]; ok {
+		st.pendingSince = nil
+	}
+	e.mu.Unlock()
+}
+
+func (e *Evaluator) resetEscalate(key alertStateKey) {
+	e.mu.Lock()
+	if st, ok := e.states[key]; ok {
+		st.escalateSince = nil
+	}
+	e.mu.Unlock()
+}
+
+func (e *Evaluator) checkOrStartPending(key alertStateKey, now time.Time, confirmDur time.Duration) (bool, time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := e.stateForLocked(key)
+	st.escalateSince = nil
+	if st.pendingSince == nil {
+		tCopy := now
+		st.pendingSince = &tCopy
+	}
+	started := *st.pendingSince
+	return now.Sub(started) >= confirmDur, started
+}
+
+func (e *Evaluator) checkOrStartEscalate(key alertStateKey, now time.Time, confirmDur time.Duration) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := e.stateForLocked(key)
+	if st.escalateSince == nil {
+		tCopy := now
+		st.escalateSince = &tCopy
+	}
+	return now.Sub(*st.escalateSince) >= confirmDur
+}
+
+func (e *Evaluator) checkOrStartRecover(key alertStateKey, now time.Time, recoverDur time.Duration) (bool, time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := e.stateForLocked(key)
+	if st.recoverSince == nil {
+		tCopy := now
+		st.recoverSince = &tCopy
+	}
+	started := *st.recoverSince
+	return now.Sub(started) >= recoverDur, started
+}
+
+// Wait blocks until all in-flight async notification dispatches finish or ctx expires.
+func (e *Evaluator) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		e.dispatchWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (e *Evaluator) isInFlight(key alertStateKey) bool {
@@ -735,17 +818,15 @@ type incidentEvalInput struct {
 }
 
 func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalInput) {
-	st := e.stateFor(in.key)
 	now := in.now
 
 	if in.breached {
 		// Any recurring breach cancels an in-progress recovery hold-down (anti-flapping).
-		st.recoverSince = nil
+		e.resetRecover(in.key)
 
 		if in.muted {
 			if !in.isOpen {
-				st.pendingSince = nil
-				st.escalateSince = nil
+				e.resetPendingAndEscalate(in.key)
 				return
 			}
 			return
@@ -757,24 +838,16 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 
 		startedAt := now
 		if !in.isOpen {
-			st.escalateSince = nil
 			confirmDur := ResolveConfirmDurationWithDefaults(in.rule, severity, in.defaultConfirmCrit, in.defaultConfirmWarn)
-			if st.pendingSince == nil {
-				tCopy := now
-				st.pendingSince = &tCopy
-			}
-			if now.Sub(*st.pendingSince) < confirmDur {
+			confirmed, started := e.checkOrStartPending(in.key, now, confirmDur)
+			if !confirmed {
 				return
 			}
-			startedAt = *st.pendingSince
+			startedAt = started
 		} else if in.existingOpen.Severity == "warn" && severity == "critical" {
 			confirmDur := ResolveConfirmDurationWithDefaults(in.rule, "critical", in.defaultConfirmCrit, in.defaultConfirmWarn)
 			if confirmDur > 0 {
-				if st.escalateSince == nil {
-					tCopy := now
-					st.escalateSince = &tCopy
-				}
-				if now.Sub(*st.escalateSince) < confirmDur {
+				if !e.checkOrStartEscalate(in.key, now, confirmDur) {
 					// Hold down critical escalation until confirmed; keep open incident as warn.
 					severity = "warn"
 					upsertPeak = in.existingOpen.PeakValue
@@ -789,17 +862,17 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 				} else if !e.syncDispatch && e.isInFlight(in.key) {
 					return
 				} else {
-					st.escalateSince = nil
+					e.resetEscalate(in.key)
 				}
 			}
 		} else {
-			st.escalateSince = nil
+			e.resetEscalate(in.key)
 		}
 
 		if !e.syncDispatch && e.isInFlight(in.key) {
 			return
 		}
-		st.pendingSince = nil
+		e.resetPending(in.key)
 
 		msgThresh := in.effectiveThresh
 		if msgThresh <= 0 {
@@ -903,34 +976,30 @@ func (e *Evaluator) reconcileIncidentState(ctx context.Context, in incidentEvalI
 	}
 
 	// Any unconfirmed pending blip resets quietly without alerting or creating DB incidents.
-	st.pendingSince = nil
-	st.escalateSince = nil
+	e.resetPendingAndEscalate(in.key)
 
 	if !in.canResolve {
-		st.recoverSince = nil
+		e.resetRecover(in.key)
 		return
 	}
 	if !in.isOpen {
-		st.recoverSince = nil
+		e.resetRecover(in.key)
 		return
 	}
 
 	recoverDur := time.Duration(in.rule.RecoverSec) * time.Second
 	resolveAt := now
 	if recoverDur > 0 {
-		if st.recoverSince == nil {
-			tCopy := now
-			st.recoverSince = &tCopy
-		}
-		if now.Sub(*st.recoverSince) < recoverDur {
+		confirmed, started := e.checkOrStartRecover(in.key, now, recoverDur)
+		if !confirmed {
 			return
 		}
-		resolveAt = *st.recoverSince
+		resolveAt = started
 	}
 	if !e.syncDispatch && e.isInFlight(in.key) {
 		return
 	}
-	st.recoverSince = nil
+	e.resetRecover(in.key)
 
 	if resolveAt.Before(in.existingOpen.StartedAt) {
 		resolveAt = in.existingOpen.StartedAt
@@ -1096,7 +1165,9 @@ func (e *Evaluator) dispatch(ctx context.Context, key alertStateKey, now time.Ti
 	if !e.tryAcquireDispatch(key) {
 		return
 	}
+	e.dispatchWG.Add(1)
 	go func() {
+		defer e.dispatchWG.Done()
 		defer e.releaseDispatch(key)
 		dCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()

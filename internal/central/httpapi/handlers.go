@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -1882,7 +1884,21 @@ func parseSeverityFilter(req alertChannelReq, defaultVal string) (string, string
 	return raw, ""
 }
 
-func buildAlertChannelSecret(chType string, req alertChannelReq, existing *alerts.ChannelSecret) (alerts.ChannelSecret, string, string) {
+func (s *Server) allowedWebhookPrivateCIDRs() []netip.Prefix {
+	if s.notifier != nil {
+		if cidrs := s.notifier.AllowedWebhookPrivateCIDRs(); len(cidrs) > 0 {
+			return cidrs
+		}
+	}
+	if len(s.cfg.WebhookAllowPrivateCIDRs) > 0 {
+		if cidrs, err := alerts.ParseWebhookPrivateCIDRs(s.cfg.WebhookAllowPrivateCIDRs); err == nil {
+			return cidrs
+		}
+	}
+	return nil
+}
+
+func buildAlertChannelSecret(chType string, req alertChannelReq, existing *alerts.ChannelSecret, allowedPrivate []netip.Prefix) (alerts.ChannelSecret, string, string) {
 	var sec alerts.ChannelSecret
 	if existing != nil {
 		sec = *existing
@@ -1917,10 +1933,13 @@ func buildAlertChannelSecret(chType string, req alertChannelReq, existing *alert
 		if webhookURL != "" {
 			sec.WebhookURL = webhookURL
 		}
-		u, err := url.Parse(sec.WebhookURL)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		if err := alerts.ValidateWebhookURL(sec.WebhookURL, allowedPrivate); err != nil {
+			if errors.Is(err, alerts.ErrWebhookBlocked) {
+				return alerts.ChannelSecret{}, "", "Webhook target address is blocked by security policy"
+			}
 			return alerts.ChannelSecret{}, "", "Valid http(s) webhook_url is required"
 		}
+		u, _ := url.Parse(sec.WebhookURL)
 		tail := u.Path
 		if len(tail) > 6 {
 			tail = "..." + tail[len(tail)-6:]
@@ -1949,7 +1968,7 @@ func (s *Server) handleCreateAlertChannel(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	sec, hint, errMsg := buildAlertChannelSecret(req.Type, req, nil)
+	sec, hint, errMsg := buildAlertChannelSecret(req.Type, req, nil, s.allowedWebhookPrivateCIDRs())
 	if errMsg != "" {
 		writeProblem(w, r, http.StatusBadRequest, "validation_error", errMsg)
 		return
@@ -2017,7 +2036,7 @@ func (s *Server) handleUpdateAlertChannel(w http.ResponseWriter, r *http.Request
 		writeProblem(w, r, http.StatusBadRequest, "validation_error", sfErr)
 		return
 	}
-	sec, hint, errMsg := buildAlertChannelSecret(existingCh.Type, req, &oldSec)
+	sec, hint, errMsg := buildAlertChannelSecret(existingCh.Type, req, &oldSec, s.allowedWebhookPrivateCIDRs())
 	if errMsg != "" {
 		writeProblem(w, r, http.StatusBadRequest, "validation_error", errMsg)
 		return
@@ -2142,6 +2161,11 @@ func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request) 
 		sendErr = s.notifier.SendWebhook(r.Context(), sec.WebhookURL, msg)
 	}
 	if sendErr != nil {
+		slog.Warn("test alert channel delivery failed", "channel_id", ch.ID.String(), "type", ch.Type, "err", sendErr)
+		if ch.Type == "webhook" {
+			writeProblem(w, r, http.StatusBadGateway, "delivery_failed", alerts.PublicWebhookDeliveryError(sendErr))
+			return
+		}
 		writeProblem(w, r, http.StatusBadGateway, "delivery_failed", sendErr.Error())
 		return
 	}

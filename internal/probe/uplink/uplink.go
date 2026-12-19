@@ -36,6 +36,8 @@ type Client struct {
 	pingSeq  atomic.Int64
 	pingSend sync.Map // int64 -> int64 (t1Ns)
 	ackWait  sync.Map // batchID -> chan struct{}
+	loopWG   sync.WaitGroup
+	mtrWG    sync.WaitGroup
 }
 
 func NewClient(cfg config.ProbeConfig, buf *buffer.SQLiteBuffer, clk *clock.Tracker) *Client {
@@ -99,10 +101,39 @@ func (c *Client) TriggerAutoMTR(targetID, host, probeType, reason string) error 
 }
 
 func (c *Client) Run(ctx context.Context) {
-	go c.batchFlusherLoop(ctx)
-	go c.mtrLoop(ctx)
-	go c.backfillLoop(ctx)
-	go c.retentionLoop(ctx)
+	startLoop := func(fn func(context.Context)) {
+		c.loopWG.Add(1)
+		go func() {
+			defer c.loopWG.Done()
+			fn(ctx)
+		}()
+	}
+	startLoop(c.batchFlusherLoop)
+	startLoop(c.mtrLoop)
+	startLoop(c.backfillLoop)
+	startLoop(c.retentionLoop)
+
+	defer func() {
+		done := make(chan struct{})
+		go func() {
+			c.loopWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			slog.Warn("uplink loop shutdown timed out")
+		}
+		mtrDone := make(chan struct{})
+		go func() {
+			c.mtrWG.Wait()
+			close(mtrDone)
+		}()
+		select {
+		case <-mtrDone:
+		case <-time.After(2 * time.Second):
+		}
+	}()
 
 	backoff := time.Second
 	for {
@@ -258,7 +289,11 @@ func (c *Client) handleCentralMessage(ctx context.Context, env protocol.Envelope
 	case protocol.MsgRunMTR:
 		var req protocol.RunMTRPayload
 		if json.Unmarshal(env.Payload, &req) == nil {
-			go c.runOnDemandMTR(req)
+			c.mtrWG.Add(1)
+			go func(r protocol.RunMTRPayload) {
+				defer c.mtrWG.Done()
+				c.runOnDemandMTR(r)
+			}(req)
 		}
 	}
 }
@@ -290,6 +325,50 @@ func (c *Client) runOnDemandMTR(req protocol.RunMTRPayload) {
 	}
 }
 
+func (c *Client) persistSamplesBestEffort(parent context.Context, samples []protocol.SampleRecord) {
+	if len(samples) == 0 {
+		return
+	}
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+	defer cancel()
+	if err := c.buf.EnqueueSamples(saveCtx, samples); err != nil {
+		slog.Error("enqueue samples to sqlite buffer failed", "count", len(samples), "err", err)
+	}
+}
+
+func (c *Client) persistMTRBestEffort(parent context.Context, res protocol.MTRResultPayload) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+	defer cancel()
+	if err := c.buf.EnqueueMTR(saveCtx, res); err != nil {
+		slog.Error("enqueue mtr to sqlite buffer failed", "target_id", res.TargetID, "err", err)
+	}
+}
+
+// DrainAndFlush persists any remaining queued live samples and MTR payloads after workers stop.
+func (c *Client) DrainAndFlush() {
+	var samples []protocol.SampleRecord
+	for {
+		select {
+		case rec := <-c.liveCh:
+			samples = append(samples, rec)
+		default:
+			goto flushSamples
+		}
+	}
+flushSamples:
+	if len(samples) > 0 {
+		c.persistSamplesBestEffort(context.Background(), samples)
+	}
+	for {
+		select {
+		case res := <-c.mtrCh:
+			c.persistMTRBestEffort(context.Background(), res)
+		default:
+			return
+		}
+	}
+}
+
 func (c *Client) batchFlusherLoop(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -304,9 +383,7 @@ func (c *Client) batchFlusherLoop(ctx context.Context) {
 
 		conn := c.getConn()
 		if conn == nil {
-			if err := c.buf.EnqueueSamples(ctx, toSend); err != nil {
-				slog.Error("enqueue offline samples failed", "err", err)
-			}
+			c.persistSamplesBestEffort(ctx, toSend)
 			return
 		}
 
@@ -318,20 +395,23 @@ func (c *Client) batchFlusherLoop(ctx context.Context) {
 			ClockOffsetMs: c.clk.OffsetMs(),
 			Samples:       toSend,
 		}, 4*time.Second) {
-			if err := c.buf.EnqueueSamples(ctx, toSend); err != nil {
-				slog.Error("enqueue unacked samples failed", "err", err)
-			}
+			c.persistSamplesBestEffort(ctx, toSend)
 		}
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			if len(batch) > 0 {
-				saveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = c.buf.EnqueueSamples(saveCtx, batch)
-				cancel()
+			for {
+				select {
+				case rec := <-c.liveCh:
+					batch = append(batch, rec)
+				default:
+					goto doneDrain
+				}
 			}
+		doneDrain:
+			c.persistSamplesBestEffort(ctx, batch)
 			return
 		case rec := <-c.liveCh:
 			batch = append(batch, rec)
@@ -348,11 +428,18 @@ func (c *Client) mtrLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			for {
+				select {
+				case res := <-c.mtrCh:
+					c.persistMTRBestEffort(ctx, res)
+				default:
+					return
+				}
+			}
 		case res := <-c.mtrCh:
 			conn := c.getConn()
 			if conn == nil || !c.sendMTRAwaitAck(ctx, conn, res, 5*time.Second) {
-				_ = c.buf.EnqueueMTR(ctx, res)
+				c.persistMTRBestEffort(ctx, res)
 			}
 		}
 	}

@@ -3,6 +3,7 @@ package alerts
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1974,6 +1975,123 @@ func TestEvaluatorShareLinkGenerationForFiringResolvedAndDashboardMode(t *testin
 	if !strings.Contains(sentTexts[2], `href="https://smoker.noc.test/?zoom=`+t1.String()+`"`) {
 		t.Fatalf("expected legacy /?zoom= link in dashboard mode:\n%s", sentTexts[2])
 	}
+}
+
+func TestWebhookSSRFProtectionAndSanitizedErrors(t *testing.T) {
+	t.Parallel()
+
+	// Default policy rejects loopback, metadata, internal Docker hosts, and private RFC 1918 / ULA ranges.
+	blockedByDefault := []string{
+		"http://127.0.0.1:2019/load",
+		"http://[::1]:8080/api",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://localhost:8080/hook",
+		"http://gateway:2019/load",
+		"http://smoker-gateway:2019/load",
+		"http://10.0.0.5/webhook",
+		"http://192.168.10.25:5678/webhook/test",
+		"http://100.64.0.10/hook",
+		"http://[fd00::1]/hook",
+	}
+	for _, u := range blockedByDefault {
+		if err := ValidateWebhookURL(u, nil); !errors.Is(err, ErrWebhookBlocked) {
+			t.Fatalf("ValidateWebhookURL(%q, nil) = %v, want ErrWebhookBlocked", u, err)
+		}
+	}
+
+	// Public URL passes static validation.
+	if err := ValidateWebhookURL("https://hooks.slack.com/services/T00/B00/XXX", nil); err != nil {
+		t.Fatalf("ValidateWebhookURL(public) unexpected error: %v", err)
+	}
+
+	// Opt-in WEBHOOK_ALLOW_PRIVATE_CIDRS permits specific LAN CIDR while still unconditionally blocking loopback & metadata.
+	allowed, err := ParseWebhookPrivateCIDRs([]string{"192.168.10.0/24", "127.0.0.0/8", "169.254.0.0/16"})
+	if err != nil {
+		t.Fatalf("ParseWebhookPrivateCIDRs failed: %v", err)
+	}
+	if err := ValidateWebhookURL("http://192.168.10.25:5678/webhook/test", allowed); err != nil {
+		t.Fatalf("expected allowlisted private webhook to pass, got %v", err)
+	}
+	if err := ValidateWebhookURL("http://10.0.0.5/webhook", allowed); !errors.Is(err, ErrWebhookBlocked) {
+		t.Fatalf("expected non-allowlisted private IP to remain blocked, got %v", err)
+	}
+	if err := ValidateWebhookURL("http://127.0.0.1:2019/load", allowed); !errors.Is(err, ErrWebhookBlocked) {
+		t.Fatalf("loopback must remain blocked even if listed in allowlist, got %v", err)
+	}
+	if err := ValidateWebhookURL("http://169.254.169.254/latest/meta-data/", allowed); !errors.Is(err, ErrWebhookBlocked) {
+		t.Fatalf("link-local metadata must remain blocked even if listed in allowlist, got %v", err)
+	}
+
+	// Production NewNotifier() blocks actual outbound SendWebhook to loopback httptest server.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("SECRET_INTERNAL_BANNER"))
+	}))
+	defer srv.Close()
+
+	prodNotifier := NewNotifier()
+	if err := prodNotifier.SendWebhook(context.Background(), srv.URL, AlertMessage{Status: "TEST"}); !errors.Is(err, ErrWebhookBlocked) {
+		t.Fatalf("prodNotifier.SendWebhook(loopback) = %v, want ErrWebhookBlocked", err)
+	}
+
+	// PublicWebhookDeliveryError never reflects raw upstream response bodies.
+	statusErr := &WebhookStatusError{StatusCode: 500, Body: "SECRET_INTERNAL_BANNER"}
+	pubMsg := PublicWebhookDeliveryError(statusErr)
+	if strings.Contains(pubMsg, "SECRET_INTERNAL_BANNER") || !strings.Contains(pubMsg, "500") {
+		t.Fatalf("PublicWebhookDeliveryError leaked body or omitted status: %q", pubMsg)
+	}
+}
+
+func TestEvaluatorConcurrentClearIncidentStateNoRaceOrPanic(t *testing.T) {
+	t.Parallel()
+
+	store := &fakeAlertStore{}
+	cache := ingest.NewRollingCache(10 * time.Minute)
+	aesKey := auth.DeriveAESKey("test-concurrent-clear-state-32b!!")
+	now := time.Now().UTC()
+	ev := NewEvaluator(store, cache, nil, NewNotifier(), aesKey, func() time.Time { return now })
+	ev.syncDispatch = true
+
+	ruleID := uuid.New()
+	targetID := uuid.New()
+	key := alertStateKey{ruleID: ruleID, targetID: targetID}
+	rule := db.AlertRule{
+		ID:          ruleID,
+		Name:        "Race Test",
+		Metric:      "loss_pct",
+		ConfirmSec:  60,
+		RecoverSec:  45,
+		CooldownSec: 0,
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			tTick := now.Add(time.Duration(i%30) * time.Second)
+			ev.reconcileIncidentState(context.Background(), incidentEvalInput{
+				key:             key,
+				rule:            rule,
+				targetID:        &targetID,
+				targetName:      "Edge Router",
+				breached:        i%3 != 0,
+				canResolve:      true,
+				isOpen:          i%2 == 0,
+				existingOpen:    db.Incident{ID: uuid.New(), RuleID: ruleID, TargetID: &targetID, Severity: "warn", StartedAt: now},
+				breachingProbes: []string{"Local"},
+				peakVal:         80,
+				now:             tTick,
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			ev.ClearIncidentState(ruleID, &targetID)
+		}
+	}()
+	wg.Wait()
 }
 
 
