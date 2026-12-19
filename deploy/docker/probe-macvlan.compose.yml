@@ -6,6 +6,12 @@ services:
       dockerfile: deploy/docker/probe.Dockerfile
     container_name: ${PROBE_CONTAINER_NAME:-smoker-probe}
     restart: unless-stopped
+    stop_grace_period: 15s
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    cap_drop:
+      - ALL
     cap_add:
       - NET_RAW
     networks:

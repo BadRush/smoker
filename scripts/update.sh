@@ -105,6 +105,18 @@ read_env_var() {
   printf '%s' "$val"
 }
 
+is_bundled_redis_url() {
+  local u="$1"
+  [[ -n "$u" && "$u" =~ ^rediss?://([^@]+@)?(redis|smoker-redis)(:|/|$) ]]
+}
+
+is_buildable_central_service() {
+  case "$1" in
+    gateway|central|probe-local|web) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 list_probe_env_files() {
   local -a files=()
   local f base inst
@@ -124,7 +136,7 @@ list_probe_env_files() {
   shopt -s nullglob
   for f in "${ROOT_DIR}"/.probe.*.env; do
     base="$(basename "$f")"
-    if [[ "$base" == *.bak.* ]]; then
+    if [[ "$base" == *.bak || "$base" == *.bak.* ]]; then
       continue
     fi
     files+=("$f")
@@ -161,7 +173,7 @@ backup_env_files() {
     if [[ "$DRY_RUN" == "true" ]]; then
       log_info "[dry-run] Would back up .env -> .env.bak.${ts} (keep latest ${BACKUP_KEEP})"
     else
-      cp "${ROOT_DIR}/.env" "${ROOT_DIR}/.env.bak.${ts}"
+      (umask 077 && cp "${ROOT_DIR}/.env" "${ROOT_DIR}/.env.bak.${ts}")
       chmod 600 "${ROOT_DIR}/.env.bak.${ts}"
       log_info "Backed up .env -> .env.bak.${ts}"
       prune_env_backups "${ROOT_DIR}/.env"
@@ -174,7 +186,7 @@ backup_env_files() {
     if [[ "$DRY_RUN" == "true" ]]; then
       log_info "[dry-run] Would back up ${pbase} -> ${pbase}.bak.${ts} (keep latest ${BACKUP_KEEP})"
     else
-      cp "$pfile" "${pfile}.bak.${ts}"
+      (umask 077 && cp "$pfile" "${pfile}.bak.${ts}")
       chmod 600 "${pfile}.bak.${ts}"
       log_info "Backed up ${pbase} -> ${pbase}.bak.${ts}"
       prune_env_backups "${pfile}"
@@ -315,18 +327,20 @@ backup_central_db() {
 
   mkdir -p "${backup_dir}"
   chmod 700 "${backup_dir}"
+  local backup_tmp="${backup_file}.tmp"
   log_info "Backing up TimescaleDB (${pg_db}) to ${backup_file}..."
-  if ! docker exec smoker-db pg_dump -U "${pg_user}" -d "${pg_db}" --no-owner --no-acl | gzip -c > "${backup_file}"; then
-    rm -f "${backup_file}"
+  if ! (umask 077 && docker exec smoker-db pg_dump -U "${pg_user}" -d "${pg_db}" --no-owner --no-acl | gzip -c > "${backup_tmp}"); then
+    rm -f "${backup_tmp}"
     log_err "Database backup failed; aborting update before restarting Central."
     exit 1
   fi
-  if [[ ! -s "${backup_file}" ]] || ! gzip -t "${backup_file}" >/dev/null 2>&1; then
-    rm -f "${backup_file}"
+  if [[ ! -s "${backup_tmp}" ]] || ! gzip -t "${backup_tmp}" >/dev/null 2>&1; then
+    rm -f "${backup_tmp}"
     log_err "Generated backup archive failed integrity verification."
     exit 1
   fi
-  chmod 600 "${backup_file}"
+  chmod 600 "${backup_tmp}"
+  mv -f "${backup_tmp}" "${backup_file}"
   log_info "Database backup verified ($(du -h "${backup_file}" | awk '{print $1}'))."
 
   # Enforce retention count across smoker-pre-update-*.sql.gz
@@ -347,6 +361,10 @@ sync_proxy_and_profile() {
   app_port="$(read_env_var "${ROOT_DIR}/.env" "APP_PORT")"; app_port="${app_port:-8080}"
 
   if [[ "$access_mode" == "nginx" && -n "$domain" && "$domain" != "localhost" ]]; then
+    if [[ "$domain" == *".."* ]] || ! [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+      log_warn "Skipping Nginx vhost refresh due to invalid DOMAIN '${domain}' in .env."
+      return
+    fi
     template_file="${ROOT_DIR}/deploy/nginx/external-proxy.conf.template"
     vhost_out="${ROOT_DIR}/deploy/nginx/generated-${domain}.conf"
     if [[ -f "$template_file" ]]; then
@@ -415,6 +433,22 @@ wait_central_healthy() {
   else
     log_info "Central (/readyz) and Web (${web_health}) are healthy."
   fi
+
+  if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-redis'; then
+    local redis_health="unknown"
+    for _ in $(seq 1 15); do
+      redis_health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' smoker-redis 2>/dev/null || echo "missing")"
+      if [[ "$redis_health" == "healthy" || "$redis_health" == "running" ]]; then
+        break
+      fi
+      sleep 2
+    done
+    if [[ "$redis_health" != "healthy" && "$redis_health" != "running" ]]; then
+      log_warn "smoker-redis status is '${redis_health}' (Central will fall back to in-memory cache); check 'docker compose logs redis'."
+    else
+      log_info "Redis cache profile (${redis_health}) verified."
+    fi
+  fi
 }
 
 update_central() {
@@ -424,6 +458,9 @@ update_central() {
   public_ports="$(read_env_var "${ROOT_DIR}/.env" "GATEWAY_PUBLIC_PORTS_ENABLED")"
 
   local -a compose_files=(-f "${ROOT_DIR}/docker-compose.yml")
+  if [[ -f "${ROOT_DIR}/docker-compose.override.yml" ]]; then
+    compose_files+=(-f "${ROOT_DIR}/docker-compose.override.yml")
+  fi
   local -a profile_args=()
   local had_legacy_caddy="false"
   if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-caddy'; then
@@ -451,7 +488,7 @@ update_central() {
   if [[ "$access_mode" == "tunnel" || "$db_ingress_mode" == "tunnel" ]] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-cloudflared'; then
     profile_args+=(--profile tunnel)
   fi
-  if [[ "$redis_url" == *"://redis:"* || "$redis_url" == *"@redis:"* ]] || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-redis'; then
+  if is_bundled_redis_url "$redis_url" || docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'smoker-redis'; then
     profile_args+=(--profile redis)
     log_info "Opt-in Redis cache profile detected (--profile redis)."
   fi
@@ -472,6 +509,11 @@ update_central() {
     for raw_svc in "${raw_svcs[@]}"; do
       clean_svc="$(echo "$raw_svc" | tr -d '[:space:]')"
       [[ -n "$clean_svc" ]] && target_services+=("$clean_svc")
+      if [[ "$clean_svc" == "redis" ]] && [[ " ${profile_args[*]:-} " != *" --profile redis "* ]]; then
+        profile_args+=(--profile redis)
+      elif [[ "$clean_svc" == "cloudflared" ]] && [[ " ${profile_args[*]:-} " != *" --profile tunnel "* ]]; then
+        profile_args+=(--profile tunnel)
+      fi
     done
   fi
 
@@ -481,13 +523,24 @@ update_central() {
 
   local -a build_order=()
   if [[ ${#target_services[@]} -gt 0 ]]; then
-    build_order=("${target_services[@]}")
+    local ts_svc
+    for ts_svc in "${target_services[@]}"; do
+      if is_buildable_central_service "$ts_svc"; then
+        build_order+=("$ts_svc")
+      else
+        log_info "Service '${ts_svc}' uses a pre-built image (skipping docker compose build)."
+      fi
+    done
   else
     build_order=(gateway central probe-local web)
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
-    log_info "[dry-run] Would build sequentially (COMPOSE_BAKE=false): ${build_order[*]}"
+    if [[ ${#build_order[@]} -gt 0 ]]; then
+      log_info "[dry-run] Would build sequentially (COMPOSE_BAKE=false): ${build_order[*]}"
+    else
+      log_info "[dry-run] No local build required for selected service(s): ${target_services[*]}"
+    fi
     log_info "[dry-run] Would run: docker compose ${compose_files[*]} ${profile_args[*]:-} up -d --no-build ${target_services[*]:-}"
     return
   fi
@@ -499,7 +552,7 @@ update_central() {
 
   export COMPOSE_BAKE=false
   local svc
-  for svc in "${build_order[@]}"; do
+  for svc in ${build_order[@]+"${build_order[@]}"}; do
     log_info "Building service '${svc}' sequentially..."
     docker compose "${compose_files[@]}" ${profile_args[@]+"${profile_args[@]}"} build ${build_flags[@]+"${build_flags[@]}"} "$svc"
     if [[ "$DO_PRUNE" == "true" ]]; then

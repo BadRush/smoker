@@ -22,6 +22,11 @@ services:
       dockerfile: deploy/docker/central.Dockerfile
     container_name: smoker-central
     restart: unless-stopped
+    stop_grace_period: 15s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       db:
         condition: service_healthy
@@ -49,6 +54,7 @@ services:
       APP_PORT: ${APP_PORT:-8080}
       LOCAL_GATEWAY_PORT: ${LOCAL_GATEWAY_PORT:-18080}
       REDIS_URL: ${REDIS_URL:-}
+      WEBHOOK_ALLOW_PRIVATE_CIDRS: ${WEBHOOK_ALLOW_PRIVATE_CIDRS:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz || exit 1"]
       interval: 10s
@@ -62,6 +68,11 @@ services:
       dockerfile: deploy/docker/web.Dockerfile
     container_name: smoker-web
     restart: unless-stopped
+    stop_grace_period: 10s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       central:
         condition: service_healthy
@@ -74,6 +85,7 @@ services:
       dockerfile: deploy/docker/gateway.Dockerfile
     container_name: smoker-gateway
     restart: unless-stopped
+    stop_grace_period: 10s
     depends_on:
       central:
         condition: service_healthy
@@ -103,6 +115,10 @@ services:
     container_name: smoker-cloudflared
     profiles: ["tunnel"]
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       gateway:
         condition: service_healthy
@@ -115,6 +131,12 @@ services:
     container_name: smoker-redis
     profiles: ["redis"]
     restart: unless-stopped
+    stop_grace_period: 5s
+    user: "redis"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -128,6 +150,7 @@ services:
       dockerfile: deploy/docker/probe.Dockerfile
     container_name: smoker-probe-local
     restart: unless-stopped
+    stop_grace_period: 15s
     network_mode: host
     dns:
       - 1.1.1.1
@@ -135,6 +158,8 @@ services:
     depends_on:
       gateway:
         condition: service_healthy
+    cap_drop:
+      - ALL
     cap_add:
       - NET_RAW
     environment:

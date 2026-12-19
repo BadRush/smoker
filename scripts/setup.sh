@@ -22,6 +22,8 @@ MACVLAN_NET=""
 MACVLAN_IP=""
 TLS_SKIP_VERIFY="false"
 TV_ALLOW_UNAUTH="true"
+ENABLE_REDIS="false"
+WEBHOOK_ALLOW_CIDRS=""
 LOCAL_PROBE_NAME="Local Central Probe"
 LOCAL_PROBE_LOCATION="Central Host"
 AUTO_YES="false"
@@ -50,6 +52,8 @@ Central Server options:
   --bind 127.0.0.1|0.0.0.0      Gateway bind IP (127.0.0.1 strict proxy/tunnel, 0.0.0.0 hybrid LAN/routed)
   --tunnel-token TOKEN          Cloudflare Zero Trust Tunnel token (for --access tunnel)
   --tv-unauth true|false        Allow unauthenticated read-only /tv wallboard (default: true)
+  --redis                       Enable bundled ephemeral Redis cache (--profile redis)
+  --webhook-allow-cidrs CIDRS   Optional comma-separated private CIDRs allowed for webhooks
 
 Remote Probe Node options:
   --central-url URL             Central WebSocket URL:
@@ -90,6 +94,8 @@ while [[ $# -gt 0 ]]; do
     --macvlan-ip) MACVLAN_IP="${2:-}"; shift 2 ;;
     --tls-skip-verify) TLS_SKIP_VERIFY="true"; shift ;;
     --tv-unauth) TV_ALLOW_UNAUTH="${2:-}"; shift 2 ;;
+    --redis) ENABLE_REDIS="true"; shift ;;
+    --webhook-allow-cidrs) WEBHOOK_ALLOW_CIDRS="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN="true"; shift ;;
     -y|--yes) AUTO_YES="true"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -157,9 +163,62 @@ read_env_var() {
   printf '%s' "$val"
 }
 
+validate_port() {
+  local name="$1"
+  local val="$2"
+  if ! [[ "$val" =~ ^[0-9]+$ ]] || [[ "$val" -lt 1 || "$val" -gt 65535 ]]; then
+    log_err "Invalid ${name} '${val}' (must be an integer 1..65535)"
+    exit 1
+  fi
+}
+
+validate_bool() {
+  local name="$1"
+  local val="$2"
+  if [[ "$val" != "true" && "$val" != "false" ]]; then
+    log_err "Invalid ${name} '${val}' (expected true|false)"
+    exit 1
+  fi
+}
+
+validate_domain() {
+  local d="$1"
+  if [[ -z "$d" ]]; then
+    return
+  fi
+  if [[ "$d" == *".."* ]] || ! [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+    log_err "Invalid --domain '${d}' (use a valid hostname such as smoker.example.com)"
+    exit 1
+  fi
+}
+
+is_bundled_redis_url() {
+  local u="$1"
+  [[ -n "$u" && "$u" =~ ^rediss?://([^@]+@)?(redis|smoker-redis)(:|/|$) ]]
+}
+
+write_secret_file() {
+  local dest="$1"
+  local tmp
+  tmp="$(umask 077 && mktemp "${dest}.tmp.XXXXXX")"
+  cat > "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$dest"
+}
+
+backup_secret_file() {
+  local src="$1"
+  local dest="$2"
+  if [[ -f "$src" ]]; then
+    (umask 077 && cp "$src" "$dest")
+    chmod 600 "$dest"
+  fi
+}
+
 render_nginx_vhost() {
   local domain="$1"
   local upstream="$2"
+  validate_domain "$domain"
   local out_file="${ROOT_DIR}/deploy/nginx/generated-${domain}.conf"
   sed -e "s|__DOMAIN__|${domain}|g" \
       -e "s|__UPSTREAM_ADDR__|${upstream}|g" \
@@ -169,6 +228,10 @@ render_nginx_vhost() {
 }
 
 setup_central() {
+  validate_port "--port" "$APP_PORT"
+  validate_port "--local-port" "$LOCAL_GATEWAY_PORT"
+  validate_bool "--tv-unauth" "$TV_ALLOW_UNAUTH"
+
   if [[ -z "$ACCESS_MODE" ]]; then
     if [[ "$AUTO_YES" == "true" ]]; then
       ACCESS_MODE="direct"
@@ -205,6 +268,7 @@ setup_central() {
     if [[ -z "$DOMAIN" ]]; then
       DOMAIN="$(prompt_choice 'Enter domain (e.g. smoker.example.com)' 'smoker.example.com')"
     fi
+    validate_domain "$DOMAIN"
     if [[ "$ACCESS_MODE" == "domain" ]]; then
       public_ports_enabled="true"
       if [[ -z "$ACME_EMAIL" ]]; then
@@ -248,7 +312,7 @@ setup_central() {
   fi
 
   # Preserve existing secrets & optional settings if .env already exists, otherwise generate fresh secure secrets
-  local pg_db pg_user pg_pass admin_user admin_pass jwt_sec enc_key local_tok cookie_mode tv_kiosk_token public_base_url redis_url
+  local pg_db pg_user pg_pass admin_user admin_pass jwt_sec enc_key local_tok cookie_mode tv_kiosk_token public_base_url redis_url webhook_allow_cidrs
   pg_db="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_DB")"; pg_db="${pg_db:-smoker}"
   pg_user="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_USER")"; pg_user="${pg_user:-smoker}"
   pg_pass="$(read_env_var "${ROOT_DIR}/.env" "POSTGRES_PASSWORD")"
@@ -261,6 +325,13 @@ setup_central() {
   tv_kiosk_token="$(read_env_var "${ROOT_DIR}/.env" "NOC_TV_KIOSK_TOKEN")"
   public_base_url="$(read_env_var "${ROOT_DIR}/.env" "PUBLIC_BASE_URL")"
   redis_url="$(read_env_var "${ROOT_DIR}/.env" "REDIS_URL")"
+  if [[ "$ENABLE_REDIS" == "true" && -z "$redis_url" ]]; then
+    redis_url="redis://redis:6379/0"
+  fi
+  webhook_allow_cidrs="$WEBHOOK_ALLOW_CIDRS"
+  if [[ -z "$webhook_allow_cidrs" ]]; then
+    webhook_allow_cidrs="$(read_env_var "${ROOT_DIR}/.env" "WEBHOOK_ALLOW_PRIVATE_CIDRS")"
+  fi
 
   local generated_creds="false"
   if [[ -z "$pg_pass" ]]; then pg_pass="smk_pg_$(gen_secret 16)"; fi
@@ -270,12 +341,11 @@ setup_central() {
   if [[ -z "$local_tok" ]]; then local_tok="smk_local_$(gen_secret 24)"; fi
 
   if [[ -f "${ROOT_DIR}/.env" ]]; then
-    cp "${ROOT_DIR}/.env" "${ROOT_DIR}/.env.bak"
-    chmod 600 "${ROOT_DIR}/.env.bak"
+    backup_secret_file "${ROOT_DIR}/.env" "${ROOT_DIR}/.env.bak"
     log_info "Backed up existing .env -> .env.bak"
   fi
 
-  cat > "${ROOT_DIR}/.env" <<EOF
+  write_secret_file "${ROOT_DIR}/.env" <<EOF
 # Generated by scripts/setup.sh ($(date -u +"%Y-%m-%dT%H:%M:%SZ"))
 EXTERNAL_ACCESS_MODE=${ACCESS_MODE}
 GATEWAY_BIND_ADDR=${BIND_ADDR}
@@ -311,8 +381,8 @@ NOC_TV_KIOSK_TOKEN=${tv_kiosk_token}
 COOKIE_SECURE=${cookie_mode}
 PUBLIC_BASE_URL=${public_base_url}
 REDIS_URL=${redis_url}
+WEBHOOK_ALLOW_PRIVATE_CIDRS=${webhook_allow_cidrs}
 EOF
-  chmod 600 "${ROOT_DIR}/.env"
   log_info "Wrote ${ROOT_DIR}/.env (mode=${ACCESS_MODE}, bind=${BIND_ADDR}:${APP_PORT}, loopback=127.0.0.1:${LOCAL_GATEWAY_PORT})"
 
   local nginx_conf=""
@@ -327,13 +397,16 @@ EOF
     check_docker
     export COMPOSE_BAKE=false
     local -a compose_files=(-f "${ROOT_DIR}/docker-compose.yml")
+    if [[ -f "${ROOT_DIR}/docker-compose.override.yml" ]]; then
+      compose_files+=(-f "${ROOT_DIR}/docker-compose.override.yml")
+    fi
     local -a profile_args=()
     if [[ "$ACCESS_MODE" == "domain" ]]; then
       compose_files+=(-f "${ROOT_DIR}/docker-compose.domain.yml")
     elif [[ "$ACCESS_MODE" == "tunnel" ]]; then
       profile_args+=(--profile tunnel)
     fi
-    if [[ "$redis_url" == *"://redis:"* || "$redis_url" == *"@redis:"* ]]; then
+    if is_bundled_redis_url "$redis_url"; then
       profile_args+=(--profile redis)
     fi
     local svc
@@ -440,6 +513,10 @@ setup_probe() {
   if [[ "$PROBE_INSTANCE" == "default" ]]; then
     PROBE_INSTANCE=""
   fi
+  if [[ "$PROBE_INSTANCE" == "local" ]]; then
+    log_err "Instance name 'local' is reserved for the built-in Central probe (smoker-probe-local)"
+    exit 1
+  fi
   if [[ -n "$PROBE_INSTANCE" ]] && ! [[ "$PROBE_INSTANCE" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
     log_err "Invalid --instance '$PROBE_INSTANCE' (use lowercase letters, digits, hyphens; e.g. pub1)"
     exit 1
@@ -486,7 +563,12 @@ setup_probe() {
     compose_file="${ROOT_DIR}/deploy/docker/probe-agent.compose.yml"
   fi
 
-  cat > "$env_file" <<EOF
+  if [[ -f "$env_file" ]]; then
+    backup_secret_file "$env_file" "${env_file}.bak"
+    log_info "Backed up existing $(basename "$env_file") -> $(basename "$env_file").bak"
+  fi
+
+  write_secret_file "$env_file" <<EOF
 # Generated by scripts/setup.sh ($(date -u +"%Y-%m-%dT%H:%M:%SZ"))
 PROBE_CONTAINER_NAME=${container_name}
 CENTRAL_URL=${CENTRAL_URL}
@@ -500,13 +582,17 @@ MAX_BUFFER_MB=1024
 MAX_BUFFER_HOURS=168
 AGENT_VERSION=1.0.0
 EOF
-  chmod 600 "$env_file"
   log_info "Wrote ${env_file}"
 
   if [[ "$DRY_RUN" == "true" ]]; then
     log_info "Dry run enabled; skipping 'docker compose up'."
   else
     check_docker
+    if [[ -n "$MACVLAN_NET" ]] && ! docker network inspect "$MACVLAN_NET" >/dev/null 2>&1; then
+      log_err "Docker macvlan network '${MACVLAN_NET}' does not exist. Create it first (see docs/probe-install.md)."
+      exit 1
+    fi
+    export COMPOSE_BAKE=false
     docker compose ${compose_args[@]+"${compose_args[@]}"} -f "$compose_file" --env-file "$env_file" up -d --build
     sleep 3
     docker logs --tail=15 "$container_name" || true
