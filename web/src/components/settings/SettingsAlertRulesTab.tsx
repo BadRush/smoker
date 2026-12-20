@@ -23,6 +23,7 @@ import {
   type TargetGroup,
 } from "@/lib/api";
 import { formatMs, resolveTargetBestPathSummary } from "@/lib/smoke-math";
+import { NumberInput } from "@/components/ui/NumberInput";
 
 export type RuleScope = "global" | "group" | "target";
 export type RuleMetric =
@@ -672,14 +673,14 @@ export function SettingsAlertRulesTab({
               )}
             </div>
             <div className="relative">
-              <input
-                type="number"
+              <NumberInput
                 min={0}
-                step="any"
+                allowDecimal
+                emptyFallback={0}
                 disabled={!RULE_METRIC_META[rMetric].usesThreshold}
                 aria-label="Threshold"
                 value={rThreshold}
-                onChange={(e) => setRThreshold(Number(e.target.value))}
+                onValueChange={setRThreshold}
                 placeholder="Threshold"
                 className="w-full rounded border border-border bg-canvas px-2 py-1.5 pr-10 text-xs font-mono text-zinc-100 disabled:opacity-50"
               />
@@ -699,12 +700,12 @@ export function SettingsAlertRulesTab({
               </span>
             </div>
             <div className="relative">
-              <input
-                type="number"
+              <NumberInput
                 min={1}
+                emptyFallback={1}
                 aria-label="Quorum min probes"
                 value={rQuorum}
-                onChange={(e) => setRQuorum(Number(e.target.value))}
+                onValueChange={setRQuorum}
                 placeholder="Quorum N"
                 className="w-full rounded border border-border bg-canvas px-2 py-1.5 pr-12 text-xs font-mono text-zinc-100"
               />
@@ -808,12 +809,13 @@ export function SettingsAlertRulesTab({
             <span>
               {rMetric === "probe_offline" ? "Offline (s):" : "Window (s):"}
             </span>
-            <input
-              type="number"
+            <NumberInput
               min={5}
+              max={3600}
+              emptyFallback={30}
               aria-label="Evaluation window seconds"
               value={rDuration}
-              onChange={(e) => setRDuration(Number(e.target.value))}
+              onValueChange={setRDuration}
               className="w-20 rounded border border-border bg-canvas px-2 py-1 font-mono text-zinc-100"
             />
           </label>

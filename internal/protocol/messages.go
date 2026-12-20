@@ -28,6 +28,7 @@ type Envelope struct {
 type HelloPayload struct {
 	AgentVersion string `json:"agent_version"`
 	Hostname     string `json:"hostname"`
+	SourceIP     string `json:"source_ip,omitempty"`
 }
 
 type WelcomePayload struct {
@@ -91,6 +92,7 @@ type HeartbeatPayload struct {
 	PendingBacklog int64   `json:"pending_backlog_count"`
 	ClockOffsetMs  float64 `json:"clock_offset_ms"`
 	AgentVersion   string  `json:"agent_version"`
+	SourceIP       string  `json:"source_ip,omitempty"`
 }
 
 type RunMTRPayload struct {

@@ -6,6 +6,11 @@ import { SmokeChartPanel } from "./SmokeChartPanel";
 
 afterEach(() => {
   cleanup();
+  exportMock.mockClear();
+  setScaleSpy.mockClear();
+  setDataSpy.mockClear();
+  capturedOpts.length = 0;
+  mockPlotInstances.length = 0;
 });
 
 if (typeof globalThis.ResizeObserver === "undefined") {

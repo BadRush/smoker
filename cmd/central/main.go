@@ -74,6 +74,7 @@ func main() {
 	evaluator.SetRoleProvider(haCoord)
 
 	trustedProxies := auth.DefaultTrustedProxyMatcher()
+	hub.SetTrustedProxies(trustedProxies)
 	aclEval := auth.NewACLEvaluator()
 	edgeClient := ingress.NewCaddyClient(cfg.GatewayAdminURL)
 	ingressMgr := ingress.NewManager(store, edgeClient, aesKey, cfg.GatewayPublicPortsEnabled, cfg.AppPort, cfg.LocalGatewayPort)

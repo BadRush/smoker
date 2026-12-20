@@ -3,6 +3,7 @@ package uplink
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -94,5 +95,19 @@ func TestUplinkMultiURLFailoverSkips503Standby(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("client.Run did not shut down cleanly")
+	}
+}
+
+func TestDetectPrimaryOutboundIP(t *testing.T) {
+	t.Parallel()
+
+	if got := DetectPrimaryOutboundIP(net.ParseIP("103.28.14.10"), nil); got != "103.28.14.10" {
+		t.Fatalf("explicit IPv4 = %q, want 103.28.14.10", got)
+	}
+	if got := DetectPrimaryOutboundIP(nil, net.ParseIP("2001:db8::5")); got != "2001:db8::5" {
+		t.Fatalf("explicit IPv6 = %q, want 2001:db8::5", got)
+	}
+	if got := DetectPrimaryOutboundIP(net.ParseIP("127.0.0.1"), nil); got == "127.0.0.1" {
+		t.Fatalf("loopback IP must not be returned as primary outbound IP")
 	}
 }

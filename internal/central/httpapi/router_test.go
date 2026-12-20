@@ -2824,7 +2824,7 @@ func TestClusterStatusAdminOnlyAndPayloads(t *testing.T) {
 	if err := json.Unmarshal(admRec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("unmarshal cluster status: %v", err)
 	}
-	if got.HA.Mode != ha.ModeActivePassive || got.HA.Role != "primary" || !got.HA.AdvisoryLockHeld || got.HA.MaxSlotWalKeepMB != 4096 || got.HA.DBBindAddr != "10.50.0.10" || got.HA.DBPort != 5432 || got.HA.PeerCIDR != "10.50.0.11/32" || got.Central.AppPort != 8080 {
+	if got.HA.Mode != ha.ModeActivePassive || got.HA.Role != "primary" || !got.HA.AdvisoryLockHeld || got.HA.MaxSlotWalKeepMB != 4096 || got.HA.DBBindAddr != "10.50.0.10" || got.HA.DBPort != 5432 || got.HA.PeerCIDR != "10.50.0.11/32" || got.Central.AppPort != 8080 || got.Central.Version == "" {
 		t.Fatalf("unexpected HA status: %+v central=%+v", got.HA, got.Central)
 	}
 	if len(got.HA.Replicas) != 1 || got.HA.Replicas[0].ClientAddr != "10.99.0.2" || len(got.HA.Slots) != 1 {
@@ -2989,5 +2989,72 @@ func TestNotificationRoutesCRUDValidationAndTestDelivery(t *testing.T) {
 	router.ServeHTTP(delRouteRec, delRouteReq)
 	if delRouteRec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE /api/alerts/routes/{id} = %d, want 204", delRouteRec.Code)
+	}
+}
+
+func TestProbeIPAndVersionRedactedForPublicTVAndNonAdmin(t *testing.T) {
+	secret := "test-session-secret-redact-1234567890"
+	st := &fakeStore{
+		probes: []db.Probe{{
+			ID:            uuid.New(),
+			Name:          "DC-NAKULA",
+			LocationLabel: "Bali",
+			IsLocal:       false,
+			Status:        "online",
+			AgentVersion:  "v1.4.1",
+			IPAddress:     "10.20.1.8",
+			PeerIP:        "203.0.113.45",
+		}},
+	}
+	srv, router := NewServer(Dependencies{
+		Config: config.CentralConfig{
+			JWTSecret:        secret,
+			NocTVAllowUnauth: true,
+		},
+		Store: st,
+		Cache: ingest.NewRollingCache(time.Minute),
+	})
+	srv.sessionMu.Lock()
+	srv.sessionState.subEnabled = true
+	srv.sessionState.subUsername = "viewer"
+	srv.sessionState.subRole = auth.RoleReadOnly
+	srv.sessionState.subVersion = 1
+	srv.sessionMu.Unlock()
+
+	// 1. Unauthenticated public /api/tv/matrix MUST redact ip_address, peer_ip, agent_version
+	tvReq := httptest.NewRequest(http.MethodGet, "/api/tv/matrix", nil)
+	tvRec := httptest.NewRecorder()
+	router.ServeHTTP(tvRec, tvReq)
+	if tvRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/tv/matrix = %d, want 200", tvRec.Code)
+	}
+	if strings.Contains(tvRec.Body.String(), "10.20.1.8") || strings.Contains(tvRec.Body.String(), "203.0.113.45") || strings.Contains(tvRec.Body.String(), "v1.4.1") {
+		t.Fatalf("public /api/tv/matrix leaked probe network/version metadata: %s", tvRec.Body.String())
+	}
+
+	// 2. Non-admin /api/probes MUST redact ip_address, peer_ip, agent_version
+	roTok, _ := auth.SignRoleSessionToken(secret, "viewer", auth.RoleReadOnly, 1, time.Hour, time.Now().UTC())
+	roReq := httptest.NewRequest(http.MethodGet, "/api/probes", nil)
+	roReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: roTok})
+	roRec := httptest.NewRecorder()
+	router.ServeHTTP(roRec, roReq)
+	if roRec.Code != http.StatusOK {
+		t.Fatalf("readonly GET /api/probes = %d, want 200", roRec.Code)
+	}
+	if strings.Contains(roRec.Body.String(), "10.20.1.8") || strings.Contains(roRec.Body.String(), "203.0.113.45") {
+		t.Fatalf("readonly /api/probes leaked probe IPs: %s", roRec.Body.String())
+	}
+
+	// 3. Admin /api/probes receives full ip_address, peer_ip, agent_version
+	admTok, _ := auth.SignRoleSessionToken(secret, "admin", auth.RoleAdmin, 1, time.Hour, time.Now().UTC())
+	admReq := httptest.NewRequest(http.MethodGet, "/api/probes", nil)
+	admReq.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: admTok})
+	admRec := httptest.NewRecorder()
+	router.ServeHTTP(admRec, admReq)
+	if admRec.Code != http.StatusOK {
+		t.Fatalf("admin GET /api/probes = %d, want 200", admRec.Code)
+	}
+	if !strings.Contains(admRec.Body.String(), "10.20.1.8") || !strings.Contains(admRec.Body.String(), "203.0.113.45") || !strings.Contains(admRec.Body.String(), "v1.4.1") {
+		t.Fatalf("admin /api/probes missing probe IP/version metadata: %s", admRec.Body.String())
 	}
 }

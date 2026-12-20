@@ -21,6 +21,7 @@ import {
   type Target,
   type TargetGroup,
 } from "@/lib/api";
+import { NumberInput } from "@/components/ui/NumberInput";
 
 export interface SettingsTargetGroupsTabProps {
   groups: TargetGroup[];
@@ -383,11 +384,11 @@ export function SettingsTargetGroupsTab({
           </label>
           <label className="block space-y-1 text-xs sm:col-span-1">
             <span className="font-medium text-zinc-300">Sort Order</span>
-            <input
-              type="number"
+            <NumberInput
+              emptyFallback={0}
               aria-label="Group sort order"
               value={gSortOrder}
-              onChange={(e) => setGSortOrder(Number(e.target.value))}
+              onValueChange={setGSortOrder}
               className="w-full rounded border border-border bg-canvas px-3 py-1.5 text-xs font-mono text-zinc-100"
             />
           </label>

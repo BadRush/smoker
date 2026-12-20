@@ -307,9 +307,19 @@ export function ClusterStatusTab({
               <Cpu className="h-4 w-4 text-zinc-400" aria-hidden="true" />
               <span>Central Runtime</span>
             </h3>
-            <span className="rounded border border-border bg-elevated px-2 py-0.5 text-xs font-mono text-zinc-300">
-              {status.central.go_version}
-            </span>
+            <div className="flex items-center gap-1.5">
+              {status.central.version && (
+                <span
+                  data-testid="central-version-badge"
+                  className="rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-xs font-mono text-emerald-300"
+                >
+                  {status.central.version}
+                </span>
+              )}
+              <span className="rounded border border-border bg-elevated px-2 py-0.5 text-xs font-mono text-zinc-300">
+                {status.central.go_version}
+              </span>
+            </div>
           </div>
           <dl className="grid grid-cols-2 gap-3 text-xs font-mono tabular-nums">
             <div className="rounded border border-border bg-canvas p-2.5">

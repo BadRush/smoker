@@ -686,10 +686,10 @@ export default function MatrixWallPage() {
         <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
           <div className="min-w-0">
             <h1 className="text-lg sm:text-xl font-bold tracking-tight text-zinc-50">
-              NOC Dashboard
+              Dashboard
             </h1>
             <p className="hidden sm:block text-xs text-zinc-400">
-              Real-time multi-vantage latency &amp; loss grid — column red indicates probe/Metro uplink issue; row red indicates target outage.
+              Live latency &amp; packet loss across probes — red column = probe uplink, red row = target outage.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">

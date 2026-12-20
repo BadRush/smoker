@@ -853,6 +853,7 @@ export interface components {
                 slots: components["schemas"]["ClusterHASlot"][];
             };
             central: {
+                version?: string;
                 uptime_sec: number;
                 go_version: string;
                 goroutines: number;
@@ -903,6 +904,8 @@ export interface components {
             /** Format: date-time */
             last_seen_at?: string | null;
             agent_version: string;
+            ip_address?: string;
+            peer_ip?: string;
             assigned_target_count?: number;
             monitored_target_count?: number;
             /** Format: date-time */

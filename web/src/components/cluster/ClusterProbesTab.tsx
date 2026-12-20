@@ -27,9 +27,42 @@ interface ClusterProbesTabProps {
   probes: Probe[];
   loading: boolean;
   error: string | null;
+  centralVersion?: string;
   haActivePassive: boolean;
   suggestedBackupUrl?: string;
   onRefresh: () => Promise<void>;
+}
+
+function normalizeVersionTag(raw?: string): string {
+  const s = (raw ?? "").trim();
+  if (!s) return "";
+  if (/^\d+\.\d+/.test(s)) return `v${s}`;
+  return s;
+}
+
+function isVersionOutdated(probeVer?: string, centralVer?: string): boolean {
+  const pv = normalizeVersionTag(probeVer).toLowerCase();
+  const cv = normalizeVersionTag(centralVer).toLowerCase();
+  if (!pv || !cv) return false;
+  return pv !== cv;
+}
+
+function formatCompactSeen(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  if (sameDay) {
+    return `${hh}:${mm}:${ss}`;
+  }
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${String(d.getDate()).padStart(2, "0")} ${months[d.getMonth()]} · ${hh}:${mm}`;
 }
 
 function normalizeWsUrl(raw: string): string {
@@ -54,6 +87,7 @@ export function ClusterProbesTab({
   probes,
   loading,
   error,
+  centralVersion,
   haActivePassive,
   suggestedBackupUrl = "",
   onRefresh,
@@ -292,7 +326,25 @@ export function ClusterProbesTab({
       : "";
 
   function copyText(key: string, text: string) {
-    void navigator.clipboard.writeText(text);
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).catch(() => {
+        // Fallback below if clipboard permission denied
+      });
+    } else if (typeof document !== "undefined") {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        // Best-effort clipboard fallback for non-HTTPS LAN access
+      }
+    }
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 2000);
   }
@@ -354,7 +406,9 @@ MAX_BUFFER_HOURS=168`
       if (statusFilter === "offline" && p.status !== "offline") return false;
       if (
         q &&
-        !`${p.name} ${p.location_label}`.toLowerCase().includes(q)
+        !`${p.name} ${p.location_label} ${p.ip_address ?? ""} ${p.peer_ip ?? ""}`
+          .toLowerCase()
+          .includes(q)
       ) {
         return false;
       }
@@ -417,8 +471,8 @@ MAX_BUFFER_HOURS=168`
               aria-label="Filter probes"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter probe name or location..."
-              className="w-56 rounded-md border border-border bg-surface pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+              placeholder="Filter probe name, location, or IP..."
+              className="w-60 rounded-md border border-border bg-surface pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
             />
           </div>
         </div>
@@ -638,13 +692,25 @@ MAX_BUFFER_HOURS=168`
               ? `Cannot remove: ${assignedCount} target(s) explicitly assigned to this probe. Unassign them in Targets first.`
               : `Remove probe ${p.name}`;
 
+            const sourceIp = (p.ip_address ?? "").trim();
+            const peerIp = (p.peer_ip ?? "").trim();
+            const primaryIp = sourceIp || peerIp;
+            const distinctPeerIp =
+              !p.is_local && peerIp && peerIp !== primaryIp ? peerIp : "";
+            const displayVersion = normalizeVersionTag(p.agent_version);
+            const outdated = isVersionOutdated(p.agent_version, centralVersion);
+            const clockWarn = Math.abs(p.clock_offset_ms) >= 50;
+            const ipCopyKey = `ip-${p.id}`;
+
             return (
               <article
                 key={p.id}
-                className="rounded-lg border border-border bg-surface p-4 flex flex-col justify-between gap-4"
+                data-testid={`probe-card-${p.id}`}
+                className="rounded-lg border border-border bg-surface p-4 flex flex-col justify-between gap-3.5"
               >
                 <div>
-                  <div className="flex items-start justify-between gap-2">
+                  {/* Header: Name + LOCAL/REMOTE + Status */}
+                  <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0 flex items-center gap-2">
                       <Radio
                         className={`h-4 w-4 shrink-0 ${
@@ -659,6 +725,15 @@ MAX_BUFFER_HOURS=168`
                       <h2 className="truncate text-sm font-bold text-zinc-100">
                         {p.name}
                       </h2>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-mono font-semibold uppercase ${
+                          p.is_local
+                            ? "border border-cyan-500/30 bg-cyan-500/10 text-cyan-300"
+                            : "border border-zinc-700 bg-elevated text-zinc-300"
+                        }`}
+                      >
+                        {p.is_local ? "LOCAL" : "REMOTE"}
+                      </span>
                     </div>
                     <span
                       className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-mono font-semibold uppercase ${
@@ -673,59 +748,133 @@ MAX_BUFFER_HOURS=168`
                     </span>
                   </div>
 
-                  <p className="mt-1 truncate text-xs text-zinc-400">
-                    {p.location_label || "No location"}
-                  </p>
+                  {/* Identity Line: Location + IP Address (copyable) + Peer IP if NAT */}
+                  <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                    <span className="truncate text-zinc-300">
+                      {p.location_label || "No location"}
+                    </span>
+                    {primaryIp && (
+                      <>
+                        <span className="text-zinc-600" aria-hidden="true">
+                          &middot;
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => copyText(ipCopyKey, primaryIp)}
+                          aria-label={`Copy IP ${primaryIp}`}
+                          title="Copy IP address"
+                          className="inline-flex items-center gap-1 rounded border border-border bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 hover:border-cyan-500/50 transition-colors"
+                        >
+                          <span>{primaryIp}</span>
+                          {copiedKey === ipCopyKey ? (
+                            <Check
+                              className="h-3 w-3 text-emerald-400"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Copy
+                              className="h-3 w-3 text-zinc-500"
+                              aria-hidden="true"
+                            />
+                          )}
+                        </button>
+                      </>
+                    )}
+                    {distinctPeerIp && (
+                      <span
+                        title="Peer / Public IP observed by Central"
+                        className="font-mono text-[11px] text-zinc-400"
+                      >
+                        Peer {distinctPeerIp}
+                      </span>
+                    )}
+                  </div>
 
-                  <dl className="mt-4 grid grid-cols-2 gap-2.5 text-xs font-mono tabular-nums border-t border-border pt-3">
+                  {/* 4 Proportional Core Metrics */}
+                  <dl className="mt-3.5 grid grid-cols-2 gap-x-3.5 gap-y-3 border-t border-border pt-3 font-mono tabular-nums">
                     <div>
-                      <dt className="text-zinc-400">BACKLOG</dt>
+                      <dt className="text-[10px] uppercase tracking-wider text-zinc-500">
+                        TARGETS
+                      </dt>
+                      <dd className="mt-0.5 text-xs font-medium text-zinc-100">
+                        {monitoredCount}
+                        {globalCount > 0 && (
+                          <span className="ml-1 text-[11px] font-normal text-zinc-400">
+                            ({assignedCount} + {globalCount} global)
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] uppercase tracking-wider text-zinc-500">
+                        VERSION
+                      </dt>
+                      <dd className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs font-medium text-zinc-100">
+                        <span>{displayVersion || "—"}</span>
+                        {outdated && (
+                          <span
+                            data-testid={`probe-outdated-${p.id}`}
+                            title={`Central is running ${normalizeVersionTag(centralVersion)}`}
+                            className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0 text-[10px] font-semibold text-amber-200"
+                          >
+                            Outdated
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] uppercase tracking-wider text-zinc-500">
+                        BUFFER
+                      </dt>
                       <dd
-                        className={
+                        className={`mt-0.5 text-xs font-medium ${
                           p.pending_backlog_count > 0
                             ? "text-amber-300"
-                            : "text-zinc-200"
-                        }
+                            : "text-emerald-400"
+                        }`}
                       >
-                        {p.pending_backlog_count.toLocaleString()} rows
+                        {p.pending_backlog_count > 0
+                          ? `${p.pending_backlog_count.toLocaleString()} queued`
+                          : "Synced"}
                       </dd>
                     </div>
                     <div>
-                      <dt className="text-zinc-400">CLOCK SKEW</dt>
-                      <dd className="text-zinc-200">
+                      <dt className="text-[10px] uppercase tracking-wider text-zinc-500">
+                        CLOCK
+                      </dt>
+                      <dd
+                        className={`mt-0.5 text-xs font-medium ${
+                          clockWarn ? "text-amber-300" : "text-zinc-100"
+                        }`}
+                      >
                         {p.clock_offset_ms.toFixed(1)} ms
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-zinc-400">TARGETS</dt>
-                      <dd className="text-zinc-200">
-                        {assignedCount} assigned · {globalCount} global
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-zinc-400">VERSION</dt>
-                      <dd className="text-zinc-300">{p.agent_version || "—"}</dd>
-                    </div>
-                    <div className="col-span-2">
-                      <dt className="text-zinc-400">LAST SEEN</dt>
-                      <dd className="text-zinc-300">
-                        {p.last_seen_at
-                          ? formatDateTime24(p.last_seen_at)
-                          : "Never"}
                       </dd>
                     </div>
                   </dl>
                 </div>
 
+                {/* Footer: Compact Last Seen + Actions */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-                  <div>
-                    {p.is_local && (
-                      <span className="rounded border border-zinc-700 bg-elevated px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-                        LOCAL
-                      </span>
+                  <span
+                    className="font-mono text-[11px] text-zinc-500 tabular-nums"
+                    title={
+                      p.last_seen_at
+                        ? formatDateTime24(p.last_seen_at)
+                        : "Never seen"
+                    }
+                  >
+                    {p.last_seen_at ? (
+                      <>
+                        Seen{" "}
+                        <span className="text-zinc-300">
+                          {formatCompactSeen(p.last_seen_at)}
+                        </span>
+                      </>
+                    ) : (
+                      "Never seen"
                     )}
-                  </div>
-                  <div className="flex items-center gap-2">
+                  </span>
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => openEditModal(p)}

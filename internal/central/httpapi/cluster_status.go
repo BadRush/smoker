@@ -11,6 +11,7 @@ import (
 	"smoker/internal/central/db"
 	"smoker/internal/central/ha"
 	"smoker/internal/central/wshub"
+	"smoker/internal/version"
 )
 
 // ClusterDBStatsStore is an optional Store capability implemented by *db.Store.
@@ -52,6 +53,7 @@ type clusterHAStatus struct {
 }
 
 type clusterCentralStatus struct {
+	Version            string `json:"version"`
 	UptimeSec          int64  `json:"uptime_sec"`
 	GoVersion          string `json:"go_version"`
 	Goroutines         int    `json:"goroutines"`
@@ -219,6 +221,7 @@ func (s *Server) handleGetClusterStatus(w http.ResponseWriter, r *http.Request) 
 			Slots:            dbStats.Slots,
 		},
 		Central: clusterCentralStatus{
+			Version:            version.Version,
 			UptimeSec:          uptimeSec,
 			GoVersion:          runtime.Version(),
 			Goroutines:         runtime.NumGoroutine(),

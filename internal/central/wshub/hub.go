@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,6 +57,7 @@ type Hub struct {
 	allowedOrigins   []string
 	sessionValidator func(auth.Claims) bool
 	roleProvider     ha.RoleProvider
+	trustedProxies   *auth.TrustedProxyMatcher
 
 	mu         sync.RWMutex
 	probes     map[uuid.UUID]*probeConn
@@ -66,11 +68,12 @@ type Hub struct {
 
 func NewHub(store *db.Store, ingestor *ingest.Ingestor, jwtSecret string) *Hub {
 	h := &Hub{
-		store:     store,
-		ingestor:  ingestor,
-		jwtSecret: jwtSecret,
-		probes:    make(map[uuid.UUID]*probeConn),
-		uiClients: make(map[*uiClient]struct{}),
+		store:          store,
+		ingestor:       ingestor,
+		jwtSecret:      jwtSecret,
+		trustedProxies: auth.DefaultTrustedProxyMatcher(),
+		probes:         make(map[uuid.UUID]*probeConn),
+		uiClients:      make(map[*uiClient]struct{}),
 	}
 	h.configVer.Store(time.Now().UnixMilli())
 	return h
@@ -111,6 +114,61 @@ func (h *Hub) SetRoleProvider(rp ha.RoleProvider) {
 	h.mu.Lock()
 	h.roleProvider = rp
 	h.mu.Unlock()
+}
+
+func (h *Hub) SetTrustedProxies(tp *auth.TrustedProxyMatcher) {
+	if tp == nil {
+		return
+	}
+	h.mu.Lock()
+	h.trustedProxies = tp
+	h.mu.Unlock()
+}
+
+func (h *Hub) trustedProxiesSnapshot() *auth.TrustedProxyMatcher {
+	h.mu.RLock()
+	tp := h.trustedProxies
+	h.mu.RUnlock()
+	if tp == nil {
+		return auth.DefaultTrustedProxyMatcher()
+	}
+	return tp
+}
+
+func sanitizeAgentVersion(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		count++
+		if count >= 40 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func sanitizeProbeIP(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return ""
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+		return ""
+	}
+	return addr.String()
 }
 
 type HubRuntimeStats struct {
@@ -224,6 +282,15 @@ func (h *Hub) HandleProbeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(8 << 20) // 8 MB for backfill chunks
 
+	peerIP := ""
+	if !probe.IsLocal {
+		peerIP = sanitizeProbeIP(auth.ClientIP(r, h.trustedProxiesSnapshot()))
+	}
+	probe.PeerIP = peerIP
+	if err := h.store.SetProbePeerIP(r.Context(), probe.ID, peerIP); err != nil {
+		slog.Warn("update probe peer_ip failed", "probe_id", probe.ID, "err", err)
+	}
+
 	pc := &probeConn{
 		probe: probe,
 		conn:  conn,
@@ -327,8 +394,14 @@ func (h *Hub) handleProbeMessage(ctx context.Context, pc *probeConn, env protoco
 	case protocol.MsgHello:
 		var p protocol.HelloPayload
 		if json.Unmarshal(env.Payload, &p) == nil {
-			pc.probe.AgentVersion = p.AgentVersion
-			_ = h.store.UpdateProbePresence(ctx, pc.probe.ID, "online", pc.probe.PendingBacklogCount, pc.probe.ClockOffsetMs, p.AgentVersion, now)
+			if ver := sanitizeAgentVersion(p.AgentVersion); ver != "" {
+				pc.probe.AgentVersion = ver
+			}
+			_ = h.store.UpdateProbePresence(ctx, pc.probe.ID, "online", pc.probe.PendingBacklogCount, pc.probe.ClockOffsetMs, pc.probe.AgentVersion, now)
+			if srcIP := sanitizeProbeIP(p.SourceIP); srcIP != "" && srcIP != pc.probe.IPAddress {
+				pc.probe.IPAddress = srcIP
+				_ = h.store.SetProbeIPAddress(ctx, pc.probe.ID, srcIP)
+			}
 		}
 
 	case protocol.MsgClockPing:
@@ -411,10 +484,14 @@ func (h *Hub) handleProbeMessage(ctx context.Context, pc *probeConn, env protoco
 			}
 			pc.probe.PendingBacklogCount = hb.PendingBacklog
 			pc.probe.ClockOffsetMs = hb.ClockOffsetMs
-			if hb.AgentVersion != "" {
-				pc.probe.AgentVersion = hb.AgentVersion
+			if ver := sanitizeAgentVersion(hb.AgentVersion); ver != "" {
+				pc.probe.AgentVersion = ver
 			}
 			_ = h.store.UpdateProbePresence(ctx, pc.probe.ID, status, hb.PendingBacklog, hb.ClockOffsetMs, pc.probe.AgentVersion, now)
+			if srcIP := sanitizeProbeIP(hb.SourceIP); srcIP != "" && srcIP != pc.probe.IPAddress {
+				pc.probe.IPAddress = srcIP
+				_ = h.store.SetProbeIPAddress(ctx, pc.probe.ID, srcIP)
+			}
 			h.BroadcastUI("matrix", protocol.LiveEvent{
 				Type:    "probe_status",
 				Channel: "matrix",

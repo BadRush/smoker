@@ -23,7 +23,9 @@ function makeProbe(overrides: Partial<Probe>): Probe {
     pending_backlog_count: 0,
     clock_offset_ms: 0.2,
     last_seen_at: "2026-12-19T12:00:00Z",
-    agent_version: "1.3.1",
+    agent_version: "v1.4.1",
+    ip_address: "103.28.14.10",
+    peer_ip: "",
     assigned_target_count: 3,
     monitored_target_count: 15,
     created_at: "2026-12-19T00:00:00Z",
@@ -48,6 +50,7 @@ function makeStatus(overrides?: Partial<ClusterStatus>): ClusterStatus {
       slots: [],
     },
     central: {
+      version: "v1.4.1",
       uptime_sec: 3900,
       go_version: "go1.24.2",
       goroutines: 42,
@@ -103,6 +106,9 @@ describe("ClusterPage (/cluster 3-tab hub)", () => {
         location_label: "Bali",
         is_local: false,
         status: "online",
+        agent_version: "v1.4.0",
+        ip_address: "10.20.1.8",
+        peer_ip: "203.0.113.45",
         assigned_target_count: 2,
         monitored_target_count: 14,
       }),
@@ -112,6 +118,9 @@ describe("ClusterPage (/cluster 3-tab hub)", () => {
         location_label: "Surabaya",
         is_local: false,
         status: "offline",
+        agent_version: "v1.4.1",
+        ip_address: "45.118.132.20",
+        peer_ip: "45.118.132.20",
         pending_backlog_count: 12,
         assigned_target_count: 0,
         monitored_target_count: 12,
@@ -219,6 +228,7 @@ describe("ClusterPage (/cluster 3-tab hub)", () => {
     expect(
       await screen.findByText(/Standalone Primary · All Core Services Operational/i)
     ).toBeInTheDocument();
+    expect(screen.getByTestId("central-version-badge")).toHaveTextContent("v1.4.1");
     expect(screen.getByText("STANDALONE")).toBeInTheDocument();
     expect(screen.queryByText(/Probes Fleet/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/telemetry/i)).not.toBeInTheDocument();
@@ -307,6 +317,33 @@ describe("ClusterPage (/cluster 3-tab hub)", () => {
 
     expect(await screen.findByText("DC-NAKULA")).toBeInTheDocument();
     expect(screen.getByText("EDGE-SUB1")).toBeInTheDocument();
+
+    // Probe cards show real versioning + Outdated indicator only on lagging probe, IP address + NAT Peer deduplication, and Synced/queued buffer
+    const localCard = screen.getByTestId("probe-card-00000000-0000-7000-8000-000000000001");
+    expect(localCard).toHaveTextContent("LOCAL");
+    expect(localCard).toHaveTextContent("103.28.14.10");
+    expect(localCard).toHaveTextContent("v1.4.1");
+    expect(localCard).toHaveTextContent("Synced");
+    expect(screen.queryByTestId("probe-outdated-00000000-0000-7000-8000-000000000001")).not.toBeInTheDocument();
+
+    const natCard = screen.getByTestId("probe-card-00000000-0000-7000-8000-000000000002");
+    expect(natCard).toHaveTextContent("REMOTE");
+    expect(natCard).toHaveTextContent("10.20.1.8");
+    expect(natCard).toHaveTextContent("Peer 203.0.113.45");
+    expect(natCard).toHaveTextContent("v1.4.0");
+    expect(screen.getByTestId("probe-outdated-00000000-0000-7000-8000-000000000002")).toHaveTextContent("Outdated");
+
+    const directRemoteCard = screen.getByTestId("probe-card-00000000-0000-7000-8000-000000000003");
+    expect(directRemoteCard).toHaveTextContent("45.118.132.20");
+    expect(directRemoteCard).not.toHaveTextContent("Peer 45.118.132.20");
+    expect(directRemoteCard).toHaveTextContent("12 queued");
+
+    // Search filters by IP address as well as name/location
+    const filterInput = screen.getByLabelText("Filter probes");
+    await user.type(filterInput, "203.0.113.45");
+    expect(screen.getByText("DC-NAKULA")).toBeInTheDocument();
+    expect(screen.queryByText("CYBER-JK1")).not.toBeInTheDocument();
+    await user.clear(filterInput);
 
     // Edit modal has only 2 fields (Probe Name * and Location Label) — no ISP / ASN field
     await user.click(screen.getByRole("button", { name: "Edit probe CYBER-JK1" }));

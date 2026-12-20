@@ -134,12 +134,7 @@ export default function ClusterPage() {
       <div className="space-y-5">
         {/* Header + Status Pills (Matches Settings Hub Pattern) */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-xl font-bold text-zinc-50">Cluster</h1>
-            <p className="mt-1 text-xs text-zinc-400">
-              Central health, probes, and Active-Passive HA replication.
-            </p>
-          </div>
+          <h1 className="text-xl font-bold text-zinc-50">Cluster</h1>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {clusterStatus && (
@@ -259,6 +254,7 @@ export default function ClusterPage() {
               probes={probes}
               loading={loading}
               error={error}
+              centralVersion={clusterStatus?.central.version}
               haActivePassive={Boolean(isHA)}
               suggestedBackupUrl={suggestedBackupUrl}
               onRefresh={() => loadAll(false)}

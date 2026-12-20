@@ -28,6 +28,7 @@ import {
   type Target,
   type TargetGroup,
 } from "@/lib/api";
+import { NumberInput, useSelectOnFocus } from "@/components/ui/NumberInput";
 
 function parseTelegramHint(hint: string): { chatId: string; threadId: string } {
   const parts = hint.split("·").map((s) => s.trim());
@@ -80,6 +81,8 @@ export function SettingsNotificationsTab({
 }: SettingsNotificationsTabProps) {
   const alertingEnabled = settings?.alerting_enabled ?? true;
   const [togglingMaster, setTogglingMaster] = useState(false);
+  const channelThreadSelect = useSelectOnFocus();
+  const routeThreadSelect = useSelectOnFocus();
 
   // Default Alert Policy
   const [defaultQuorum, setDefaultQuorum] = useState(2);
@@ -711,48 +714,48 @@ export function SettingsNotificationsTab({
             </span>
             <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
               <span>Default Quorum</span>
-              <input
+              <NumberInput
                 id="policy-def-quorum"
-                type="number"
                 min={1}
+                emptyFallback={2}
                 value={defaultQuorum}
-                onChange={(e) => setDefaultQuorum(Number(e.target.value))}
+                onValueChange={setDefaultQuorum}
                 className="w-14 rounded border border-border bg-canvas px-2 py-1 text-center font-mono text-xs text-zinc-100"
               />
             </label>
             <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
               <span>Down Confirm (s)</span>
-              <input
+              <NumberInput
                 id="policy-confirm-crit"
-                type="number"
                 min={0}
                 max={3600}
+                emptyFallback={25}
                 value={defConfirmCrit}
-                onChange={(e) => setDefConfirmCrit(Number(e.target.value))}
+                onValueChange={setDefConfirmCrit}
                 className="w-16 rounded border border-border bg-canvas px-2 py-1 text-center font-mono text-xs text-zinc-100"
               />
             </label>
             <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
               <span>Warn Confirm (s)</span>
-              <input
+              <NumberInput
                 id="policy-confirm-warn"
-                type="number"
                 min={0}
                 max={3600}
+                emptyFallback={60}
                 value={defConfirmWarn}
-                onChange={(e) => setDefConfirmWarn(Number(e.target.value))}
+                onValueChange={setDefConfirmWarn}
                 className="w-16 rounded border border-border bg-canvas px-2 py-1 text-center font-mono text-xs text-zinc-100"
               />
             </label>
             <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
               <span>Recover Hold (s)</span>
-              <input
+              <NumberInput
                 id="policy-recover-sec"
-                type="number"
                 min={0}
                 max={3600}
+                emptyFallback={45}
                 value={defRecoverSec}
-                onChange={(e) => setDefRecoverSec(Number(e.target.value))}
+                onValueChange={setDefRecoverSec}
                 className="w-16 rounded border border-border bg-canvas px-2 py-1 text-center font-mono text-xs text-zinc-100"
               />
             </label>
@@ -1289,6 +1292,7 @@ export function SettingsNotificationsTab({
                         aria-label="Telegram thread ID"
                         value={cThreadId}
                         onChange={(e) => setCThreadId(e.target.value)}
+                        {...channelThreadSelect}
                         className="w-full rounded border border-border bg-canvas px-3 py-1.5 font-mono text-xs text-zinc-100"
                       />
                     </div>
@@ -1501,6 +1505,7 @@ export function SettingsNotificationsTab({
                       aria-label="Route topic thread ID"
                       value={rThreadId}
                       onChange={(e) => setRThreadId(e.target.value)}
+                      {...routeThreadSelect}
                       className="w-full rounded border border-border bg-canvas px-3 py-1.5 font-mono text-xs text-zinc-100"
                     />
                   </div>

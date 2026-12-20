@@ -25,6 +25,7 @@ import {
 import { NocShell } from "@/components/layout/NocShell";
 import { isEditableTarget } from "@/components/layout/KeyboardShortcutsModal";
 import { ProtocolFilterChips } from "@/components/targets/ProtocolFilterChips";
+import { NumberInput } from "@/components/ui/NumberInput";
 import {
   ApiError,
   apiRequest,
@@ -1526,13 +1527,13 @@ export default function TargetsPage() {
                     <label htmlFor="t-interval" className="mb-1 block text-xs text-zinc-300">
                       Interval (seconds)
                     </label>
-                    <input
+                    <NumberInput
                       id="t-interval"
-                      type="number"
                       min={1}
                       max={300}
+                      emptyFallback={5}
                       value={tInterval}
-                      onChange={(e) => setTInterval(Number(e.target.value))}
+                      onValueChange={setTInterval}
                       className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm font-mono text-zinc-100"
                     />
                   </div>
@@ -1540,13 +1541,13 @@ export default function TargetsPage() {
                     <label htmlFor="t-timeout" className="mb-1 block text-xs text-zinc-300">
                       Timeout (ms)
                     </label>
-                    <input
+                    <NumberInput
                       id="t-timeout"
-                      type="number"
                       min={100}
                       max={10000}
+                      emptyFallback={1000}
                       value={tTimeout}
-                      onChange={(e) => setTTimeout(Number(e.target.value))}
+                      onValueChange={setTTimeout}
                       className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm font-mono text-zinc-100"
                     />
                   </div>
@@ -1554,13 +1555,13 @@ export default function TargetsPage() {
                     <label htmlFor="t-warn-ms" className="mb-1 block text-xs text-zinc-300">
                       Warn RTT (0 = Auto)
                     </label>
-                    <input
+                    <NumberInput
                       id="t-warn-ms"
-                      type="number"
                       min={0}
                       max={10000}
+                      emptyFallback={0}
                       value={tLatencyWarnMs}
-                      onChange={(e) => setTLatencyWarnMs(Number(e.target.value))}
+                      onValueChange={setTLatencyWarnMs}
                       className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm font-mono text-zinc-100"
                     />
                   </div>
@@ -1706,24 +1707,23 @@ export default function TargetsPage() {
                                 </span>
                               )}
                             </div>
-                            <input
+                            <NumberInput
                               id={`probe-ov-${p.id}`}
-                              type="number"
                               min={0}
                               max={10000}
+                              emptyFallback={0}
                               value={tProbeOverrides[p.id] ?? 0}
-                            onChange={(e) => {
-                              const val = Number(e.target.value);
-                              setTProbeOverrides((prev) => {
-                                const next = { ...prev };
-                                if (val > 0) {
-                                  next[p.id] = val;
-                                } else {
-                                  delete next[p.id];
-                                }
-                                return next;
-                              });
-                            }}
+                              onValueChange={(val) => {
+                                setTProbeOverrides((prev) => {
+                                  const next = { ...prev };
+                                  if (val > 0) {
+                                    next[p.id] = val;
+                                  } else {
+                                    delete next[p.id];
+                                  }
+                                  return next;
+                                });
+                              }}
                               className="w-20 rounded border border-border bg-elevated px-2 py-1 font-mono text-zinc-100"
                             />
                           </div>
@@ -1767,13 +1767,13 @@ export default function TargetsPage() {
                         <label htmlFor="t-mtr-thresh" className="text-xs text-zinc-400">
                           Loss threshold:
                         </label>
-                        <input
+                        <NumberInput
                           id="t-mtr-thresh"
-                          type="number"
                           min={1}
                           max={100}
+                          emptyFallback={3}
                           value={tMtrThresh}
-                          onChange={(e) => setTMtrThresh(Number(e.target.value))}
+                          onValueChange={setTMtrThresh}
                           className="w-16 rounded border border-border bg-canvas px-2 py-1 text-xs font-mono text-zinc-100"
                         />
                       </div>

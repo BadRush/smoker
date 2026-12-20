@@ -26,7 +26,7 @@ services:
       DATA_DIR: /data
       MAX_BUFFER_MB: ${MAX_BUFFER_MB:-1024}
       MAX_BUFFER_HOURS: ${MAX_BUFFER_HOURS:-168}
-      AGENT_VERSION: ${AGENT_VERSION:-1.0.0}
+      AGENT_VERSION: ${AGENT_VERSION:-}
     volumes:
       - probe_remote_data:/data
 

@@ -1370,6 +1370,7 @@ components:
           type: object
           required: [uptime_sec, go_version, goroutines, mem_alloc_bytes, cache_backend, ws_connected_probes, ws_connected_clients, ingress_mode, domain, tls_mode]
           properties:
+            version: { type: string }
             uptime_sec: { type: integer }
             go_version: { type: string }
             goroutines: { type: integer }
@@ -1424,6 +1425,8 @@ components:
         clock_offset_ms: { type: number }
         last_seen_at: { type: string, format: date-time, nullable: true }
         agent_version: { type: string }
+        ip_address: { type: string }
+        peer_ip: { type: string }
         assigned_target_count: { type: integer }
         monitored_target_count: { type: integer }
         created_at: { type: string, format: date-time }

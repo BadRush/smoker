@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"smoker/internal/protocol"
+	"smoker/internal/version"
 )
 
 type ProbeConfig struct {
@@ -94,7 +95,7 @@ func LoadProbe() (ProbeConfig, error) {
 		DataDir:        getEnvDefault("DATA_DIR", "/data"),
 		MaxBufferMB:    getEnvInt("MAX_BUFFER_MB", 1024),
 		MaxBufferHours: getEnvInt("MAX_BUFFER_HOURS", 168),
-		AgentVersion:   getEnvDefault("AGENT_VERSION", "1.0.0"),
+		AgentVersion:   version.ResolveAgentVersion(os.Getenv("AGENT_VERSION")),
 		TLSSkipVerify:  strings.EqualFold(getEnvDefault("PROBE_TLS_INSECURE_SKIP_VERIFY", "false"), "true"),
 		SourceIP4:      src4,
 		SourceIP6:      src6,

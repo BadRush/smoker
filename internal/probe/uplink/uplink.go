@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -206,6 +207,61 @@ func addJitter(base time.Duration) time.Duration {
 	return time.Duration(int64(base) + offset)
 }
 
+// DetectPrimaryOutboundIP resolves the probe's active outbound IP address.
+// Explicit SOURCE_IP / SOURCE_IP4 / SOURCE_IP6 takes precedence; otherwise it performs
+// a pure local kernel route lookup via UDP dial (no packets transmitted) with interface fallback.
+func DetectPrimaryOutboundIP(src4, src6 net.IP) string {
+	if src4 != nil && !src4.IsLoopback() && !src4.IsUnspecified() {
+		return src4.String()
+	}
+	if src6 != nil && !src6.IsLoopback() && !src6.IsUnspecified() {
+		return src6.String()
+	}
+	for _, target := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
+		conn, err := net.DialTimeout("udp4", target, 200*time.Millisecond)
+		if err == nil {
+			localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+			_ = conn.Close()
+			if ok && localAddr != nil && localAddr.IP != nil && !localAddr.IP.IsLoopback() && !localAddr.IP.IsUnspecified() {
+				return localAddr.IP.String()
+			}
+		}
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var fallbackV6 string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil {
+				return v4.String()
+			}
+			if fallbackV6 == "" {
+				fallbackV6 = ip.String()
+			}
+		}
+	}
+	return fallbackV6
+}
+
 func (c *Client) connectAndServeURL(parentCtx context.Context, targetURL string) error {
 	dialCtx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 	defer cancel()
@@ -246,9 +302,11 @@ func (c *Client) connectAndServeURL(parentCtx context.Context, targetURL string)
 	slog.Info("connected to smoker central", "url", targetURL)
 
 	hostname, _ := os.Hostname()
+	sourceIP := DetectPrimaryOutboundIP(c.cfg.SourceIP4, c.cfg.SourceIP6)
 	_ = c.writeFrame(parentCtx, conn, protocol.MsgHello, protocol.HelloPayload{
 		AgentVersion: c.cfg.AgentVersion,
 		Hostname:     hostname,
+		SourceIP:     sourceIP,
 	})
 	c.sendClockPing(parentCtx, conn)
 
@@ -284,6 +342,7 @@ func (c *Client) connectAndServeURL(parentCtx context.Context, targetURL string)
 					PendingBacklog: backlog,
 					ClockOffsetMs:  c.clk.OffsetMs(),
 					AgentVersion:   c.cfg.AgentVersion,
+					SourceIP:       DetectPrimaryOutboundIP(c.cfg.SourceIP4, c.cfg.SourceIP6),
 				}); err != nil {
 					cancelSub()
 					return

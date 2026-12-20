@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { RotateCcw } from "lucide-react";
+import { useSelectOnFocus } from "@/components/ui/NumberInput";
 import {
   CHART_HEIGHT_PRESETS,
   clampChartHeight,
@@ -124,6 +125,7 @@ export function DisplaySizeControls({
   onReset,
 }: DisplaySizeControlsProps) {
   const [widthDraft, setWidthDraft] = useState(widthSpec);
+  const widthSelect = useSelectOnFocus();
   const [rowWidthDraft, setRowWidthDraft] = useState(rowCardWidth);
 
   useEffect(() => {
@@ -251,7 +253,12 @@ export function DisplaySizeControls({
               data-testid={`${testIdPrefix}-width-input`}
               value={widthDraft}
               onChange={(e) => setWidthDraft(e.target.value)}
-              onBlur={commitCustomWidth}
+              onFocus={widthSelect.onFocus}
+              onMouseUp={widthSelect.onMouseUp}
+              onBlur={() => {
+                widthSelect.onBlur();
+                commitCustomWidth();
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();

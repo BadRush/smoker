@@ -7,6 +7,7 @@ import {
   DEFAULT_EVIDENCE_BRAND_NAME,
   saveEvidenceBrandName,
 } from "@/lib/export-chart-png";
+import { NumberInput } from "@/components/ui/NumberInput";
 
 const PRESET_TIMEZONES = [
   { value: "", label: "Use Server ENV Fallback" },
@@ -355,13 +356,13 @@ export function SettingsGeneralTab({
             >
               Raw 1s Samples Retention (Days · 1–90)
             </label>
-            <input
+            <NumberInput
               id="raw-days"
-              type="number"
               min={1}
               max={90}
+              emptyFallback={14}
               value={rawDays}
-              onChange={(e) => setRawDays(Number(e.target.value))}
+              onValueChange={setRawDays}
               className="w-full rounded border border-border bg-canvas px-3 py-2 text-sm font-mono text-zinc-100"
             />
           </div>
@@ -372,13 +373,13 @@ export function SettingsGeneralTab({
             >
               Aggregates 1m/5m/1h Retention (Days · 30–3650)
             </label>
-            <input
+            <NumberInput
               id="agg-days"
-              type="number"
               min={30}
               max={3650}
+              emptyFallback={730}
               value={aggDays}
-              onChange={(e) => setAggDays(Number(e.target.value))}
+              onValueChange={setAggDays}
               className="w-full rounded border border-border bg-canvas px-3 py-2 text-sm font-mono text-zinc-100"
             />
           </div>

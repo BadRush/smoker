@@ -317,6 +317,7 @@ func (s *Store) ListProbes(ctx context.Context) ([]Probe, error) {
 		)
 		SELECT p.id, p.name, p.location_label, p.isp_asn, p.is_local, p.status,
 		       p.pending_backlog_count, p.clock_offset_ms, p.last_seen_at, p.agent_version,
+		       COALESCE(p.ip_address, ''), COALESCE(p.peer_ip, ''),
 		       COALESCE(ac.assigned_cnt, 0) AS assigned_target_count,
 		       (COALESCE(ac.enabled_assigned_cnt, 0) + gt.cnt) AS monitored_target_count,
 		       p.created_at
@@ -336,6 +337,7 @@ func (s *Store) ListProbes(ctx context.Context) ([]Probe, error) {
 		if err := rows.Scan(
 			&p.ID, &p.Name, &p.LocationLabel, &p.ISPAsn, &p.IsLocal, &p.Status,
 			&p.PendingBacklogCount, &p.ClockOffsetMs, &p.LastSeenAt, &p.AgentVersion,
+			&p.IPAddress, &p.PeerIP,
 			&p.AssignedTargetCount, &p.MonitoredTargetCount, &p.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -349,7 +351,8 @@ func scanProbe(row pgx.Row) (Probe, error) {
 	var p Probe
 	err := row.Scan(
 		&p.ID, &p.Name, &p.LocationLabel, &p.ISPAsn, &p.IsLocal, &p.Status,
-		&p.PendingBacklogCount, &p.ClockOffsetMs, &p.LastSeenAt, &p.AgentVersion, &p.CreatedAt,
+		&p.PendingBacklogCount, &p.ClockOffsetMs, &p.LastSeenAt, &p.AgentVersion,
+		&p.IPAddress, &p.PeerIP, &p.CreatedAt,
 	)
 	return p, err
 }
@@ -357,7 +360,8 @@ func scanProbe(row pgx.Row) (Probe, error) {
 func (s *Store) GetProbeByTokenHash(ctx context.Context, tokenHash string) (Probe, error) {
 	p, err := scanProbe(s.pool.QueryRow(ctx, `
 		SELECT id, name, location_label, isp_asn, is_local, status,
-		       pending_backlog_count, clock_offset_ms, last_seen_at, agent_version, created_at
+		       pending_backlog_count, clock_offset_ms, last_seen_at, agent_version,
+		       COALESCE(ip_address, ''), COALESCE(peer_ip, ''), created_at
 		FROM probes WHERE token_hash = $1
 	`, tokenHash))
 	if err != nil {
@@ -372,7 +376,8 @@ func (s *Store) CreateProbe(ctx context.Context, name, locationLabel, ispASN, to
 		INSERT INTO probes (id, name, location_label, isp_asn, token_hash, is_local, status)
 		VALUES ($1, $2, $3, $4, $5, FALSE, 'offline')
 		RETURNING id, name, location_label, isp_asn, is_local, status,
-		          pending_backlog_count, clock_offset_ms, last_seen_at, agent_version, created_at
+		          pending_backlog_count, clock_offset_ms, last_seen_at, agent_version,
+		          COALESCE(ip_address, ''), COALESCE(peer_ip, ''), created_at
 	`, id, name, locationLabel, ispASN, tokenHash))
 	if err != nil {
 		return p, mapPGError(err)
@@ -386,7 +391,8 @@ func (s *Store) UpdateProbe(ctx context.Context, id uuid.UUID, name, locationLab
 		SET name = $2, location_label = $3, isp_asn = $4
 		WHERE id = $1
 		RETURNING id, name, location_label, isp_asn, is_local, status,
-		          pending_backlog_count, clock_offset_ms, last_seen_at, agent_version, created_at
+		          pending_backlog_count, clock_offset_ms, last_seen_at, agent_version,
+		          COALESCE(ip_address, ''), COALESCE(peer_ip, ''), created_at
 	`, id, name, locationLabel, ispASN))
 	if err != nil {
 		return p, mapPGError(err)
@@ -399,7 +405,8 @@ func (s *Store) RotateProbeToken(ctx context.Context, id uuid.UUID, tokenHash st
 		UPDATE probes SET token_hash = $2
 		WHERE id = $1
 		RETURNING id, name, location_label, isp_asn, is_local, status,
-		          pending_backlog_count, clock_offset_ms, last_seen_at, agent_version, created_at
+		          pending_backlog_count, clock_offset_ms, last_seen_at, agent_version,
+		          COALESCE(ip_address, ''), COALESCE(peer_ip, ''), created_at
 	`, id, tokenHash))
 	if err != nil {
 		return p, mapPGError(err)
@@ -466,6 +473,19 @@ func (s *Store) UpdateProbePresence(ctx context.Context, id uuid.UUID, status st
 		    last_seen_at = $6
 		WHERE id = $1
 	`, id, status, backlog, offsetMs, version, seenAt)
+	return err
+}
+
+func (s *Store) SetProbePeerIP(ctx context.Context, id uuid.UUID, peerIP string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE probes SET peer_ip = $2 WHERE id = $1`, id, peerIP)
+	return err
+}
+
+func (s *Store) SetProbeIPAddress(ctx context.Context, id uuid.UUID, ipAddress string) error {
+	if strings.TrimSpace(ipAddress) == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE probes SET ip_address = $2 WHERE id = $1`, id, ipAddress)
 	return err
 }
 

@@ -234,14 +234,25 @@ func (s *Server) handleGetMatrix(w http.ResponseWriter, r *http.Request) {
 
 	st, _ := s.store.GetSettings(r.Context())
 
+	isAdmin := s.isAdminAuthenticated(r)
+	publicProbes := make([]db.Probe, len(probes))
+	for i, p := range probes {
+		if !isAdmin {
+			p.IPAddress = ""
+			p.PeerIP = ""
+			p.AgentVersion = ""
+		}
+		publicProbes[i] = p
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"probes":           probes,
+		"probes":           publicProbes,
 		"groups":           groups,
 		"targets":          targets,
 		"cells":            cells,
 		"active_incidents": activeIncidents,
 		"brand_name":       st.BrandName,
-		"is_admin":         s.isAdminAuthenticated(r),
+		"is_admin":         isAdmin,
 		"role":             s.currentRoleOrEmpty(r),
 		"can_run_mtr":      s.canRunManualMTR(r),
 		"generated_at":     time.Now().UTC(),
@@ -394,14 +405,25 @@ func (s *Server) handleGetTVMatrix(w http.ResponseWriter, r *http.Request) {
 
 	st, _ := s.store.GetSettings(r.Context())
 
+	isAdmin := s.isAdminAuthenticated(r)
+	publicProbes := make([]db.Probe, len(probes))
+	for i, p := range probes {
+		if !isAdmin {
+			p.IPAddress = ""
+			p.PeerIP = ""
+			p.AgentVersion = ""
+		}
+		publicProbes[i] = p
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"probes":           probes,
+		"probes":           publicProbes,
 		"groups":           groups,
 		"targets":          targets,
 		"cells":            cells,
 		"active_incidents": activeIncidents,
 		"brand_name":       st.BrandName,
-		"is_admin":         s.isAdminAuthenticated(r),
+		"is_admin":         isAdmin,
 		"role":             s.currentRoleOrEmpty(r),
 		"can_run_mtr":      s.canRunManualMTR(r),
 		"generated_at":     time.Now().UTC(),
@@ -586,13 +608,28 @@ func (s *Server) handleGetTVSeries(w http.ResponseWriter, r *http.Request) {
 
 // --- Probes ---
 
+func (s *Server) filterProbesForRequest(r *http.Request, probes []db.Probe) ([]db.Probe, bool) {
+	isAdmin := s.isAdminAuthenticated(r)
+	out := make([]db.Probe, len(probes))
+	for i, p := range probes {
+		if !isAdmin {
+			p.IPAddress = ""
+			p.PeerIP = ""
+			p.AgentVersion = ""
+		}
+		out[i] = p
+	}
+	return out, isAdmin
+}
+
 func (s *Server) handleListProbes(w http.ResponseWriter, r *http.Request) {
 	probes, err := s.store.ListProbes(r.Context())
 	if err != nil {
 		handleStoreErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, probes)
+	filtered, _ := s.filterProbesForRequest(r, probes)
+	writeJSON(w, http.StatusOK, filtered)
 }
 
 type probePayload struct {

@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"testing"
+
+	"smoker/internal/version"
+)
 
 func TestLoadProbeSourceIPParsing(t *testing.T) {
 	dir := t.TempDir()
@@ -85,5 +89,15 @@ func TestLoadProbeCentralURLsFailoverList(t *testing.T) {
 	}
 	if len(cfg.CentralURLs) != 2 || cfg.CentralURLs[0] != "wss://canonical.example.com/ws/probe" || cfg.CentralURLs[1] != "ws://127.0.0.1:18080/ws/probe" {
 		t.Fatalf("unexpected combined CentralURLs: %v", cfg.CentralURLs)
+	}
+
+	// Legacy AGENT_VERSION=1.0.0 automatically upgrades to compiled Smoker release version
+	t.Setenv("AGENT_VERSION", "1.0.0")
+	cfg, err = LoadProbe()
+	if err != nil {
+		t.Fatalf("LoadProbe legacy version failed: %v", err)
+	}
+	if cfg.AgentVersion != version.Version {
+		t.Fatalf("AgentVersion for legacy 1.0.0 = %q, want %q", cfg.AgentVersion, version.Version)
 	}
 }

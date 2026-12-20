@@ -7,8 +7,11 @@ RUN go mod download && rm -rf /go/pkg/mod/cache/download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
-RUN CGO_ENABLED=0 GOOS=linux \
-    go build -p 2 -trimpath -ldflags="-s -w" -o /out/probe ./cmd/probe \
+ARG SMOKER_VERSION=""
+RUN LDFLAGS="-s -w"; \
+    if [ -n "$SMOKER_VERSION" ]; then LDFLAGS="$LDFLAGS -X smoker/internal/version.Version=$SMOKER_VERSION"; fi; \
+    CGO_ENABLED=0 GOOS=linux \
+    go build -p 2 -trimpath -ldflags="$LDFLAGS" -o /out/probe ./cmd/probe \
     && rm -rf /root/.cache/go-build /tmp/go-build*
 
 FROM alpine:latest AS runtime

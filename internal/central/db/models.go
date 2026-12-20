@@ -47,6 +47,8 @@ type Probe struct {
 	ClockOffsetMs        float64    `json:"clock_offset_ms"`
 	LastSeenAt           *time.Time `json:"last_seen_at"`
 	AgentVersion         string     `json:"agent_version"`
+	IPAddress            string     `json:"ip_address"`
+	PeerIP               string     `json:"peer_ip"`
 	AssignedTargetCount  int        `json:"assigned_target_count"`
 	MonitoredTargetCount int        `json:"monitored_target_count"`
 	CreatedAt            time.Time  `json:"created_at"`

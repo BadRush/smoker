@@ -325,3 +325,36 @@ func TestHandleLiveWSSessionRevocation(t *testing.T) {
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "ok")
 }
+
+func TestSanitizeProbeIPAgentVersionAndFailClosedProxies(t *testing.T) {
+	t.Parallel()
+
+	// sanitizeProbeIP rejects loopback, unspecified, link-local, multicast, and garbage
+	for _, bad := range []string{"", " ", "127.0.0.1", "::1", "0.0.0.0", "169.254.1.1", "224.0.0.1", "not-an-ip"} {
+		if got := sanitizeProbeIP(bad); got != "" {
+			t.Fatalf("sanitizeProbeIP(%q) = %q, want empty", bad, got)
+		}
+	}
+	if got := sanitizeProbeIP("::ffff:103.28.14.10"); got != "103.28.14.10" {
+		t.Fatalf("sanitizeProbeIP mapped v4 = %q, want 103.28.14.10", got)
+	}
+
+	// sanitizeAgentVersion strips control chars and caps length at 40 runes
+	if got := sanitizeAgentVersion("  v1.4.1\r\n\x00  "); got != "v1.4.1" {
+		t.Fatalf("sanitizeAgentVersion control chars = %q, want v1.4.1", got)
+	}
+	huge := strings.Repeat("A", 200)
+	if got := sanitizeAgentVersion(huge); len(got) != 40 {
+		t.Fatalf("sanitizeAgentVersion cap len = %d, want 40", len(got))
+	}
+
+	// Hub initializes trustedProxies fail-closed and refuses nil override so untrusted XFF is ignored
+	h := NewHub(nil, nil, "secret")
+	h.SetTrustedProxies(nil)
+	req := httptest.NewRequest(http.MethodGet, "/ws/probe", nil)
+	req.RemoteAddr = "198.51.100.20:43210"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := auth.ClientIP(req, h.trustedProxiesSnapshot()); got != "198.51.100.20" {
+		t.Fatalf("untrusted XFF should be ignored by default Hub trustedProxies, got %q", got)
+	}
+}
