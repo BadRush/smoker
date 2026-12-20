@@ -228,6 +228,10 @@ detect_roles() {
   fi
 }
 
+git_cmd() {
+  git -c safe.directory="${ROOT_DIR}" "$@"
+}
+
 pull_updates() {
   local ts="$1"
   if [[ "$SKIP_PULL" == "true" ]]; then
@@ -241,51 +245,61 @@ pull_updates() {
 
   local active_branch="$BRANCH"
   if [[ -z "$active_branch" ]]; then
-    active_branch="$(git rev-parse --abbrev-ref HEAD)"
+    active_branch="$(git_cmd rev-parse --abbrev-ref HEAD)"
     if [[ "$active_branch" == "HEAD" ]]; then
       log_err "Repository is in detached HEAD state. Pass --branch <branch> or --skip-pull."
       exit 1
     fi
   fi
 
-  local dirty_tracked
-  dirty_tracked="$(git status --porcelain --untracked-files=no)"
-  if [[ -n "$dirty_tracked" ]]; then
+  local dirty_content dirty_tracked
+  dirty_content="$(git_cmd -c core.fileMode=false status --porcelain --untracked-files=no)"
+  if [[ -n "$dirty_content" ]]; then
     if [[ "$STASH_LOCAL" == "true" ]]; then
       if [[ "$DRY_RUN" == "true" ]]; then
         log_info "[dry-run] Would stash dirty tracked files before pulling '$active_branch'."
       else
-        git stash push -m "smoker-update-${ts}" >/dev/null
+        git_cmd stash push -m "smoker-update-${ts}" >/dev/null
         log_warn "Stashed local tracked changes as 'smoker-update-${ts}' (inspect with 'git stash list')."
       fi
     else
       log_err "Tracked files have uncommitted local modifications:"
-      echo "$dirty_tracked" >&2
+      echo "$dirty_content" >&2
       log_err "Commit/discard changes or re-run with --stash or --skip-pull."
       exit 1
+    fi
+  else
+    dirty_tracked="$(git_cmd status --porcelain --untracked-files=no)"
+    if [[ -n "$dirty_tracked" ]]; then
+      if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "[dry-run] Would normalize filemode-only changes on tracked files before pulling '$active_branch'."
+      else
+        log_warn "Detected filemode-only changes in tracked files; normalizing permissions before pull..."
+        git_cmd checkout -- .
+      fi
     fi
   fi
 
   local old_sha new_sha
-  old_sha="$(git rev-parse --short HEAD)"
+  old_sha="$(git_cmd rev-parse --short HEAD)"
   if [[ "$DRY_RUN" == "true" ]]; then
     log_info "[dry-run] Would run: git fetch origin '${active_branch}' && git pull --ff-only origin '${active_branch}'"
     return
   fi
 
   log_info "Fetching and fast-forwarding '${active_branch}' from origin..."
-  git fetch origin "${active_branch}"
-  if ! git pull --ff-only origin "${active_branch}"; then
+  git_cmd fetch origin "${active_branch}"
+  if ! git_cmd pull --ff-only origin "${active_branch}"; then
     log_err "Fast-forward pull failed (local branch diverged from origin/${active_branch}). Resolve manually or use --skip-pull."
     exit 1
   fi
-  new_sha="$(git rev-parse --short HEAD)"
+  new_sha="$(git_cmd rev-parse --short HEAD)"
 
   if [[ "$old_sha" == "$new_sha" ]]; then
     log_info "Repository already at latest commit (${new_sha})."
   else
     log_info "Updated ${old_sha} -> ${new_sha}:"
-    git --no-pager log --oneline -n 10 "${old_sha}..${new_sha}" || true
+    git_cmd --no-pager log --oneline -n 10 "${old_sha}..${new_sha}" || true
   fi
 
   local sh_file
@@ -296,7 +310,7 @@ pull_updates() {
   done
 
   if [[ "$old_sha" != "$new_sha" && "${SMOKER_UPDATE_REEXECED:-0}" != "1" ]]; then
-    if [[ -n "$(git diff --name-only "$old_sha" "$new_sha" -- "scripts/update.sh" 2>/dev/null || true)" ]]; then
+    if [[ -n "$(git_cmd diff --name-only "$old_sha" "$new_sha" -- "scripts/update.sh" 2>/dev/null || true)" ]]; then
       log_info "scripts/update.sh was updated (${old_sha} -> ${new_sha}); re-executing with the new version..."
       exec env SMOKER_UPDATE_REEXECED=1 "${ROOT_DIR}/scripts/update.sh" --skip-pull ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
     fi
@@ -780,7 +794,7 @@ main() {
   echo ""
   echo "==================== SMOKER UPDATE COMPLETE ===================="
   echo "Role      : ${detected_role}"
-  echo "Commit    : $(git rev-parse --short HEAD 2>/dev/null || echo 'non-git')"
+  echo "Commit    : $(git_cmd rev-parse --short HEAD 2>/dev/null || echo 'non-git')"
   if [[ "$DRY_RUN" != "true" ]]; then
     docker ps --filter "name=smoker" --format "table {{.Names}}\t{{.Status}}"
   else
